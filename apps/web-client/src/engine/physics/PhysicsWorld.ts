@@ -251,7 +251,8 @@ export class PhysicsWorld {
     const rot = this.chassisBody.rotation();
     const linvel = this.chassisBody.linvel();
     const quat = new THREE.Quaternion(rot.x, rot.y, rot.z, rot.w);
-    const euler = new THREE.Euler().setFromQuaternion(quat, 'YXZ');
+    const forwardVec = new THREE.Vector3(0, 0, 1).applyQuaternion(quat);
+    const headingYaw = Math.atan2(forwardVec.x, forwardVec.z);
     const totalSpeedKmh = Math.hypot(linvel.x, linvel.z) * 3.6;
 
     const wheels: WheelVisualState[] = [];
@@ -274,7 +275,7 @@ export class PhysicsWorld {
     return {
       position: new THREE.Vector3(tr.x, tr.y, tr.z),
       quaternion: quat,
-      yaw: euler.y + Math.PI,
+      yaw: headingYaw,
       speedKmh: totalSpeedKmh,
       wheels,
     };

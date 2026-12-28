@@ -7,6 +7,7 @@
 - 基底自动下延防悬空的 400+ 栋真实渝中半岛建筑体块轮廓
 """
 
+import base64
 import json
 import math
 import struct
@@ -670,11 +671,106 @@ def main() -> None:
     out_path = cache_dir / "yuzhong_3d_spec.json"
     out_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
 
+    # 导出供前端 GTA 式 3D 立体分层小地图雷达直接消费的紧凑矢量与高程数据包（已统一为 Three.js Y-up 坐标）
+    flat_vis = [z for row in vis_z_grid for z in row]
+    min_rel_y = min(flat_vis)
+    max_rel_y = max(flat_vis)
+    span_rel_y = max(1e-3, max_rel_y - min_rel_y)
+
+    # 行序 iz=0..N-1 对应 Three.js Z 从 -900(北) 到 +900(南)，列序 ix=0..N-1 对应 X 从 -900(西) 到 +900(东)
+    height_bytes = bytearray(VIS_GRID_N * VIS_GRID_N)
+    for iz in range(VIS_GRID_N):
+        src_iy = (VIS_GRID_N - 1) - iz
+        for ix in range(VIS_GRID_N):
+            norm = (vis_z_grid[src_iy][ix] - min_rel_y) / span_rel_y
+            height_bytes[iz * VIS_GRID_N + ix] = min(255, max(0, round(norm * 255)))
+
+    tier_map = {
+        "motorway": 0,
+        "trunk": 0,
+        "primary": 0,
+        "secondary": 1,
+        "motorway_link": 1,
+        "trunk_link": 1,
+        "primary_link": 1,
+        "tertiary": 2,
+        "residential": 2,
+        "pedestrian": 2,
+        "steps": 3,
+    }
+
+    radar_roads = []
+    for rd in roads_out:
+        pts_src = rd["points"]
+        pts_three: list[list[float]] = []
+        for idx, (e, no, z_rel) in enumerate(pts_src):
+            x3, y3, z3 = round(e, 1), round(z_rel, 1), round(-no, 1)
+            if idx > 0 and idx < len(pts_src) - 1:
+                px3, _, pz3 = pts_three[-1]
+                if math.hypot(x3 - px3, z3 - pz3) < 4.5:
+                    continue
+            pts_three.append([x3, y3, z3])
+        if len(pts_three) >= 2:
+            avg_y = round(sum(p[1] for p in pts_three) / len(pts_three), 1)
+            radar_roads.append({
+                "id": rd["id"],
+                "name": rd["name"],
+                "tier": tier_map.get(rd["kind"], 2),
+                "bridge": bool(rd["bridge"]),
+                "avgY": avg_y,
+                "pts": pts_three,
+            })
+
+    radar_buildings = []
+    for b in buildings_out:
+        fp = b["footprint"]
+        pts_xz = [[round(p[0], 1), round(-p[1], 1)] for p in fp]
+        cx3 = round(sum(p[0] for p in pts_xz) / len(pts_xz), 1)
+        cz3 = round(sum(p[1] for p in pts_xz) / len(pts_xz), 1)
+        radar_buildings.append({
+            "hero": False,
+            "y": round(float(b["baseZ"]) + 5.0, 1),
+            "cx": cx3,
+            "cz": cz3,
+            "pts": pts_xz,
+        })
+
+    # 仅保留真实地标建筑基底（跳过已剔除的 661717188 水晶连廊悬空投影避免遮盖 8 座塔楼轮廓）
+    for wid, hf in hero_footprints.items():
+        if wid == 661717188:
+            continue
+        fp = hf["footprint"]
+        pts_xz = [[round(p[0], 1), round(-p[1], 1)] for p in fp]
+        cx3 = round(sum(p[0] for p in pts_xz) / len(pts_xz), 1)
+        cz3 = round(sum(p[1] for p in pts_xz) / len(pts_xz), 1)
+        radar_buildings.append({
+            "hero": True,
+            "y": round(float(hf["medGroundZ"]), 1),
+            "cx": cx3,
+            "cz": cz3,
+            "pts": pts_xz,
+        })
+
+    radar_pack = {
+        "halfExtent": HALF_EXTENT,
+        "elevationDatum": ELEVATION_DATUM,
+        "waterY": round(WATER_SURFACE_ELEV - ELEVATION_DATUM, 2),
+        "gridN": VIS_GRID_N,
+        "minY": round(min_rel_y, 3),
+        "maxY": round(max_rel_y, 3),
+        "heightB64": base64.b64encode(bytes(height_bytes)).decode("ascii"),
+        "roads": radar_roads,
+        "buildings": radar_buildings,
+    }
+    radar_out_path = repo_root / "apps" / "web-client" / "public" / "chunks" / "yuzhong_0_0.radar.json"
+    radar_out_path.parent.mkdir(parents=True, exist_ok=True)
+    radar_out_path.write_text(json.dumps(radar_pack, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
     flat_z = [z + ELEVATION_DATUM for row in vis_z_grid for z in row]
     print(
         f"[dtm-preprocessor] Done: terrain=[{min(flat_z):.1f}m .. {max(flat_z):.1f}m], "
-        f"roads={len(roads_out)}, monorails={len(monorails_out)}, buildings={len(buildings_out)}, "
-        f"spawn=({spawn_east:.1f}, {spawn_north:.1f}, z={spawn_z:.1f}m / alt={spawn_z + ELEVATION_DATUM:.1f}m)"
+        f"roads={len(roads_out)}, radarPack={radar_out_path.stat().st_size / 1024:.1f}KB, "
+        f"buildings={len(buildings_out)}, spawn=({spawn_east:.1f}, {spawn_north:.1f}, z={spawn_z:.1f}m / alt={spawn_z + ELEVATION_DATUM:.1f}m)"
     )
 
 

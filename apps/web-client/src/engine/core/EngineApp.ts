@@ -9,6 +9,7 @@ import {
   TransformComponent,
   type GameEcsRegistry,
 } from '@/engine/ecs/WorldEcs';
+import { MinimapRenderer } from '@/engine/minimap/MinimapRenderer';
 import { NavMeshManager } from '@/engine/navigation/NavMeshManager';
 import { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import { ChunkStreamer } from '@/engine/world/ChunkStreamer';
@@ -32,6 +33,7 @@ export class EngineApp {
 
   private readonly physics = new PhysicsWorld();
   private readonly navMesh = new NavMeshManager();
+  private readonly minimap = new MinimapRenderer();
   private readonly chunkStreamer = new ChunkStreamer(256, 1);
   private readonly worldScene = new YuzhongWorldScene();
   private readonly ecs: GameEcsRegistry = createGameEcsRegistry();
@@ -97,6 +99,7 @@ export class EngineApp {
     await Promise.all([
       this.physics.initialize(charSpawn, vehSpawn, meta.spawn.yaw),
       this.navMesh.initialize(),
+      this.minimap.loadPack(),
     ]);
 
     this.worldScene.bindPhysics(this.physics);
@@ -107,6 +110,13 @@ export class EngineApp {
     );
     this.input = new InputController(this.renderer.domElement);
     this.input.setCameraYaw(meta.spawn.yaw + Math.PI);
+
+    // 初始默认规划前往洪崖洞 11 层吊脚楼的立体路网导航引导线
+    this.minimap.primePlayerPosition(charSpawn.x, charSpawn.y, charSpawn.z);
+    const defaultVp = this.worldScene.getViewpoints()[0];
+    if (defaultVp) {
+      this.minimap.setWaypoint(defaultVp.x, defaultVp.y, defaultVp.z, defaultVp.label, false);
+    }
 
     window.addEventListener('resize', this.onResizeBound);
 
@@ -148,6 +158,45 @@ export class EngineApp {
     this.input.setCameraPitch(vp.id === 'raffles' || vp.id === 'hongyadong' ? -0.16 : 0.08);
   }
 
+  /** 绑定或解绑左下角 GTA 立体小地图 Canvas 元素，由渲染主循环 60/120 FPS 直接驱动 */
+  public attachMinimapCanvas(canvas: HTMLCanvasElement | null): void {
+    this.minimap.attachCanvas(canvas);
+  }
+
+  /** 切换左下角 3D 雷达近距街区与渝中半岛全景模式 */
+  public toggleRadarZoom(): void {
+    this.minimap.toggleZoomMode();
+  }
+
+  /** 将指定核心地标设为立体路网 GPS 导航终点（不瞬移，供玩家亲自驾车/漫游前往） */
+  public routeToLandmark(index: number): void {
+    const viewpoints = this.worldScene.getViewpoints();
+    if (index < 0 || index >= viewpoints.length) {
+      return;
+    }
+    const vp = viewpoints[index];
+    this.minimap.setWaypoint(
+      vp.x,
+      vp.y,
+      vp.z,
+      vp.label,
+      this.mode === LocomotionMode.Driving,
+    );
+  }
+
+  /** 根据小地图画布点击像素位置建立三维路网 GPS 导航 */
+  public setWaypointFromRadarClick(offsetX: number, offsetY: number): void {
+    this.minimap.setWaypointFromCanvasClick(
+      offsetX,
+      offsetY,
+      this.mode === LocomotionMode.Driving,
+    );
+  }
+
+  public clearRadarWaypoint(): void {
+    this.minimap.clearWaypoint();
+  }
+
   public dispose(): void {
     this.running = false;
     cancelAnimationFrame(this.rafId);
@@ -183,6 +232,9 @@ export class EngineApp {
     const cmd = this.input.sampleCommand();
     if (this.input.consumeLightingToggle()) {
       this.toggleLightingPreset();
+    }
+    if (this.input.consumeRadarZoomToggle()) {
+      this.toggleRadarZoom();
     }
     const jumpIdx = this.input.consumeLandmarkJumpIndex();
     if (jumpIdx >= 0) {
@@ -266,6 +318,23 @@ export class EngineApp {
 
     this.renderer.render(this.scene, this.cameraController.camera);
 
+    this.minimap.renderFrame({
+      dt: frameDt,
+      elapsedSeconds: this.elapsedSeconds,
+      playerX: activePosition.x,
+      playerY: activePosition.y,
+      playerZ: activePosition.z,
+      playerYaw: activeYaw,
+      cameraYaw: this.input.getCameraYaw(),
+      speedKmh: activeSpeedKmh,
+      isDriving,
+      vehicleX: vehicleState.position.x,
+      vehicleY: vehicleState.position.y,
+      vehicleZ: vehicleState.position.z,
+      vehicleYaw: vehicleState.yaw,
+      landmarks: this.worldScene.getViewpoints(),
+    });
+
     this.hudEmitAccumulator += frameDt;
     if (this.hudEmitAccumulator >= 1 / 12) {
       this.hudEmitAccumulator = 0;
@@ -294,6 +363,8 @@ export class EngineApp {
           id: vp.id,
           label: vp.label,
         })),
+        radarZoomMode: this.minimap.getZoomMode(),
+        radarNav: this.minimap.getNavSummary(),
       });
     }
   }

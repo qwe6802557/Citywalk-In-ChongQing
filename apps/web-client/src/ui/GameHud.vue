@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { LocomotionMode } from '@chongqing/protocol';
 import type { HudSnapshot } from '@/game/types';
+import MinimapRadar from '@/ui/MinimapRadar.vue';
 
 const props = defineProps<{
   snapshot: HudSnapshot;
@@ -10,11 +11,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   toggleLighting: [];
   jumpLandmark: [index: number];
+  routeLandmark: [index: number];
+  minimapCanvasReady: [canvas: HTMLCanvasElement | null];
+  toggleRadarZoom: [];
+  setRadarWaypoint: [payload: { offsetX: number; offsetY: number }];
+  clearRadarWaypoint: [];
 }>();
-
-const modeLabel = computed(() =>
-  props.snapshot.mode === LocomotionMode.Driving ? '载具驾驶' : '街头漫游',
-);
 
 const lightingLabel = computed(() =>
   props.snapshot.lightingPreset === 'dusk' ? '鎏金暮色 [L]' : '晴朗日光 [L]',
@@ -52,21 +54,36 @@ const interactHint = computed(() => {
     </header>
 
     <nav v-if="snapshot.landmarks.length > 0" class="landmark-bar">
-      <button
+      <div
         v-for="(lm, idx) in snapshot.landmarks"
         :key="lm.id"
-        type="button"
-        class="landmark-pill"
-        @click.stop="emit('jumpLandmark', idx)"
+        class="landmark-group"
       >
-        <span class="landmark-key">{{ idx + 1 }}</span>
-        <span>{{ lm.label }}</span>
-      </button>
+        <button
+          type="button"
+          class="landmark-pill"
+          title="瞬移至该地标观景点"
+          @click.stop="emit('jumpLandmark', idx)"
+        >
+          <span class="landmark-key">{{ idx + 1 }}</span>
+          <span>{{ lm.label }}</span>
+        </button>
+        <button
+          type="button"
+          class="landmark-route-btn"
+          title="在左下角 3D 雷达中规划前往该地标的导航路线"
+          @click.stop="emit('routeLandmark', idx)"
+        >
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L4.5 20.3l.7.7L12 18l6.8 3 .7-.7z" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
     </nav>
 
     <div v-if="!snapshot.pointerLocked" class="pointer-banner">
       <div class="pointer-title">点击画面进入重庆 8D 立体街区视角</div>
-      <div class="pointer-sub">WASD 移动 / 驾驶 · F 上下车 · 1-4 地标巡礼 · L 昼夜暮色切换 · ESC 释放鼠标</div>
+      <div class="pointer-sub">WASD 移动 / 驾驶 · F 上下车 · 1-4 地标巡礼 · M 雷达缩放 · L 昼夜切换 · ESC 释放鼠标</div>
     </div>
 
     <transition name="fade">
@@ -76,17 +93,13 @@ const interactHint = computed(() => {
     </transition>
 
     <footer class="hud-bottom">
-      <div class="radar-card">
-        <div class="radar-header">
-          <span class="mode-pill" :class="{ 'is-driving': snapshot.mode === LocomotionMode.Driving }">
-            {{ modeLabel }}
-          </span>
-          <span class="elevation-readout">海拔 {{ snapshot.elevationMeters.toFixed(1) }} m</span>
-        </div>
-        <div class="coord-readout">
-          X {{ snapshot.posX.toFixed(0) }} · Z {{ snapshot.posZ.toFixed(0) }}
-        </div>
-      </div>
+      <MinimapRadar
+        :snapshot="snapshot"
+        @canvas-ready="(el) => emit('minimapCanvasReady', el)"
+        @toggle-zoom="emit('toggleRadarZoom')"
+        @set-canvas-waypoint="(pt) => emit('setRadarWaypoint', pt)"
+        @clear-waypoint="emit('clearRadarWaypoint')"
+      />
 
       <div class="speed-card">
         <div class="speed-value">{{ snapshot.speedKmh.toFixed(0) }}</div>
@@ -117,7 +130,6 @@ const interactHint = computed(() => {
 
 .brand-chip,
 .telemetry-bar,
-.radar-card,
 .speed-card,
 .pointer-banner,
 .interact-prompt {
@@ -196,9 +208,15 @@ const interactHint = computed(() => {
 .landmark-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 10px;
   margin-bottom: auto;
+}
+
+.landmark-group {
+  display: inline-flex;
+  align-items: stretch;
 }
 
 .landmark-pill {
@@ -207,7 +225,30 @@ const interactHint = computed(() => {
   gap: 6px;
   background: var(--cq-hud-bg);
   backdrop-filter: blur(12px);
-  padding: 6px 12px;
+  padding: 6px 11px;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.landmark-route-btn {
+  pointer-events: auto;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 8px;
+  background: var(--cq-hud-bg);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--cq-hud-border);
+  border-left: none;
+  border-radius: 0 5px 5px 0;
+  color: #38bdf8;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.landmark-route-btn:hover {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
 }
 
 .landmark-key {
@@ -259,46 +300,6 @@ const interactHint = computed(() => {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-}
-
-.radar-card {
-  min-width: 220px;
-  padding: 12px 16px;
-  border-radius: 10px;
-}
-
-.radar-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-
-.mode-pill {
-  font-size: 12px;
-  font-weight: 600;
-  padding: 3px 9px;
-  border-radius: 4px;
-  background: rgba(248, 250, 252, 0.1);
-  color: var(--cq-hud-text-primary);
-}
-
-.mode-pill.is-driving {
-  background: var(--cq-accent-amber-soft);
-  color: var(--cq-accent-amber);
-}
-
-.elevation-readout,
-.coord-readout {
-  font-family: var(--cq-font-mono);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  color: var(--cq-hud-text-secondary);
-}
-
-.coord-readout {
-  color: var(--cq-hud-text-muted);
 }
 
 .speed-card {

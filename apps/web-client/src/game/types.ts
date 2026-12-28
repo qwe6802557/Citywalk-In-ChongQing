@@ -1,4 +1,5 @@
 import type { LocomotionMode } from '@chongqing/protocol';
+import type { RadarNavSummary, RadarZoomMode } from '@/engine/minimap/RadarTypes';
 
 /** 渲染器实际激活的图形后端类型 */
 export type GraphicsBackend = 'WebGPU' | 'WebGL2';
@@ -40,4 +41,8 @@ export interface HudSnapshot {
   activeChunks: number;
   /** 可一键巡礼跳转的精雕核心地标列表 */
   landmarks: LandmarkShortcut[];
+  /** 左下角 3D 雷达当前缩放模式 */
+  radarZoomMode: RadarZoomMode;
+  /** 左下角 3D 雷达当前 GPS 立体导航路径摘要 */
+  radarNav: RadarNavSummary;
 }

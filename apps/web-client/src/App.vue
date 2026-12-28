@@ -23,10 +23,18 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   districtName: '渝中区 · 洪崖洞11层悬挑吊脚楼群',
   activeChunks: 9,
   landmarks: [],
+  radarZoomMode: 'street',
+  radarNav: {
+    active: false,
+    targetLabel: '',
+    distanceMeters: 0,
+    deltaElevationMeters: 0,
+  },
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
 let engineInstance: EngineApp | null = null;
+let pendingMinimapCanvas: HTMLCanvasElement | null = null;
 
 function handleToggleLighting(): void {
   engineInstance?.toggleLightingPreset();
@@ -34,6 +42,27 @@ function handleToggleLighting(): void {
 
 function handleJumpLandmark(index: number): void {
   engineInstance?.jumpToLandmark(index);
+}
+
+function handleRouteLandmark(index: number): void {
+  engineInstance?.routeToLandmark(index);
+}
+
+function handleMinimapCanvasReady(canvas: HTMLCanvasElement | null): void {
+  pendingMinimapCanvas = canvas;
+  engineInstance?.attachMinimapCanvas(canvas);
+}
+
+function handleToggleRadarZoom(): void {
+  engineInstance?.toggleRadarZoom();
+}
+
+function handleSetRadarWaypoint(payload: { offsetX: number; offsetY: number }): void {
+  engineInstance?.setWaypointFromRadarClick(payload.offsetX, payload.offsetY);
+}
+
+function handleClearRadarWaypoint(): void {
+  engineInstance?.clearRadarWaypoint();
 }
 
 onMounted(async () => {
@@ -45,6 +74,9 @@ onMounted(async () => {
   });
   try {
     await engineInstance.start();
+    if (pendingMinimapCanvas) {
+      engineInstance.attachMinimapCanvas(pendingMinimapCanvas);
+    }
   } catch (err) {
     bootError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -72,6 +104,11 @@ onBeforeUnmount(() => {
       :snapshot="hudSnapshot"
       @toggle-lighting="handleToggleLighting"
       @jump-landmark="handleJumpLandmark"
+      @route-landmark="handleRouteLandmark"
+      @minimap-canvas-ready="handleMinimapCanvasReady"
+      @toggle-radar-zoom="handleToggleRadarZoom"
+      @set-radar-waypoint="handleSetRadarWaypoint"
+      @clear-radar-waypoint="handleClearRadarWaypoint"
     />
     <div v-if="bootError" class="boot-error-banner">
       引擎初始化异常：{{ bootError }}

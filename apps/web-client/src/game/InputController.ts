@@ -7,6 +7,7 @@ export class InputController {
   private readonly pressedKeys = new Set<string>();
   private interactQueued = false;
   private lightingToggleQueued = false;
+  private radarZoomToggleQueued = false;
   private landmarkIndexQueued = -1;
   private pointerLocked = false;
   private yaw = -0.55;
@@ -37,6 +38,9 @@ export class InputController {
       }
       if (event.code === 'KeyL' && !event.repeat) {
         this.lightingToggleQueued = true;
+      }
+      if (event.code === 'KeyM' && !event.repeat) {
+        this.radarZoomToggleQueued = true;
       }
       if (!event.repeat && event.code.startsWith('Digit')) {
         const idx = Number(event.code.slice(5)) - 1;
@@ -98,6 +102,13 @@ export class InputController {
   public consumeLightingToggle(): boolean {
     const triggered = this.lightingToggleQueued;
     this.lightingToggleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 M 键雷达街区/半岛缩放切换请求 */
+  public consumeRadarZoomToggle(): boolean {
+    const triggered = this.radarZoomToggleQueued;
+    this.radarZoomToggleQueued = false;
     return triggered;
   }
 
