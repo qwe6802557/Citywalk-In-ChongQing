@@ -23,9 +23,9 @@ export class VehicleLightingRig {
     this.headlampMats = this.extractUniqueStandardMaterials(headlightRoot);
     this.brakelightMats = this.extractUniqueStandardMaterials(brakelightRoot);
 
-    // 真实双车头聚光灯（Three.js 载具局部空间 +Z 为正前方，向路面微倾投射 72m 远光照明）
-    this.headSpotLeft = this.createHeadSpotLight(chassisGroup, 0.69);
-    this.headSpotRight = this.createHeadSpotLight(chassisGroup, -0.69);
+    // 真实双车头聚光灯（精准对齐 Khronos 细长 LED 前大灯透镜坐标，向山城坡道微倾投射 72m 远光）
+    this.headSpotLeft = this.createHeadSpotLight(chassisGroup, 0.62);
+    this.headSpotRight = this.createHeadSpotLight(chassisGroup, -0.62);
 
     // 江雾暮色体积感车灯半透明光束锥：沿光束轴向做顶点色二次方衰减，在 AdditiveBlending 下自然融于夜雾无硬边
     const coneLength = 8.4;
@@ -56,10 +56,10 @@ export class VehicleLightingRig {
       blending: THREE.AdditiveBlending,
     });
 
-    for (const sideX of [0.69, -0.69]) {
+    for (const sideX of [0.62, -0.62]) {
       const cone = new THREE.Mesh(coneGeo, coneMat);
-      cone.position.set(sideX, 0.28, 2.22);
-      cone.rotation.x = 0.055;
+      cone.position.set(sideX, -0.07, 2.18);
+      cone.rotation.x = 0.045;
       cone.renderOrder = 4;
       chassisGroup.add(cone);
       this.beamCones.push(cone);
@@ -67,7 +67,7 @@ export class VehicleLightingRig {
 
     // 车尾动态刹车红光漫射点光源（制动时染红后方沥青路面与紧随车头）
     this.brakePointLight = new THREE.PointLight('#ff1e2d', 0, 9.5, 1.55);
-    this.brakePointLight.position.set(0, 0.44, -2.3);
+    this.brakePointLight.position.set(0, 0.24, -1.96);
     this.brakePointLight.castShadow = false;
     chassisGroup.add(this.brakePointLight);
   }
@@ -124,11 +124,11 @@ export class VehicleLightingRig {
 
   private createHeadSpotLight(chassisGroup: THREE.Group, xOffset: number): THREE.SpotLight {
     const spot = new THREE.SpotLight('#fff6e4', 235, 72, 0.56, 0.52, 1.45);
-    spot.position.set(xOffset, 0.29, 2.22);
+    spot.position.set(xOffset, -0.07, 2.18);
     spot.castShadow = false;
 
     const target = new THREE.Object3D();
-    target.position.set(xOffset * 1.12, -0.88, 27.5);
+    target.position.set(xOffset * 1.12, -1.05, 27.5);
     chassisGroup.add(target);
     spot.target = target;
     chassisGroup.add(spot);

@@ -14,10 +14,11 @@ Thumbs.db
 .env.*
 !.env.example
 
-# Blender backup files & heavy raw exports
+# Blender backup files, raw exports & external staging assets
 *.blend1
 *.blend2
 blender/raw-exports/
+blender/external-assets/
 
 # Python bytecode
 __pycache__/

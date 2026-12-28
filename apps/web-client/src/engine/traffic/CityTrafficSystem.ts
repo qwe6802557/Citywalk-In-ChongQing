@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { AssetLoader } from '@/engine/core/AssetLoader';
 import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
 
 interface DirectedLane {
@@ -80,15 +81,19 @@ export class CityTrafficSystem {
   private static readonly VEHICLE_COUNT = 48;
   private static readonly LANE_RIGHT_OFFSET = 2.05;
   private static readonly WHEEL_OFFSETS: ReadonlyArray<[number, number, number]> = [
-    [-0.86, 0.34, 1.28],
-    [0.86, 0.34, 1.28],
-    [-0.86, 0.34, -1.26],
-    [0.86, 0.34, -1.26],
+    [-0.86, 0.34, 1.34],
+    [0.86, 0.34, 1.34],
+    [-0.86, 0.34, -1.29],
+    [0.86, 0.34, -1.29],
   ];
 
-  public initialize(scene: THREE.Scene, roads: RadarRoadSegment[]): void {
+  public async initialize(
+    scene: THREE.Scene,
+    roads: RadarRoadSegment[],
+    assetLoader: AssetLoader,
+  ): Promise<void> {
     this.buildDirectedLaneGraph(roads);
-    this.createInstancedBatches(scene);
+    await this.createInstancedBatches(scene, assetLoader);
     this.spawnVehicles();
     this.updateInstancedBuffers();
   }
@@ -370,70 +375,83 @@ export class CityTrafficSystem {
     return out;
   }
 
-  private createInstancedBatches(scene: THREE.Scene): void {
-    const n = CityTrafficSystem.VEHICLE_COUNT;
+  private extractBakedGeometry(root: THREE.Object3D, nodeName: string): THREE.BufferGeometry {
+    const node = root.getObjectByName(nodeName);
+    if (!(node instanceof THREE.Mesh)) {
+      throw new Error(`AI 车流资产缺少必需的流线车体网格: ${nodeName}`);
+    }
+    node.updateMatrixWorld(true);
+    const geom = node.geometry.clone();
+    // 烘焙 Meshopt 反量化矩阵至局部几何，保障 InstancedMesh 单矩阵实例化精准无缩放偏移
+    geom.applyMatrix4(node.matrixWorld);
+    return geom;
+  }
 
-    const hullGeo = new THREE.BoxGeometry(1.86, 0.56, 4.12);
-    hullGeo.translate(0, 0.48, 0);
+  private async createInstancedBatches(
+    scene: THREE.Scene,
+    assetLoader: AssetLoader,
+  ): Promise<void> {
+    const n = CityTrafficSystem.VEHICLE_COUNT;
+    const gltf = await assetLoader.loadModelGlb('/models/ai_chongqing_car.glb');
+    gltf.scene.updateMatrixWorld(true);
+
+    const hullGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Body');
     const hullMat = new THREE.MeshStandardMaterial({
-      roughness: 0.28,
-      metalness: 0.48,
+      roughness: 0.24,
+      metalness: 0.56,
     });
     this.hullMesh = new THREE.InstancedMesh(hullGeo, hullMat, n);
     this.hullMesh.castShadow = true;
     this.hullMesh.receiveShadow = true;
     this.hullMesh.frustumCulled = false;
 
-    const cabinGeo = new THREE.BoxGeometry(1.56, 0.48, 2.02);
-    cabinGeo.translate(0, 0.96, -0.14);
+    const cabinGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Glass');
     const cabinMat = new THREE.MeshStandardMaterial({
-      color: '#111827',
-      roughness: 0.16,
-      metalness: 0.82,
+      color: '#0e1726',
+      roughness: 0.1,
+      metalness: 0.65,
     });
     this.cabinMesh = new THREE.InstancedMesh(cabinGeo, cabinMat, n);
     this.cabinMesh.castShadow = true;
     this.cabinMesh.frustumCulled = false;
 
     // 重庆「黄色法拉利」出租车车顶营运绿/青发光顶灯
-    const signGeo = new THREE.BoxGeometry(0.58, 0.18, 0.26);
-    signGeo.translate(0, 1.28, 0.12);
+    const signGeo = new THREE.BoxGeometry(0.46, 0.14, 0.22);
+    signGeo.translate(0, 1.13, 0.08);
     const signMat = new THREE.MeshStandardMaterial({
       color: '#34d399',
       emissive: '#10b981',
-      emissiveIntensity: 2.2,
+      emissiveIntensity: 2.1,
       roughness: 0.25,
     });
     this.taxiSignMesh = new THREE.InstancedMesh(signGeo, signMat, n);
     this.taxiSignMesh.frustumCulled = false;
 
-    const headGeo = new THREE.BoxGeometry(1.54, 0.12, 0.08);
-    headGeo.translate(0, 0.54, 2.06);
+    const headGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Headlights');
     const headMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       emissive: '#fef3c7',
-      emissiveIntensity: 2.4,
-      roughness: 0.15,
+      emissiveIntensity: 2.6,
+      roughness: 0.14,
     });
     this.headLightMesh = new THREE.InstancedMesh(headGeo, headMat, n);
     this.headLightMesh.frustumCulled = false;
 
-    const tailGeo = new THREE.BoxGeometry(1.62, 0.12, 0.08);
-    tailGeo.translate(0, 0.56, -2.06);
+    const tailGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Taillights');
     const tailMat = new THREE.MeshStandardMaterial({
       color: '#ef4444',
       emissive: '#dc2626',
-      emissiveIntensity: 2.1,
-      roughness: 0.2,
+      emissiveIntensity: 2.2,
+      roughness: 0.18,
     });
     this.tailLightMesh = new THREE.InstancedMesh(tailGeo, tailMat, n);
     this.tailLightMesh.frustumCulled = false;
 
-    const wheelGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 14);
-    wheelGeo.rotateZ(Math.PI / 2);
+    const wheelGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Wheel');
     const wheelMat = new THREE.MeshStandardMaterial({
-      color: '#18181b',
-      roughness: 0.86,
+      color: '#1e222a',
+      roughness: 0.58,
+      metalness: 0.35,
     });
     this.wheelMesh = new THREE.InstancedMesh(wheelGeo, wheelMat, n * 4);
     this.wheelMesh.frustumCulled = false;

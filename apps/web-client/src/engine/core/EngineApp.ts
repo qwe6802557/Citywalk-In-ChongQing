@@ -114,7 +114,7 @@ export class EngineApp {
 
     const roadSegments = this.minimap.getRoads();
     this.worldScene.buildRoadMarkings(this.scene, roadSegments);
-    this.traffic.initialize(this.scene, roadSegments);
+    await this.traffic.initialize(this.scene, roadSegments, this.assetLoader);
     this.worldScene.bindPhysics(this.physics);
     this.navMesh.buildFromWalkableMeshes(this.worldScene.roadColliderMeshes);
 

@@ -36,7 +36,7 @@ const interactHint = computed(() => {
   }
   return props.snapshot.mode === LocomotionMode.Driving
     ? '[F] 下车漫游'
-    : '[F] 驾驶山城越野车';
+    : '[F] 驾驶山城超跑座驾';
 });
 
 const isSpeedActive = computed(
