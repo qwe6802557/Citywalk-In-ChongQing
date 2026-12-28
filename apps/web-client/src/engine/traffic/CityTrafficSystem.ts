@@ -411,10 +411,46 @@ export class CityTrafficSystem {
       throw new Error(`AI 车流资产缺少必需的流线车体网格: ${nodeName}`);
     }
     node.updateMatrixWorld(true);
-    const geom = node.geometry.clone();
-    // 烘焙 Meshopt 反量化矩阵至局部几何，保障 InstancedMesh 单矩阵实例化精准无缩放偏移
-    geom.applyMatrix4(node.matrixWorld);
-    return geom;
+    const src = node.geometry;
+    const posAttr = src.getAttribute('position');
+    if (!posAttr) {
+      throw new Error(`AI 车流网格缺少顶点位置属性: ${nodeName}`);
+    }
+
+    // Meshopt/KHR_mesh_quantization 导出的 position 为归一化 Int16Array；就地 applyMatrix4 写回会触发超 ±1m 顶点整数溢出回绕，必须反量化展开为 Float32Array
+    const worldPositions = new Float32Array(posAttr.count * 3);
+    const tempVec = new THREE.Vector3();
+    for (let i = 0; i < posAttr.count; i += 1) {
+      tempVec.fromBufferAttribute(posAttr, i).applyMatrix4(node.matrixWorld);
+      worldPositions[i * 3] = tempVec.x;
+      worldPositions[i * 3 + 1] = tempVec.y;
+      worldPositions[i * 3 + 2] = tempVec.z;
+    }
+
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(worldPositions, 3));
+
+    const normAttr = src.getAttribute('normal');
+    if (normAttr) {
+      const worldNormals = new Float32Array(normAttr.count * 3);
+      const normalMat = new THREE.Matrix3().getNormalMatrix(node.matrixWorld);
+      for (let i = 0; i < normAttr.count; i += 1) {
+        tempVec.fromBufferAttribute(normAttr, i).applyMatrix3(normalMat).normalize();
+        worldNormals[i * 3] = tempVec.x;
+        worldNormals[i * 3 + 1] = tempVec.y;
+        worldNormals[i * 3 + 2] = tempVec.z;
+      }
+      out.setAttribute('normal', new THREE.BufferAttribute(worldNormals, 3));
+    } else {
+      out.computeVertexNormals();
+    }
+
+    if (src.index) {
+      out.setIndex(src.index.clone());
+    }
+    out.computeBoundingBox();
+    out.computeBoundingSphere();
+    return out;
   }
 
   private async createInstancedBatches(
