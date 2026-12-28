@@ -58,12 +58,17 @@ export class PhysicsWorld {
   private lastCharacterGrounded = true;
   private currentSteering = 0;
   private lastVehicleBraking = false;
+  private lastEffectiveForwardMs = 0;
   private wheelRotationAngles = [0, 0, 0, 0];
+  private readonly prevChassisPos = new THREE.Vector3();
+  private hasPrevChassisPos = false;
 
   private static readonly GRAVITY_Y = -18.5;
   private static readonly CAPSULE_HALF_HEIGHT = 0.55;
   private static readonly CAPSULE_RADIUS = 0.35;
   private static readonly TRAFFIC_POOL_SIZE = 16;
+  private static readonly ZERO_VEC = { x: 0, y: 0, z: 0 };
+  private static readonly WHEEL_ROLL_DEADZONE_METERS = 0.0018;
 
   public async initialize(
     characterSpawn: THREE.Vector3,
@@ -232,23 +237,43 @@ export class PhysicsWorld {
     };
   }
 
-  /** 推进四轮射线悬挂载具物理控制（覆盖坡道扭矩、转向阻尼与后轮手刹漂移） */
+  /** 推进四轮射线悬挂载具物理控制（覆盖坡道扭矩、驻车电子手刹锁止与真实位移车轮滚动） */
   public updateVehicle(
     dt: number,
     cmd: PlayerInputCommand,
     occupied: boolean,
   ): VehiclePhysicsState {
-    const forwardSpeed = this.vehicleController.currentVehicleSpeed();
+    const preRot = this.chassisBody.rotation();
+    const preQuat = new THREE.Quaternion(preRot.x, preRot.y, preRot.z, preRot.w);
+    const preForwardVec = new THREE.Vector3(0, 0, 1).applyQuaternion(preQuat);
 
     if (dt > 0) {
+      const hasDriveInput = occupied && cmd.forward !== 0;
+      if (hasDriveInput && this.chassisBody.isSleeping()) {
+        // 从休眠状态起步前先清空残余速度，避免继承睡眠前瞬时阻尼向量
+        this.chassisBody.setLinvel(PhysicsWorld.ZERO_VEC, false);
+        this.chassisBody.setAngvel(PhysicsWorld.ZERO_VEC, false);
+        this.chassisBody.wakeUp();
+      }
+
+      const isSleeping = this.chassisBody.isSleeping();
+      const rawLinvel = this.chassisBody.linvel();
+      const signedForwardSpeed = isSleeping
+        ? 0
+        : rawLinvel.x * preForwardVec.x +
+          rawLinvel.y * preForwardVec.y +
+          rawLinvel.z * preForwardVec.z;
+
       if (occupied) {
-        const maxSteer = 0.52 / (1 + Math.abs(forwardSpeed) * 0.035);
+        const maxSteer = 0.52 / (1 + Math.abs(signedForwardSpeed) * 0.035);
         const targetSteer = -cmd.right * maxSteer;
         this.currentSteering = THREE.MathUtils.lerp(
           this.currentSteering,
           targetSteer,
           1 - Math.exp(-12 * dt),
         );
+        this.vehicleController.setWheelSteering(0, this.currentSteering);
+        this.vehicleController.setWheelSteering(1, this.currentSteering);
 
         let engineForce = 0;
         let frontBrake = 0;
@@ -256,28 +281,31 @@ export class PhysicsWorld {
         let serviceBraking = false;
 
         if (cmd.forward > 0) {
-          if (forwardSpeed < -1.2) {
-            frontBrake = 38;
-            rearBrake = 26;
+          if (signedForwardSpeed < -1.0) {
+            frontBrake = 44;
+            rearBrake = 32;
             serviceBraking = true;
           } else {
             engineForce = cmd.sprint ? 5600 : 4200;
           }
         } else if (cmd.forward < 0) {
-          if (forwardSpeed > 1.2) {
-            frontBrake = 42;
-            rearBrake = 30;
+          if (signedForwardSpeed > 1.0) {
+            frontBrake = 48;
+            rearBrake = 34;
             serviceBraking = true;
           } else {
             engineForce = -2600;
           }
+        } else if (Math.abs(signedForwardSpeed) < 0.65) {
+          frontBrake = 52;
+          rearBrake = 52;
         } else {
-          frontBrake = 2.5;
-          rearBrake = 2.5;
+          frontBrake = 3.5;
+          rearBrake = 3.5;
         }
 
         if (cmd.jumpOrHandbrake) {
-          rearBrake = 75;
+          rearBrake = 85;
           this.vehicleController.setWheelFrictionSlip(2, 1.35);
           this.vehicleController.setWheelFrictionSlip(3, 1.35);
         } else {
@@ -287,9 +315,6 @@ export class PhysicsWorld {
 
         this.lastVehicleBraking = serviceBraking || cmd.jumpOrHandbrake;
 
-        this.vehicleController.setWheelSteering(0, this.currentSteering);
-        this.vehicleController.setWheelSteering(1, this.currentSteering);
-
         for (let i = 0; i < 4; i += 1) {
           this.vehicleController.setWheelEngineForce(i, engineForce);
         }
@@ -297,41 +322,63 @@ export class PhysicsWorld {
         this.vehicleController.setWheelBrake(1, frontBrake);
         this.vehicleController.setWheelBrake(2, rearBrake);
         this.vehicleController.setWheelBrake(3, rearBrake);
+
+        if (!isSleeping) {
+          this.stepVehicleController(dt);
+          if (cmd.forward === 0) {
+            this.applyAutoHold(dt, 0.35);
+          }
+        }
       } else {
         this.lastVehicleBraking = false;
-        for (let i = 0; i < 4; i += 1) {
-          this.vehicleController.setWheelEngineForce(i, 0);
-          this.vehicleController.setWheelBrake(i, 24);
+        // 休眠驻车时跳过 updateVehicle，防止 Rapier 向休眠刚体持续注入虚假悬架速度
+        if (!isSleeping) {
+          for (let i = 0; i < 4; i += 1) {
+            this.vehicleController.setWheelEngineForce(i, 0);
+            this.vehicleController.setWheelBrake(i, 140);
+          }
+          this.stepVehicleController(dt);
+          this.applyAutoHold(dt, 0.45);
         }
       }
-
-      this.vehicleController.updateVehicle(
-        dt,
-        undefined,
-        undefined,
-        (collider) =>
-          collider.handle !== this.chassisCollider.handle &&
-          collider.handle !== this.characterCollider.handle &&
-          !this.trafficColliderHandles.has(collider.handle),
-      );
     }
 
     const tr = this.chassisBody.translation();
     const rot = this.chassisBody.rotation();
-    const linvel = this.chassisBody.linvel();
+    const sleepingNow = this.chassisBody.isSleeping();
     const quat = new THREE.Quaternion(rot.x, rot.y, rot.z, rot.w);
     const forwardVec = new THREE.Vector3(0, 0, 1).applyQuaternion(quat);
     const headingYaw = Math.atan2(forwardVec.x, forwardVec.z);
-    const totalSpeedKmh = Math.hypot(linvel.x, linvel.z) * 3.6;
+
+    let forwardDisp = 0;
+    if (dt > 0) {
+      if (this.hasPrevChassisPos && !sleepingNow) {
+        const dx = tr.x - this.prevChassisPos.x;
+        const dy = tr.y - this.prevChassisPos.y;
+        const dz = tr.z - this.prevChassisPos.z;
+        const rawDisp = dx * forwardVec.x + dy * forwardVec.y + dz * forwardVec.z;
+        if (Math.abs(rawDisp) > PhysicsWorld.WHEEL_ROLL_DEADZONE_METERS) {
+          forwardDisp = rawDisp;
+        }
+      }
+      this.prevChassisPos.set(tr.x, tr.y, tr.z);
+      this.hasPrevChassisPos = true;
+      this.lastEffectiveForwardMs = forwardDisp / dt;
+    }
+
+    const linvel = this.chassisBody.linvel();
+    const rawPlanarSpeed = sleepingNow ? 0 : Math.hypot(linvel.x, linvel.z);
+    const totalSpeedKmh = rawPlanarSpeed < 0.12 ? 0 : rawPlanarSpeed * 3.6;
 
     const wheels: WheelVisualState[] = [];
     for (let i = 0; i < 4; i += 1) {
       const conn = this.vehicleController.wheelChassisConnectionPointCs(i);
-      const radius = this.vehicleController.wheelRadius(i) ?? 0.4;
+      const radius = this.vehicleController.wheelRadius(i) ?? 0.42;
       const suspLen = this.vehicleController.wheelSuspensionLength(i) ?? 0.35;
       const steering = this.vehicleController.wheelSteering(i) ?? 0;
-      if (dt > 0) {
-        this.wheelRotationAngles[i] += (forwardSpeed / radius) * dt;
+      const rearHandbrakeLocked = occupied && cmd.jumpOrHandbrake && i >= 2;
+      if (dt > 0 && forwardDisp !== 0 && !rearHandbrakeLocked) {
+        this.wheelRotationAngles[i] += forwardDisp / radius;
       }
 
       wheels.push({
@@ -348,7 +395,7 @@ export class PhysicsWorld {
       quaternion: quat,
       yaw: headingYaw,
       speedKmh: totalSpeedKmh,
-      forwardSpeedMs: forwardSpeed,
+      forwardSpeedMs: this.lastEffectiveForwardMs,
       steering: this.currentSteering,
       isBraking: this.lastVehicleBraking,
       wheels,
@@ -398,6 +445,12 @@ export class PhysicsWorld {
     this.lastCharacterGrounded = true;
     this.currentSteering = 0;
     this.lastVehicleBraking = false;
+    this.lastEffectiveForwardMs = 0;
+    this.wheelRotationAngles = [0, 0, 0, 0];
+    this.prevChassisPos.copy(vehiclePos);
+    this.hasPrevChassisPos = false;
+    this.vehicleController.setWheelSteering(0, 0);
+    this.vehicleController.setWheelSteering(1, 0);
 
     const charTarget = { x: characterPos.x, y: characterPos.y, z: characterPos.z };
     this.characterBody.setTranslation(charTarget, true);
@@ -502,6 +555,8 @@ export class PhysicsWorld {
     this.chassisCollider = this.world.createCollider(colliderDesc, this.chassisBody);
 
     this.vehicleController = this.world.createVehicleController(this.chassisBody);
+    this.vehicleController.indexUpAxis = 1;
+    this.vehicleController.setIndexForwardAxis = 2;
 
     const wheelPositions = [
       { x: -0.92, y: -0.05, z: 1.42 },
@@ -510,7 +565,8 @@ export class PhysicsWorld {
       { x: 0.92, y: -0.05, z: -1.38 },
     ];
     const suspensionDir = { x: 0, y: -1, z: 0 };
-    const axleDir = { x: 1, y: 0, z: 0 };
+    // 右手系下 axle(-X) × suspension(-Y) = +Z，严格对齐车头朝向
+    const axleDir = { x: -1, y: 0, z: 0 };
 
     wheelPositions.forEach((pos, index) => {
       this.vehicleController.addWheel(pos, suspensionDir, axleDir, 0.36, 0.42);
@@ -522,6 +578,57 @@ export class PhysicsWorld {
       this.vehicleController.setWheelFrictionSlip(index, 2.8);
       this.vehicleController.setWheelSideFrictionStiffness(index, 1.9);
     });
+    this.prevChassisPos.copy(spawnPos);
+    this.hasPrevChassisPos = false;
+  }
+
+  private stepVehicleController(dt: number): void {
+    this.vehicleController.updateVehicle(
+      dt,
+      undefined,
+      undefined,
+      (collider) =>
+        collider.handle !== this.chassisCollider.handle &&
+        collider.handle !== this.characterCollider.handle &&
+        !this.trafficColliderHandles.has(collider.handle),
+    );
+  }
+
+  /** 坡道电子驻车与 Auto-Hold：当接地车辆减速至阈值以下时快速消除溜坡微动并进入休眠锁止 */
+  private applyAutoHold(dt: number, engageSpeedMs: number): void {
+    let contactCount = 0;
+    for (let i = 0; i < 4; i += 1) {
+      if (this.vehicleController.wheelIsInContact(i)) {
+        contactCount += 1;
+      }
+    }
+    if (contactCount < 2) {
+      return;
+    }
+
+    const lv = this.chassisBody.linvel();
+    const av = this.chassisBody.angvel();
+    const planarSpeed = Math.hypot(lv.x, lv.z);
+    if (planarSpeed >= engageSpeedMs || Math.abs(lv.y) >= 0.45) {
+      return;
+    }
+
+    const damp = Math.exp(-18 * dt);
+    const nextLv = { x: lv.x * damp, y: lv.y * damp, z: lv.z * damp };
+    const nextAv = { x: av.x * damp, y: av.y * damp, z: av.z * damp };
+
+    if (
+      Math.hypot(nextLv.x, nextLv.y, nextLv.z) < 0.08 &&
+      Math.hypot(nextAv.x, nextAv.y, nextAv.z) < 0.08
+    ) {
+      this.chassisBody.setLinvel(PhysicsWorld.ZERO_VEC, false);
+      this.chassisBody.setAngvel(PhysicsWorld.ZERO_VEC, false);
+      this.chassisBody.sleep();
+      return;
+    }
+
+    this.chassisBody.setLinvel(nextLv, false);
+    this.chassisBody.setAngvel(nextAv, false);
   }
 
   private initTrafficColliderPool(): void {

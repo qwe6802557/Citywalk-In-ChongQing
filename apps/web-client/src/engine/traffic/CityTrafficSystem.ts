@@ -218,7 +218,9 @@ export class CityTrafficSystem {
 
       ag.braking = accel < -1.1 || (ag.speedMs < 0.6 && minGap < 8.5);
       ag.s += ag.speedMs * dt;
-      ag.wheelAngle += (ag.speedMs / 0.36) * dt;
+      if (ag.speedMs > 0.08) {
+        ag.wheelAngle += (ag.speedMs / 0.36) * dt;
+      }
 
       if (ag.s >= lane.totalLength) {
         const overflow = ag.s - lane.totalLength;
