@@ -8,11 +8,13 @@ import type {
 import { HeroCharacterActor } from '@/engine/entities/character/HeroCharacterActor';
 import { HeroVehicleActor } from '@/engine/entities/vehicle/HeroVehicleActor';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
-import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import type { RadarPackData, RadarRoadSegment } from '@/engine/minimap/RadarTypes';
 import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import { ChongqingSkyBuilder } from '@/engine/world/atmosphere/ChongqingSkyBuilder';
 import { CityMaterialUpgrader } from '@/engine/world/materials/CityMaterialUpgrader';
 import { RoadMarkingsBuilder } from '@/engine/world/materials/RoadMarkingsBuilder';
+import { ChongqingSignageBuilder } from '@/engine/world/props/ChongqingSignageBuilder';
+import { StreetFurnitureBuilder } from '@/engine/world/props/StreetFurnitureBuilder';
 import type { LightingPreset } from '@/game/types';
 
 /** 地标巡礼观景点空间姿态契约 */
@@ -65,6 +67,8 @@ export class YuzhongWorldScene {
   private readonly heroVehicle = new HeroVehicleActor();
   private readonly materialUpgrader = new CityMaterialUpgrader();
   private readonly roadMarkings = new RoadMarkingsBuilder();
+  private readonly streetFurniture = new StreetFurnitureBuilder();
+  private readonly chongqingSignage = new ChongqingSignageBuilder();
   private skyBuilder: ChongqingSkyBuilder | null = null;
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
@@ -162,19 +166,38 @@ export class YuzhongWorldScene {
     this.roadMarkings.build(scene, roads);
   }
 
+  /** 基于全城路网、地形高程与建筑轮廓批量构建路灯、护栏、黄桷树与重庆夜色发光中文招牌 */
+  public buildStreetLifeAndSignage(
+    scene: THREE.Scene,
+    pack: RadarPackData,
+    sampleTerrainY: (worldX: number, worldZ: number) => number,
+  ): void {
+    this.streetFurniture.build(
+      scene,
+      pack,
+      this.meta.viewpoints,
+      sampleTerrainY,
+      this.currentPreset,
+    );
+    this.chongqingSignage.build(scene, pack, this.currentPreset);
+  }
+
   public dispose(): void {
     this.heroCharacter.dispose();
     this.materialUpgrader.dispose();
     this.roadMarkings.dispose();
+    this.streetFurniture.dispose();
+    this.chongqingSignage.dispose();
     this.skyBuilder?.dispose();
   }
 
-  /** 更新两江微浪起伏与波纹法线滚动，并令太阳阴影视锥跟随主角保持近景阴影锐利 */
+  /** 更新两江微浪起伏与波纹法线滚动，并令太阳阴影视锥与近景路灯实光跟随主角 */
   public updateAtmosphereAndShadowFocus(elapsedTime: number, focusPos: THREE.Vector3): void {
     if (this.waterNode) {
       this.waterNode.position.y = Math.sin(elapsedTime * 0.85) * 0.07;
     }
     this.materialUpgrader.update(elapsedTime);
+    this.streetFurniture.update(focusPos);
 
     const snap = 8;
     const sx = Math.round(focusPos.x / snap) * snap;
@@ -207,6 +230,8 @@ export class YuzhongWorldScene {
     }
 
     this.materialUpgrader.applyLightingPreset(preset);
+    this.streetFurniture.applyLightingPreset(preset);
+    this.chongqingSignage.applyLightingPreset(preset);
 
     if (preset === 'dusk') {
       scene.fog = new THREE.FogExp2('#1b2640', 0.00068);

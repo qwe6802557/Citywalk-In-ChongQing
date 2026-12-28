@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { TransitAudioSource } from '@/engine/audio/TransitAudioSynth';
 
 export interface TransitLineSpec {
   id: string;
@@ -130,6 +131,8 @@ export class TransitSystem {
   private readonly tempChord = new THREE.Vector3();
   private readonly tempMatrix = new THREE.Matrix4();
   private readonly upAxis = new THREE.Vector3(0, 1, 0);
+  private readonly audioFwd = new THREE.Vector3();
+  private readonly audioSourcePool: TransitAudioSource[] = [];
 
   public async load(scene: THREE.Scene, url = '/chunks/yuzhong_0_0.transit.json'): Promise<void> {
     const res = await fetch(url);
@@ -279,6 +282,45 @@ export class TransitSystem {
       forward,
       speedKmh: tr.currentSpeedMs * 3.6,
     };
+  }
+
+  /** 导出各条轨道线距听者最近车厢的三维声源坐标与速度向量，供 3D 空间多普勒合成器消费 */
+  public getAudioSources(listenerPos: THREE.Vector3): readonly TransitAudioSource[] {
+    while (this.audioSourcePool.length < this.trains.length) {
+      this.audioSourcePool.push({
+        lineId: '',
+        kind: 'monorail',
+        position: new THREE.Vector3(),
+        velocity: new THREE.Vector3(),
+        speedMs: 0,
+        isDwelling: false,
+      });
+    }
+
+    for (let i = 0; i < this.trains.length; i += 1) {
+      const tr = this.trains[i];
+      let nearestCar = tr.carMeshes[0];
+      let bestDistSq = Infinity;
+      for (const car of tr.carMeshes) {
+        const dSq = car.position.distanceToSquared(listenerPos);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          nearestCar = car;
+        }
+      }
+
+      this.audioFwd.set(0, 0, tr.direction).applyQuaternion(nearestCar.quaternion).normalize();
+      const slot = this.audioSourcePool[i];
+      slot.lineId = tr.spec.id;
+      slot.kind = tr.spec.kind;
+      slot.position.copy(nearestCar.position);
+      slot.velocity.copy(this.audioFwd).multiplyScalar(tr.currentSpeedMs);
+      slot.speedMs = tr.currentSpeedMs;
+      slot.isDwelling = tr.dwellTimer > 0;
+    }
+
+    this.audioSourcePool.length = this.trains.length;
+    return this.audioSourcePool;
   }
 
   /** 导出所有在线列车各节车厢位置供左下角 GTA 3D 雷达实时绘制编组光标 */

@@ -54,4 +54,8 @@ export interface HudSnapshot {
   headlightsOn: boolean;
   /** [Tab] 山城战术导览与系统菜单是否展开 */
   menuOpen: boolean;
+  /** Web Audio 3D 空间环境音效是否处于静音状态 */
+  audioMuted: boolean;
+  /** 浏览器 AudioContext 是否已随用户手势解锁激活 */
+  audioUnlocked: boolean;
 }

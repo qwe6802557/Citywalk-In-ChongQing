@@ -74,6 +74,16 @@ export class MinimapRenderer {
     return this.pack ? this.pack.roads : [];
   }
 
+  /** 暴露已解析的完整雷达空间包，供街景道具、中文招牌与空间环境音效共享地理底座 */
+  public getRadarPack(): RadarPackData | null {
+    return this.pack;
+  }
+
+  /** 按世界坐标双线性采样渝中半岛地形高程（米） */
+  public sampleTerrainHeight(worldX: number, worldZ: number): number {
+    return this.sampleTerrainY(worldX, worldZ);
+  }
+
   public toggleZoomMode(): RadarZoomMode {
     this.zoomMode = this.zoomMode === 'street' ? 'peninsula' : 'street';
     return this.zoomMode;

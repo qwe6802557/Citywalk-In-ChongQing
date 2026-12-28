@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 import { encodeTransformPacket, LocomotionMode } from '@chongqing/protocol';
+import { SpatialAudioEngine } from '@/engine/audio/SpatialAudioEngine';
 import { ThirdPersonCamera } from '@/engine/camera/ThirdPersonCamera';
 import { AssetLoader } from '@/engine/core/AssetLoader';
 import {
@@ -41,6 +42,7 @@ export class EngineApp {
   private readonly traffic = new CityTrafficSystem();
   private readonly chunkStreamer = new ChunkStreamer(256, 1);
   private readonly worldScene = new YuzhongWorldScene();
+  private readonly spatialAudio = new SpatialAudioEngine();
   private readonly ecs: GameEcsRegistry = createGameEcsRegistry();
 
   private cameraController!: ThirdPersonCamera;
@@ -129,6 +131,12 @@ export class EngineApp {
 
     const roadSegments = this.minimap.getRoads();
     this.worldScene.buildRoadMarkings(this.scene, roadSegments);
+    const radarPack = this.minimap.getRadarPack();
+    if (radarPack) {
+      this.worldScene.buildStreetLifeAndSignage(this.scene, radarPack, (x, z) =>
+        this.minimap.sampleTerrainHeight(x, z),
+      );
+    }
     await this.traffic.initialize(this.scene, roadSegments, this.assetLoader);
     this.worldScene.bindPhysics(this.physics);
     this.navMesh.buildFromWalkableMeshes(this.worldScene.roadColliderMeshes);
@@ -181,6 +189,11 @@ export class EngineApp {
   /** 独立开关主角山城越野车双聚光远光大灯 */
   public toggleHeadlights(): void {
     this.headlightsOn = !this.headlightsOn;
+  }
+
+  /** 一键静音或恢复 Web Audio 3D 空间环境音效 */
+  public toggleAudioMuted(): void {
+    this.spatialAudio.toggleMuted();
   }
 
   /** 开关 [Tab] 山城战术导览与系统菜单 */
@@ -293,6 +306,7 @@ export class EngineApp {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResizeBound);
     this.input.dispose();
+    this.spatialAudio.dispose();
     this.postProcess?.dispose();
     this.worldScene.dispose();
     this.assetLoader.dispose();
@@ -337,6 +351,9 @@ export class EngineApp {
     }
     if (this.input.consumeTransitCycle()) {
       this.cycleTransitRide();
+    }
+    if (this.input.consumeAudioMuteToggle()) {
+      this.toggleAudioMuted();
     }
     const jumpIdx = this.input.consumeLandmarkJumpIndex();
     if (jumpIdx >= 0) {
@@ -521,6 +538,30 @@ export class EngineApp {
       occluders: isTransit ? [] : this.worldScene.occluders,
     });
 
+    const groundY = this.minimap.sampleTerrainHeight(activePosition.x, activePosition.z);
+    const waterY = this.worldScene.getBaseWaterY();
+    const riverProximity = THREE.MathUtils.clamp(1 - (groundY - waterY) / 28, 0, 1);
+    this.spatialAudio.update({
+      dt: frameDt,
+      camera: this.cameraController.camera,
+      vehicle: {
+        position: this.renderVehPos,
+        speedKmh: vehicleState.speedKmh,
+        throttleInput: vehicleState.throttleInput,
+        steering: vehicleState.steering,
+        isBraking: vehicleState.isBraking,
+        isHandbraking: vehicleState.isHandbraking,
+        occupied: isDriving,
+      },
+      transitSources: this.transit.getAudioSources(this.cameraController.camera.position),
+      ambient: {
+        heightAboveWater: Math.max(0, activePosition.y - waterY),
+        riverProximity,
+        speedKmh: activeSpeedKmh,
+        lightingPreset: this.worldScene.getLightingPreset(),
+      },
+    });
+
     this.postProcess.render();
 
     this.minimap.renderFrame({
@@ -576,6 +617,8 @@ export class EngineApp {
         characterAnimState: this.worldScene.getCharacterAnimState(),
         headlightsOn: this.headlightsOn,
         menuOpen: this.menuOpen,
+        audioMuted: this.spatialAudio.isMuted(),
+        audioUnlocked: this.spatialAudio.isUnlocked(),
       });
     }
   }

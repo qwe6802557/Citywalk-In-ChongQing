@@ -29,7 +29,9 @@ export interface VehiclePhysicsState {
   speedKmh: number;
   forwardSpeedMs: number;
   steering: number;
+  throttleInput: number;
   isBraking: boolean;
+  isHandbraking: boolean;
   wheels: WheelVisualState[];
 }
 
@@ -57,7 +59,9 @@ export class PhysicsWorld {
   private lastCharacterSpeedKmh = 0;
   private lastCharacterGrounded = true;
   private currentSteering = 0;
+  private lastThrottleInput = 0;
   private lastVehicleBraking = false;
+  private lastVehicleHandbraking = false;
   private lastEffectiveForwardMs = 0;
   private wheelRotationAngles = [0, 0, 0, 0];
   private readonly prevChassisPos = new THREE.Vector3();
@@ -314,6 +318,9 @@ export class PhysicsWorld {
         }
 
         this.lastVehicleBraking = serviceBraking || cmd.jumpOrHandbrake;
+        this.lastVehicleHandbraking = cmd.jumpOrHandbrake;
+        this.lastThrottleInput =
+          engineForce !== 0 ? (cmd.sprint ? 1.0 : 0.72) : 0;
 
         for (let i = 0; i < 4; i += 1) {
           this.vehicleController.setWheelEngineForce(i, engineForce);
@@ -331,6 +338,8 @@ export class PhysicsWorld {
         }
       } else {
         this.lastVehicleBraking = false;
+        this.lastVehicleHandbraking = false;
+        this.lastThrottleInput = 0;
         // 休眠驻车时跳过 updateVehicle，防止 Rapier 向休眠刚体持续注入虚假悬架速度
         if (!isSleeping) {
           for (let i = 0; i < 4; i += 1) {
@@ -397,7 +406,9 @@ export class PhysicsWorld {
       speedKmh: totalSpeedKmh,
       forwardSpeedMs: this.lastEffectiveForwardMs,
       steering: this.currentSteering,
+      throttleInput: this.lastThrottleInput,
       isBraking: this.lastVehicleBraking,
+      isHandbraking: this.lastVehicleHandbraking,
       wheels,
     };
   }
@@ -407,7 +418,9 @@ export class PhysicsWorld {
     this.charVelX = 0;
     this.charVelZ = 0;
     this.lastCharacterSpeedKmh = 0;
+    this.lastThrottleInput = 0;
     this.lastVehicleBraking = false;
+    this.lastVehicleHandbraking = false;
     if (enteringVehicle) {
       this.characterCollider.setEnabled(false);
       return;
@@ -444,7 +457,9 @@ export class PhysicsWorld {
     this.lastCharacterSpeedKmh = 0;
     this.lastCharacterGrounded = true;
     this.currentSteering = 0;
+    this.lastThrottleInput = 0;
     this.lastVehicleBraking = false;
+    this.lastVehicleHandbraking = false;
     this.lastEffectiveForwardMs = 0;
     this.wheelRotationAngles = [0, 0, 0, 0];
     this.prevChassisPos.copy(vehiclePos);

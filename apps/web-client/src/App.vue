@@ -34,6 +34,8 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   characterAnimState: 'Idle',
   headlightsOn: true,
   menuOpen: false,
+  audioMuted: false,
+  audioUnlocked: false,
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
@@ -46,6 +48,10 @@ function handleToggleLighting(): void {
 
 function handleToggleHeadlights(): void {
   engineInstance?.toggleHeadlights();
+}
+
+function handleToggleAudioMuted(): void {
+  engineInstance?.toggleAudioMuted();
 }
 
 function handleToggleMenu(): void {
@@ -125,6 +131,7 @@ onBeforeUnmount(() => {
       :snapshot="hudSnapshot"
       @toggle-lighting="handleToggleLighting"
       @toggle-headlights="handleToggleHeadlights"
+      @toggle-audio-muted="handleToggleAudioMuted"
       @toggle-menu="handleToggleMenu"
       @close-menu="handleCloseMenu"
       @cycle-transit="handleCycleTransit"

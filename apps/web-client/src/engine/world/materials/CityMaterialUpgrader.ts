@@ -5,6 +5,10 @@ import {
   type FacadeTextureSet,
 } from '@/engine/world/materials/ProceduralTextureFactory';
 import {
+  createAntiMoireWaterMaterial,
+  type WaterSurfaceController,
+} from '@/engine/world/materials/WaterMaterialBuilder';
+import {
   applyBuildingBoxUvs,
   applyWorldPlanarUvs,
 } from '@/engine/world/materials/WorldUvProjector';
@@ -25,7 +29,7 @@ interface EmissiveControlEntry {
 export class CityMaterialUpgrader {
   private readonly textures: CityTextureLibrary;
   private readonly emissiveControls: EmissiveControlEntry[] = [];
-  private waterMaterial: THREE.MeshStandardMaterial | null = null;
+  private waterSurface: WaterSurfaceController | null = null;
 
   constructor() {
     this.textures = createCityTextureLibrary();
@@ -77,6 +81,14 @@ export class CityMaterialUpgrader {
         matNames.includes('Mat_TwoRivers_Water')
       ) {
         applyWorldPlanarUvs(node, 48);
+        if (!this.waterSurface) {
+          this.waterSurface = createAntiMoireWaterMaterial(
+            this.textures.waterNormalMap,
+            initialPreset,
+          );
+        }
+        node.material = this.waterSurface.material;
+        return;
       }
 
       for (const rawMat of mats) {
@@ -99,19 +111,17 @@ export class CityMaterialUpgrader {
       entry.material.emissiveIntensity = isDusk ? entry.duskIntensity : entry.dayIntensity;
     }
 
-    if (this.waterMaterial) {
-      this.waterMaterial.color.set(isDusk ? '#102236' : '#2a5a78');
-      this.waterMaterial.envMapIntensity = isDusk ? 1.85 : 1.35;
-    }
+    this.waterSurface?.applyLightingPreset(preset);
   }
 
-  /** 驱动嘉陵江与长江交汇水面微浪法线平滑流动 */
+  /** 驱动嘉陵江与长江交汇水面双尺度波纹平滑流动 */
   public update(elapsedSeconds: number): void {
-    const waterNormal = this.textures.waterNormalMap;
-    waterNormal.offset.set(elapsedSeconds * 0.022, elapsedSeconds * 0.014);
+    this.waterSurface?.update(elapsedSeconds);
   }
 
   public dispose(): void {
+    this.waterSurface?.dispose();
+    this.waterSurface = null;
     this.textures.dispose();
   }
 
@@ -166,16 +176,6 @@ export class CityMaterialUpgrader {
         mat.bumpScale = 0.09;
         mat.roughness = 0.9;
         mat.needsUpdate = true;
-        break;
-      case 'Mat_TwoRivers_Water':
-        mat.color.set('#102236');
-        mat.normalMap = this.textures.waterNormalMap;
-        mat.normalScale.set(0.38, 0.38);
-        mat.roughness = 0.11;
-        mat.metalness = 0.34;
-        mat.envMapIntensity = 1.85;
-        mat.needsUpdate = true;
-        this.waterMaterial = mat;
         break;
       case 'Mat_RFC_SailCurtainGlass':
       case 'Mat_WFC_SapphireGlass':

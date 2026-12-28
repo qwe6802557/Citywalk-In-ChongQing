@@ -40,6 +40,9 @@ function configureTexture(
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
   tex.anisotropy = anisotropy;
   tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.needsUpdate = true;
@@ -298,9 +301,9 @@ function buildTerrainDetailTexture(): THREE.CanvasTexture {
   return configureTexture(canvas, true);
 }
 
-/** 合成四边严格周期无缝拼接的两江江面波纹切线空间法线贴图 */
+/** 合成四边严格周期无缝拼接的各向同性柔和波纹法线贴图，规避远景低角度斜向高频摩尔纹 */
 function buildSeamlessWaterNormalMap(): THREE.CanvasTexture {
-  const size = 256;
+  const size = 512;
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = size;
   const ctx = canvas.getContext('2d')!;
@@ -308,13 +311,14 @@ function buildSeamlessWaterNormalMap(): THREE.CanvasTexture {
   const data = img.data;
 
   const twoPi = Math.PI * 2;
+  // 选用多方向低中频谐波组合，移除易在掠射角引发斜向拍频条纹的高频对角项
   const waveTerms: Array<[number, number, number, number]> = [
-    [2, 3, 0.42, 0.2],
-    [5, -2, 0.28, 1.4],
-    [-4, 6, 0.22, 2.7],
-    [9, 5, 0.14, 0.8],
-    [-8, -7, 0.12, 4.1],
-    [13, -9, 0.08, 1.9],
+    [1, 2, 0.44, 0.3],
+    [2, -1, 0.38, 1.5],
+    [-2, 3, 0.3, 2.6],
+    [3, 2, 0.24, 0.9],
+    [-4, -1, 0.16, 4.1],
+    [1, -5, 0.12, 2.2],
   ];
 
   for (let y = 0; y < size; y += 1) {
@@ -330,8 +334,8 @@ function buildSeamlessWaterNormalMap(): THREE.CanvasTexture {
         dhdv += d * fy;
       }
 
-      const nx = -dhdu * 0.11;
-      const ny = -dhdv * 0.11;
+      const nx = -dhdu * 0.085;
+      const ny = -dhdv * 0.085;
       const nz = 1.0;
       const invLen = 1 / Math.hypot(nx, ny, nz);
 
@@ -344,7 +348,7 @@ function buildSeamlessWaterNormalMap(): THREE.CanvasTexture {
   }
 
   ctx.putImageData(img, 0, 0);
-  return configureTexture(canvas, false, 4);
+  return configureTexture(canvas, false, 16);
 }
 
 /** 一次性生成全城所有程序化 PBR 材质贴图库并支持统一释放 */

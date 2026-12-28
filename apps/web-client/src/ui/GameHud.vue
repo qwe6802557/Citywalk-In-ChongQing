@@ -13,6 +13,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   toggleLighting: [];
   toggleHeadlights: [];
+  toggleAudioMuted: [];
   toggleMenu: [];
   closeMenu: [];
   cycleTransit: [];
@@ -126,6 +127,7 @@ const isSpeedActive = computed(
         @close="emit('closeMenu')"
         @toggle-lighting="emit('toggleLighting')"
         @toggle-headlights="emit('toggleHeadlights')"
+        @toggle-audio-muted="emit('toggleAudioMuted')"
         @cycle-transit="emit('cycleTransit')"
         @toggle-radar-zoom="emit('toggleRadarZoom')"
         @toggle-telemetry="showTelemetry = !showTelemetry"

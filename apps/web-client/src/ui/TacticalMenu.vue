@@ -11,6 +11,7 @@ const emit = defineEmits<{
   close: [];
   toggleLighting: [];
   toggleHeadlights: [];
+  toggleAudioMuted: [];
   cycleTransit: [];
   toggleRadarZoom: [];
   toggleTelemetry: [];
@@ -92,6 +93,22 @@ const emit = defineEmits<{
               </span>
             </button>
 
+            <button type="button" class="control-row" @click="emit('toggleAudioMuted')">
+              <span class="ctrl-name">3D 空间环境音效（引擎 / 轻轨 / 江风）</span>
+              <span
+                class="ctrl-val"
+                :class="{ 'is-on': !snapshot.audioMuted && snapshot.audioUnlocked }"
+              >
+                {{
+                  snapshot.audioMuted
+                    ? '已静音'
+                    : snapshot.audioUnlocked
+                      ? '运行中'
+                      : '点击画面唤醒'
+                }} · [V]
+              </span>
+            </button>
+
             <button type="button" class="control-row" @click="emit('toggleRadarZoom')">
               <span class="ctrl-name">左下角 3D 立体雷达视野</span>
               <span class="ctrl-val">
@@ -112,6 +129,7 @@ const emit = defineEmits<{
             <span>Shift 冲刺</span>
             <span>Space 跳跃/手刹</span>
             <span>F 上下车</span>
+            <span>V 静音</span>
             <span>点击画面 锁定自由视角</span>
           </div>
         </div>

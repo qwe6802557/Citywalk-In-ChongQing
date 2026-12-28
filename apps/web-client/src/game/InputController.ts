@@ -11,6 +11,7 @@ export class InputController {
   private radarZoomToggleQueued = false;
   private transitCycleQueued = false;
   private menuToggleQueued = false;
+  private audioMuteToggleQueued = false;
   private landmarkIndexQueued = -1;
   private pointerLocked = false;
   private menuOpen = false;
@@ -61,6 +62,9 @@ export class InputController {
       }
       if (event.code === 'KeyT' && !event.repeat) {
         this.transitCycleQueued = true;
+      }
+      if (event.code === 'KeyV' && !event.repeat) {
+        this.audioMuteToggleQueued = true;
       }
       if (!event.repeat && event.code.startsWith('Digit')) {
         const idx = Number(event.code.slice(5)) - 1;
@@ -161,6 +165,13 @@ export class InputController {
   public consumeTransitCycle(): boolean {
     const triggered = this.transitCycleQueued;
     this.transitCycleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 V 键 3D 空间环境音效静音切换请求 */
+  public consumeAudioMuteToggle(): boolean {
+    const triggered = this.audioMuteToggleQueued;
+    this.audioMuteToggleQueued = false;
     return triggered;
   }
 
