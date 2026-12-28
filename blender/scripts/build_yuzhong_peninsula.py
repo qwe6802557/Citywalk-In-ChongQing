@@ -16,7 +16,7 @@ import bpy
 from mathutils import Vector
 
 
-REPO_ROOT = Path(r"D:\personalProject\Citywalk-In-ChongQing")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SPEC_PATH = REPO_ROOT / "blender" / "raw-exports" / "gis-cache" / "yuzhong_3d_spec.json"
 BLEND_SAVE_PATH = REPO_ROOT / "blender" / "scenes" / "yuzhong_peninsula.blend"
 RAW_GLB_OUT_PATH = REPO_ROOT / "blender" / "raw-exports" / "yuzhong_0_0_raw.glb"
@@ -567,57 +567,57 @@ def build_and_export() -> dict:
             {
                 "id": "hongyadong",
                 "label": "洪崖洞吊脚楼",
-                "x": -175.12,
-                "y": 17.0,
-                "z": -220.03,
-                "yaw": -2.991,
-                "vehicleX": -180.01,
-                "vehicleY": 17.2,
-                "vehicleZ": -218.27
+                "x": -225.0,
+                "y": 18.8,
+                "z": -193.0,
+                "yaw": -1.908,
+                "vehicleX": -218.5,
+                "vehicleY": 18.9,
+                "vehicleZ": -195.2
             },
             {
                 "id": "jiefangbei",
                 "label": "解放碑纪念碑",
-                "x": -339.29,
-                "y": 79.88,
-                "z": 394.51,
-                "yaw": 0.646,
-                "vehicleX": -334.25,
-                "vehicleY": 80.06,
-                "vehicleZ": 393.23
+                "x": -328.0,
+                "y": 79.7,
+                "z": 404.0,
+                "yaw": 0.737,
+                "vehicleX": -322.5,
+                "vehicleY": 79.8,
+                "vehicleZ": 405.5
             },
             {
                 "id": "raffles",
                 "label": "来福士水晶连廊",
-                "x": 440.12,
-                "y": 37.98,
-                "z": -420.37,
-                "yaw": -1.119,
-                "vehicleX": 434.95,
-                "vehicleY": 37.54,
-                "vehicleZ": -419.85
+                "x": 60.0,
+                "y": 10.6,
+                "z": -860.0,
+                "yaw": -2.174,
+                "vehicleX": 52.0,
+                "vehicleY": 10.7,
+                "vehicleZ": -862.0
             },
             {
                 "id": "qiansimen",
                 "label": "千厮门天梭塔",
                 "x": -99.29,
-                "y": 40.16,
+                "y": 44.95,
                 "z": -310.32,
                 "yaw": 0.349,
                 "vehicleX": -97.39,
-                "vehicleY": 40.11,
+                "vehicleY": 45.0,
                 "vehicleZ": -305.48
             },
             {
                 "id": "liziba_pierce",
                 "label": "轻轨穿楼观景台",
-                "x": -334.2,
-                "y": 16.47,
-                "z": -170.29,
-                "yaw": -2.96,
-                "vehicleX": -339.41,
-                "vehicleY": 16.87,
-                "vehicleZ": -168.86
+                "x": -382.0,
+                "y": 18.4,
+                "z": -162.0,
+                "yaw": -2.138,
+                "vehicleX": -388.0,
+                "vehicleY": 18.6,
+                "vehicleZ": -160.2
             }
         ],
     }

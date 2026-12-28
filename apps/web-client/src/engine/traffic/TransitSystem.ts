@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { TransitAudioSource } from '@/engine/audio/TransitAudioSynth';
+import type { LightingPreset } from '@/game/types';
 
 export interface TransitLineSpec {
   id: string;
@@ -132,7 +133,11 @@ export class TransitSystem {
   private readonly tempMatrix = new THREE.Matrix4();
   private readonly upAxis = new THREE.Vector3(0, 1, 0);
   private readonly audioFwd = new THREE.Vector3();
+  private readonly ridePos = new THREE.Vector3();
+  private readonly rideFwd = new THREE.Vector3();
   private readonly audioSourcePool: TransitAudioSource[] = [];
+  private readonly windowGlowMats: THREE.MeshStandardMaterial[] = [];
+  private readonly headLightMats: THREE.MeshStandardMaterial[] = [];
 
   public async load(scene: THREE.Scene, url = '/chunks/yuzhong_0_0.transit.json'): Promise<void> {
     const res = await fetch(url);
@@ -257,7 +262,19 @@ export class TransitSystem {
     return this.trains.length;
   }
 
-  /** 获取指定轨道列车的实时观景跟拍锚点与车厢行驶状态 */
+  /** 按昼夜时段调节轨道列车车窗内透与车头灯自发光，防止暮色过曝刺眼及日间亮黄 */
+  public applyLightingPreset(preset: LightingPreset): void {
+    const isDusk = preset === 'dusk';
+    for (const mat of this.windowGlowMats) {
+      mat.color.set(isDusk ? '#f5e1a8' : '#263445');
+      mat.emissiveIntensity = isDusk ? 0.92 : 0.04;
+    }
+    for (const mat of this.headLightMats) {
+      mat.emissiveIntensity = isDusk ? 1.9 : 0.45;
+    }
+  }
+
+  /** 获取指定轨道列车的实时无遮挡全景观景锚点（2号线车头穿楼视角 / 6号线江面侧上方伴飞跨江全景） */
   public getRideView(lineIndex: number): TransitRideView | null {
     if (lineIndex < 0 || lineIndex >= this.trains.length) {
       return null;
@@ -266,20 +283,43 @@ export class TransitSystem {
     const leadIndex = tr.direction === 1 ? tr.carMeshes.length - 1 : 0;
     const leadMesh = tr.carMeshes[leadIndex];
 
-    const forward = new THREE.Vector3(0, 0, tr.direction).applyQuaternion(leadMesh.quaternion).normalize();
-    const statusText =
-      tr.dwellTimer > 0 && tr.stationArcS !== null && Math.abs(tr.centerS - tr.stationArcS) < 2
-        ? '穿楼站厅停靠上下客中'
-        : tr.dwellTimer > 0
-          ? '隧道折返待发中'
-          : '区间全速运行中';
+    this.rideFwd.set(0, 0, tr.direction).applyQuaternion(leadMesh.quaternion).normalize();
+    if (tr.spec.kind === 'metro') {
+      // 6 号线采用千厮门大桥西侧高空江面伴飞位，彻底避开桥腹黑顶板并顺览红塔桁架、列车、嘉陵江与洪崖洞夜景
+      const westX = -Math.abs(this.rideFwd.z);
+      const westZ = this.rideFwd.x * Math.sign(this.rideFwd.z || 1);
+      const westLen = Math.hypot(westX, westZ) || 1;
+      this.ridePos
+        .copy(leadMesh.position)
+        .addScaledVector(this.rideFwd, -16.0);
+      this.ridePos.x += (westX / westLen) * 28.0;
+      this.ridePos.z += (westZ / westLen) * 28.0;
+      this.ridePos.y += 10.5;
+    } else {
+      const noseClearance = tr.spec.carLength * 0.52 + 0.65;
+      this.ridePos
+        .copy(leadMesh.position)
+        .addScaledVector(this.rideFwd, noseClearance);
+      this.ridePos.y += 2.15;
+    }
+
+    let statusText = '区间巡航运行中';
+    if (tr.dwellTimer > 0 && tr.stationArcS !== null && Math.abs(tr.centerS - tr.stationArcS) < 2) {
+      statusText = '穿楼站厅停靠上下客中';
+    } else if (tr.dwellTimer > 0) {
+      statusText = '隧道折返待发中';
+    } else if (tr.currentSpeedMs < tr.spec.cruiseSpeedMs * 0.45) {
+      statusText = '进出站缓行中';
+    } else if (tr.currentSpeedMs < tr.spec.cruiseSpeedMs * 0.85) {
+      statusText = '区间加速运行中';
+    }
 
     return {
       lineId: tr.spec.id,
       lineName: tr.spec.name,
       statusText,
-      position: leadMesh.position.clone().add(new THREE.Vector3(0, 1.8, 0)),
-      forward,
+      position: this.ridePos,
+      forward: this.rideFwd,
       speedKmh: tr.currentSpeedMs * 3.6,
     };
   }
@@ -397,48 +437,57 @@ export class TransitSystem {
       metalness: 0.35,
     });
     const windowGlowMat = new THREE.MeshStandardMaterial({
-      color: '#fff1c2',
-      emissive: '#ffc966',
-      emissiveIntensity: 1.85,
-      roughness: 0.2,
+      color: '#f5e1a8',
+      emissive: '#f5b95b',
+      emissiveIntensity: 0.92,
+      roughness: 0.22,
+      metalness: 0.25,
     });
     const headLightMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       emissive: isTailEnd ? '#ef4444' : '#e0f2fe',
-      emissiveIntensity: 2.6,
+      emissiveIntensity: 1.9,
       roughness: 0.15,
     });
+    this.windowGlowMats.push(windowGlowMat);
+    this.headLightMats.push(headLightMat);
 
-    // 车厢主壳体
+    // 车厢主壳体与流线顶部肩线
     const hull = new THREE.Mesh(new THREE.BoxGeometry(width, bodyH, len), bodyMat);
     hull.position.y = bodyCenterY;
     hull.castShadow = true;
     hull.receiveShadow = true;
     group.add(hull);
 
-    // 线路标志性彩色腰线与车顶空调流线罩
-    const waist = new THREE.Mesh(new THREE.BoxGeometry(width + 0.05, 0.42, len + 0.02), stripeMat);
-    waist.position.y = bodyCenterY - 0.38;
+    // 线路标志性彩色腰线、车窗深灰铝框与车顶流线空调罩
+    const waist = new THREE.Mesh(new THREE.BoxGeometry(width + 0.05, 0.36, len + 0.02), stripeMat);
+    waist.position.y = bodyCenterY - 0.42;
     group.add(waist);
 
-    const roofPod = new THREE.Mesh(new THREE.BoxGeometry(width * 0.68, 0.26, len * 0.76), stripeMat);
-    roofPod.position.y = bodyCenterY + bodyH * 0.5 + 0.13;
+    const windowFrame = new THREE.Mesh(
+      new THREE.BoxGeometry(width + 0.03, 1.08, len - 1.5),
+      darkSkirtMat,
+    );
+    windowFrame.position.y = bodyCenterY + 0.34;
+    group.add(windowFrame);
+
+    const roofPod = new THREE.Mesh(new THREE.BoxGeometry(width * 0.64, 0.24, len * 0.72), stripeMat);
+    roofPod.position.y = bodyCenterY + bodyH * 0.5 + 0.12;
     group.add(roofPod);
 
-    // 车厢两侧暖光乘客车窗阵列
+    // 车厢两侧分格克制暖光乘客车窗阵列
     const winCount = 5;
-    const winSpan = (len - 2.2) / winCount;
+    const winSpan = (len - 2.4) / winCount;
     for (let w = 0; w < winCount; w += 1) {
-      const wz = -((len - 2.2) * 0.5) + (w + 0.5) * winSpan;
+      const wz = -((len - 2.4) * 0.5) + (w + 0.5) * winSpan;
       const winBand = new THREE.Mesh(
-        new THREE.BoxGeometry(width + 0.06, 0.92, winSpan * 0.74),
+        new THREE.BoxGeometry(width + 0.07, 0.84, winSpan * 0.68),
         windowGlowMat,
       );
-      winBand.position.set(0, bodyCenterY + 0.36, wz);
+      winBand.position.set(0, bodyCenterY + 0.34, wz);
       group.add(winBand);
     }
 
-    // 2 号线跨座式单轨专属：抱轨转向架左右下垂裙板（精确包裹 0.88m 宽混凝土轨道梁两侧）
     if (isMonorail) {
       for (const side of [-1, 1]) {
         const skirt = new THREE.Mesh(
@@ -457,19 +506,34 @@ export class TransitSystem {
       group.add(bogieUnder);
     }
 
-    // 首尾驾驶室风挡与端面车灯
+    // 首尾流线斜鼻驾驶室、全景风挡与端面车灯
     if (isEndCab) {
       const noseSign = isTailEnd ? -1 : 1;
+      const noseTip = new THREE.Mesh(
+        new THREE.BoxGeometry(width * 0.92, bodyH * 0.82, 0.78),
+        bodyMat,
+      );
+      noseTip.position.set(0, bodyCenterY - 0.12, noseSign * (len * 0.5 + 0.32));
+      group.add(noseTip);
+
+      const noseStripe = new THREE.Mesh(
+        new THREE.BoxGeometry(width * 0.94, 0.32, 0.8),
+        stripeMat,
+      );
+      noseStripe.position.set(0, bodyCenterY - 0.44, noseSign * (len * 0.5 + 0.32));
+      group.add(noseStripe);
+
       const windshield = new THREE.Mesh(
-        new THREE.BoxGeometry(width * 0.84, 0.95, 0.14),
+        new THREE.BoxGeometry(width * 0.8, 1.02, 0.16),
         darkSkirtMat,
       );
-      windshield.position.set(0, bodyCenterY + 0.42, noseSign * (len * 0.5 + 0.03));
+      windshield.position.set(0, bodyCenterY + 0.34, noseSign * (len * 0.5 + 0.68));
+      windshield.rotation.x = noseSign * -0.18;
       group.add(windshield);
 
-      for (const lx of [-0.88, 0.88]) {
-        const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.2, 0.12), headLightMat);
-        lamp.position.set(lx, bodyCenterY - 0.55, noseSign * (len * 0.5 + 0.04));
+      for (const lx of [-0.82, 0.82]) {
+        const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.18, 0.12), headLightMat);
+        lamp.position.set(lx, bodyCenterY - 0.62, noseSign * (len * 0.5 + 0.72));
         group.add(lamp);
       }
     }

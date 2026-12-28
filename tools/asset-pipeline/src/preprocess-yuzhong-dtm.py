@@ -412,7 +412,7 @@ def main() -> None:
         raw_pts = [nodes[nid] for nid in w.get("nodes", []) if nid in nodes]
         clipped = [
             pt for pt in raw_pts
-            if abs(pt[0]) <= HALF_EXTENT + 60.0 and abs(pt[1]) <= HALF_EXTENT + 60.0
+            if abs(pt[0]) <= HALF_EXTENT - 4.0 and abs(pt[1]) <= HALF_EXTENT - 4.0
         ]
         if len(clipped) < 2:
             continue
@@ -433,13 +433,19 @@ def main() -> None:
                 subdivided.append((ax + (bx - ax) * t, ay + (by - ay) * t))
 
         pts_3d: list[list[float]] = []
-        if is_bridge and ("千厮门" in name or "东水门" in name or layer >= 2):
+        if is_bridge and "千厮门" in name:
+            # 千厮门双幅桥面在 OSM 中方向相反，按绝对北向坐标 py 统一解算高程以保证双幅严格同层零错位
+            for px, py in subdivided:
+                qsm_t = max(0.0, min(1.0, (py - 200.0) / 585.0))
+                z_base = 42.6 * (1.0 - qsm_t) + 38.4 * qsm_t
+                arch = math.sin(qsm_t * math.pi) * 2.8
+                ground_z = sample_dtm_grid(dtm, px, py)
+                z_val = max(ground_z + 0.45, z_base + arch)
+                pts_3d.append([round(px, 2), round(py, 2), round(z_val, 2)])
+        elif is_bridge and ("东水门" in name or layer >= 2):
             # 跨江大桥与高层立交采用桥头地形锚定 + 平顺拱度插值，避免掉入江面
             z_start = max(24.0, sample_dtm_grid(dtm, subdivided[0][0], subdivided[0][1]) + layer * 4.2)
             z_end = max(20.0, sample_dtm_grid(dtm, subdivided[-1][0], subdivided[-1][1]) + layer * 3.8)
-            if "千厮门" in name:
-                z_start = max(z_start, 44.0)
-                z_end = max(z_end, 36.0)
             total_len = sum(
                 math.hypot(subdivided[i + 1][0] - subdivided[i][0], subdivided[i + 1][1] - subdivided[i][1])
                 for i in range(len(subdivided) - 1)
@@ -449,7 +455,7 @@ def main() -> None:
                 if i > 0:
                     acc_len += math.hypot(px - subdivided[i - 1][0], py - subdivided[i - 1][1])
                 t = acc_len / max(1.0, total_len)
-                arch = math.sin(t * math.pi) * (3.2 if "千厮门" in name else 1.2)
+                arch = math.sin(t * math.pi) * 1.2
                 ground_z = sample_dtm_grid(dtm, px, py)
                 z_val = max(ground_z + 0.45, z_start * (1.0 - t) + z_end * t + arch)
                 pts_3d.append([round(px, 2), round(py, 2), round(z_val, 2)])
@@ -668,16 +674,16 @@ def main() -> None:
     ]
     line6_pts_blender: list[list[float]] = []
     if qsm_ways:
-        p_main = max(qsm_ways, key=len)
+        p_main = sorted(max(qsm_ways, key=len), key=lambda q: q[1])
         p_sub = min(qsm_ways, key=len) if len(qsm_ways) >= 2 else p_main
         for pt in p_main:
             nearest = min(p_sub, key=lambda q: (q[0] - pt[0]) ** 2 + (q[1] - pt[1]) ** 2)
             if math.hypot(pt[0] - nearest[0], pt[1] - nearest[1]) < 40.0:
                 cx_b = 0.5 * (pt[0] + nearest[0])
                 cy_b = 0.5 * (pt[1] + nearest[1])
-                cz_b = 0.5 * (pt[2] + nearest[2]) - 5.35
+                cz_b = 0.5 * (pt[2] + nearest[2]) - 5.95
             else:
-                cx_b, cy_b, cz_b = pt[0], pt[1], pt[2] - 5.35
+                cx_b, cy_b, cz_b = pt[0], pt[1], pt[2] - 5.95
             line6_pts_blender.append([round(cx_b, 2), round(cy_b, 2), round(cz_b, 2)])
 
     monorails_out = [

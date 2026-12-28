@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
 import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import type { LightingPreset } from '@/game/types';
 
 interface DirectedLane {
   id: number;
@@ -54,6 +55,7 @@ export interface RadarTrafficDot {
 export class CityTrafficSystem {
   private readonly lanes: DirectedLane[] = [];
   private readonly entryLaneIds: number[] = [];
+  private readonly featuredBridgeLaneIds: number[] = [];
   private readonly agents: AiVehicleAgent[] = [];
 
   private hullMesh!: THREE.InstancedMesh;
@@ -62,11 +64,15 @@ export class CityTrafficSystem {
   private wheelMesh!: THREE.InstancedMesh;
   private headLightMesh!: THREE.InstancedMesh;
   private tailLightMesh!: THREE.InstancedMesh;
+  private taxiSignMat: THREE.MeshStandardMaterial | null = null;
+  private headLightMat: THREE.MeshStandardMaterial | null = null;
+  private tailLightMat: THREE.MeshStandardMaterial | null = null;
 
   private readonly dummyMatrix = new THREE.Matrix4();
   private readonly dummyPos = new THREE.Vector3();
   private readonly dummyScale = new THREE.Vector3(1, 1, 1);
   private readonly zeroScale = new THREE.Vector3(0, 0, 0);
+  private readonly xAxis = new THREE.Vector3(1, 0, 0);
   private readonly wheelSpinQuat = new THREE.Quaternion();
   private readonly wheelWorldQuat = new THREE.Quaternion();
   private readonly lookMat = new THREE.Matrix4();
@@ -303,34 +309,53 @@ export class CityTrafficSystem {
     return dots;
   }
 
+  /** 按昼夜时段同步调节 AI 车流头灯、刹车尾灯与重庆出租车发光顶灯强度 */
+  public applyLightingPreset(preset: LightingPreset): void {
+    const isDusk = preset === 'dusk';
+    if (this.headLightMat) {
+      this.headLightMat.emissiveIntensity = isDusk ? 2.1 : 0.14;
+    }
+    if (this.tailLightMat) {
+      this.tailLightMat.emissiveIntensity = isDusk ? 1.85 : 0.45;
+    }
+    if (this.taxiSignMat) {
+      this.taxiSignMat.emissiveIntensity = isDusk ? 1.75 : 0.24;
+    }
+  }
+
   private buildDirectedLaneGraph(roads: RadarRoadSegment[]): void {
     const drivableRoads = roads.filter((r) => r.tier === 0 || r.tier === 1);
 
     interface RawChain {
       pts: THREE.Vector3[];
       speedLimitMs: number;
+      featured: boolean;
     }
     const rawChains: RawChain[] = [];
 
     for (const rd of drivableRoads) {
-      if (rd.pts.length < 2) {
+      const clipped = rd.pts.filter((p) => Math.abs(p[0]) <= 890 && Math.abs(p[2]) <= 890);
+      if (clipped.length < 2) {
         continue;
       }
       const speedMs = rd.bridge ? 17.5 : rd.tier === 0 ? 15.2 : 12.4;
-      const basePts = rd.pts.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+      const featured = rd.name.includes('千厮门') || rd.name.includes('滨江');
+      const basePts = clipped.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
 
-      // 千厮门大桥与立交匝道为单向分幅桥面，地面双向干道按靠右行驶规则自动偏移 ±2.05m 生成上下行双车道
+      // 千厮门大桥为单向分幅桥面，地面双向干道按靠右行驶规则偏移 ±2.05m 生成上下行双车道
       if (rd.bridge && rd.name.includes('千厮门')) {
-        rawChains.push({ pts: basePts, speedLimitMs: speedMs });
+        rawChains.push({ pts: basePts, speedLimitMs: speedMs, featured });
       } else {
         rawChains.push({
           pts: this.offsetPolylineRight(basePts, CityTrafficSystem.LANE_RIGHT_OFFSET),
           speedLimitMs: speedMs,
+          featured,
         });
         const revPts = [...basePts].reverse();
         rawChains.push({
           pts: this.offsetPolylineRight(revPts, CityTrafficSystem.LANE_RIGHT_OFFSET),
           speedLimitMs: speedMs,
+          featured,
         });
       }
     }
@@ -345,14 +370,18 @@ export class CityTrafficSystem {
       if (acc < 22) {
         continue;
       }
+      const laneId = this.lanes.length;
       this.lanes.push({
-        id: this.lanes.length,
+        id: laneId,
         points: ch.pts,
         cumLengths: cum,
         totalLength: acc,
         speedLimitMs: ch.speedLimitMs,
         nextLanes: [],
       });
+      if (ch.featured && acc >= 120) {
+        this.featuredBridgeLaneIds.push(laneId);
+      }
     }
 
     // 连接三维空间相邻且转向角顺畅（避免 180° 原地掉头折返）的上下游车道
@@ -487,9 +516,10 @@ export class CityTrafficSystem {
     const signMat = new THREE.MeshStandardMaterial({
       color: '#34d399',
       emissive: '#10b981',
-      emissiveIntensity: 2.1,
+      emissiveIntensity: 1.75,
       roughness: 0.25,
     });
+    this.taxiSignMat = signMat;
     this.taxiSignMesh = new THREE.InstancedMesh(signGeo, signMat, n);
     this.taxiSignMesh.frustumCulled = false;
 
@@ -497,9 +527,10 @@ export class CityTrafficSystem {
     const headMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       emissive: '#fef3c7',
-      emissiveIntensity: 2.6,
+      emissiveIntensity: 2.1,
       roughness: 0.14,
     });
+    this.headLightMat = headMat;
     this.headLightMesh = new THREE.InstancedMesh(headGeo, headMat, n);
     this.headLightMesh.frustumCulled = false;
 
@@ -507,9 +538,10 @@ export class CityTrafficSystem {
     const tailMat = new THREE.MeshStandardMaterial({
       color: '#ef4444',
       emissive: '#dc2626',
-      emissiveIntensity: 2.2,
+      emissiveIntensity: 1.85,
       roughness: 0.18,
     });
+    this.tailLightMat = tailMat;
     this.tailLightMesh = new THREE.InstancedMesh(tailGeo, tailMat, n);
     this.tailLightMesh.frustumCulled = false;
 
@@ -541,9 +573,15 @@ export class CityTrafficSystem {
 
     for (let i = 0; i < CityTrafficSystem.VEHICLE_COUNT; i += 1) {
       const isTaxi = i % 5 < 3;
-      const laneId = this.entryLaneIds[(i * 7) % this.entryLaneIds.length];
+      // 优先将前 10 辆车流分布于千厮门大桥与滨江干道，确保跨江大桥与滨江观景点始终车流鲜活
+      const useFeatured = i < 10 && this.featuredBridgeLaneIds.length > 0;
+      const laneId = useFeatured
+        ? this.featuredBridgeLaneIds[i % this.featuredBridgeLaneIds.length]
+        : this.entryLaneIds[(i * 7) % this.entryLaneIds.length];
       const lane = this.lanes[laneId];
-      const frac = ((i * 0.37) % 0.82) + 0.08;
+      const frac = useFeatured
+        ? ((i * 0.23 + 0.12) % 0.78) + 0.08
+        : ((i * 0.37) % 0.82) + 0.08;
       const s = lane.totalLength * frac;
 
       const pos = new THREE.Vector3();
@@ -639,8 +677,6 @@ export class CityTrafficSystem {
   }
 
   private updateInstancedBuffers(): void {
-    const xAxis = new THREE.Vector3(1, 0, 0);
-
     for (let i = 0; i < this.agents.length; i += 1) {
       const ag = this.agents[i];
       this.dummyMatrix.compose(ag.position, ag.quaternion, this.dummyScale);
@@ -661,7 +697,7 @@ export class CityTrafficSystem {
         ag.braking ? this.colorBrakeOn : this.colorBrakeDim,
       );
 
-      this.wheelSpinQuat.setFromAxisAngle(xAxis, ag.wheelAngle);
+      this.wheelSpinQuat.setFromAxisAngle(this.xAxis, ag.wheelAngle);
       this.wheelWorldQuat.multiplyQuaternions(ag.quaternion, this.wheelSpinQuat);
 
       for (let w = 0; w < 4; w += 1) {

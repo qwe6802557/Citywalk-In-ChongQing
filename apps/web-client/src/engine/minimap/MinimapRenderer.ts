@@ -34,6 +34,10 @@ export class MinimapRenderer {
   private zoomMode: RadarZoomMode = 'street';
   private currentRangeMeters = 165;
   private currentTiltRad = 0.42;
+  private currentFocusX = 0;
+  private currentFocusZ = 0;
+  private currentViewYaw = 0;
+  private viewPrimed = false;
 
   private navTarget: { x: number; y: number; z: number; label: string } | null = null;
   private navPath: Array<[number, number, number]> = [];
@@ -41,11 +45,13 @@ export class MinimapRenderer {
   private lastRouteOrigin = { x: Infinity, z: Infinity };
 
   private lastPlayerPos = { x: 0, y: 0, z: 0 };
-  private lastCameraYaw = 0;
 
   private static readonly RELIEF_TEX_SIZE = 720;
   private static readonly LAYER_THRESHOLD_METERS = 7.5;
   private static readonly VERTICAL_PARALLAX_GAIN = 1.45;
+  // 渝中半岛全景鸟瞰居中锚点，涵盖洪崖洞、解放碑、来福士、千厮门与李子坝全部五大核心地标
+  private static readonly PENINSULA_CENTER_X = 25;
+  private static readonly PENINSULA_CENTER_Z = -65;
 
   public async loadPack(url = '/chunks/yuzhong_0_0.radar.json'): Promise<void> {
     const res = await fetch(url);
@@ -118,14 +124,14 @@ export class MinimapRenderer {
     const rx = (offsetX - cx) / scale;
     const ryDown = (offsetY - cy) / (scale * cosTilt);
 
-    const cosYaw = Math.cos(this.lastCameraYaw);
-    const sinYaw = Math.sin(this.lastCameraYaw);
+    const cosYaw = Math.cos(this.currentViewYaw);
+    const sinYaw = Math.sin(this.currentViewYaw);
     const dx = rx * cosYaw + ryDown * sinYaw;
     const dz = -rx * sinYaw + ryDown * cosYaw;
 
     const half = this.pack.halfExtent - 12;
-    const worldX = Math.max(-half, Math.min(half, this.lastPlayerPos.x + dx));
-    const worldZ = Math.max(-half, Math.min(half, this.lastPlayerPos.z + dz));
+    const worldX = Math.max(-half, Math.min(half, this.currentFocusX + dx));
+    const worldZ = Math.max(-half, Math.min(half, this.currentFocusZ + dz));
     const terrainY = this.sampleTerrainY(worldX, worldZ);
 
     const snapped = this.navigator.snapToNearestNode(worldX, terrainY, worldZ, isDriving);
@@ -135,6 +141,17 @@ export class MinimapRenderer {
     } else {
       this.setWaypoint(worldX, terrainY, worldZ, '战术导航标点', isDriving);
     }
+  }
+
+  /** 导出当前 GPS 导航终点与三维路径点序列，供 3D 实景导引光柱与雷达同步渲染 */
+  public getNavRouteSnapshot(): {
+    target: { x: number; y: number; z: number } | null;
+    path: ReadonlyArray<[number, number, number]>;
+  } {
+    return {
+      target: this.navTarget,
+      path: this.navPath,
+    };
   }
 
   /** 读取当前 GPS 导航剩余路径距离与相对目标海拔高差摘要 */
@@ -178,20 +195,35 @@ export class MinimapRenderer {
     this.syncCanvasResolution();
 
     this.lastPlayerPos = { x: state.playerX, y: state.playerY, z: state.playerZ };
-    this.lastCameraYaw = state.cameraYaw;
 
-    const targetRange =
-      this.zoomMode === 'peninsula'
-        ? 660
-        : state.isDriving
-          ? 215 + Math.min(130, state.speedKmh * 1.15)
-          : 150;
-    const targetTilt =
-      this.zoomMode === 'peninsula' ? 0.20 : state.isDriving ? 0.62 : 0.40;
+    const isPeninsula = this.zoomMode === 'peninsula';
+    const targetRange = isPeninsula
+      ? 795
+      : state.isDriving
+        ? 215 + Math.min(130, state.speedKmh * 1.15)
+        : 150;
+    const targetTilt = isPeninsula ? 0.12 : state.isDriving ? 0.62 : 0.4;
+    const targetFocusX = isPeninsula ? MinimapRenderer.PENINSULA_CENTER_X : state.playerX;
+    const targetFocusZ = isPeninsula ? MinimapRenderer.PENINSULA_CENTER_Z : state.playerZ;
+    const targetYaw = isPeninsula ? 0 : state.cameraYaw;
+
+    if (!this.viewPrimed) {
+      this.currentFocusX = targetFocusX;
+      this.currentFocusZ = targetFocusZ;
+      this.currentViewYaw = targetYaw;
+      this.viewPrimed = true;
+    }
 
     const smooth = 1 - Math.exp(-8.5 * state.dt);
     this.currentRangeMeters += (targetRange - this.currentRangeMeters) * smooth;
     this.currentTiltRad += (targetTilt - this.currentTiltRad) * smooth;
+    this.currentFocusX += (targetFocusX - this.currentFocusX) * smooth;
+    this.currentFocusZ += (targetFocusZ - this.currentFocusZ) * smooth;
+    const yawDiff = Math.atan2(
+      Math.sin(targetYaw - this.currentViewYaw),
+      Math.cos(targetYaw - this.currentViewYaw),
+    );
+    this.currentViewYaw += yawDiff * smooth;
 
     if (this.navTarget) {
       const distToGoal = Math.hypot(
@@ -219,22 +251,20 @@ export class MinimapRenderer {
     const scale = (w * 0.5) / this.currentRangeMeters;
     const cosTilt = Math.cos(this.currentTiltRad);
     const sinTilt = Math.sin(this.currentTiltRad);
-    const cosYaw = Math.cos(state.cameraYaw);
-    const sinYaw = Math.sin(state.cameraYaw);
+    const cosYaw = Math.cos(this.currentViewYaw);
+    const sinYaw = Math.sin(this.currentViewYaw);
 
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
 
-    // 底层深海蓝黑两江基底
     ctx.fillStyle = '#081b28';
     ctx.fillRect(0, 0, w, h);
 
-    // 绘制离线预烘焙的两江河道岸线、山体浮雕与 12m 等高线底图
-    this.drawReliefBaseLayer(ctx, cx, cy, scale, cosTilt, state);
+    this.drawReliefBaseLayer(ctx, cx, cy, scale, cosTilt);
 
     const project3D = (wx: number, wy: number, wz: number, useVerticalLift = true): ProjectedPt => {
-      const dx = wx - state.playerX;
-      const dz = wz - state.playerZ;
+      const dx = wx - this.currentFocusX;
+      const dz = wz - this.currentFocusZ;
       const dy = useVerticalLift ? wy - state.playerY : 0;
       const rx = dx * cosYaw - dz * sinYaw;
       const rzForward = -dx * sinYaw - dz * cosYaw;
@@ -254,8 +284,8 @@ export class MinimapRenderer {
     for (const rd of this.pack.roads) {
       const midPt = rd.pts[rd.pts.length >> 1];
       if (
-        Math.hypot(midPt[0] - state.playerX, midPt[2] - state.playerZ) >
-        cullRadius + 220
+        Math.hypot(midPt[0] - this.currentFocusX, midPt[2] - this.currentFocusZ) >
+        cullRadius + 240
       ) {
         continue;
       }
@@ -269,49 +299,42 @@ export class MinimapRenderer {
       }
     }
 
-    // 下穿层/滨江崖底路网（冷灰蓝退晕，视觉上明确位于玩家所在层下方）
     this.drawRoadBatch(ctx, lowerRoads, project3D, 'lower', scale);
-
-    // 周边建筑体块与精雕核心地标琥珀高亮轮廓
-    this.drawBuildingsLayer(ctx, state, project3D, cullRadius);
-
-    // 当前同层可通行道路与虚线山城石阶梯坎
+    this.drawBuildingsLayer(ctx, project3D, cullRadius);
     this.drawRoadBatch(ctx, gradeRoads, project3D, 'grade', scale);
-
-    // 上层高架与千厮门跨江大桥（先投射桥底阴影至基准面，再绘制真三维视差抬升桥面）
     this.drawElevatedBridgeShadows(ctx, upperRoads, project3D, scale);
     this.drawRoadBatch(ctx, upperRoads, project3D, 'upper', scale);
-
-    // 轨道交通 2 号线穿楼单轨与 6 号线跨江轨道线及实时运行列车编组、AI 车流光点
     this.drawTransitTracksAndLiveTraffic(ctx, state, project3D);
 
-    // GTA 式三维分层战术 GPS 导航路径线
     if (this.navTarget && this.navPath.length >= 2) {
       this.drawGpsRouteRibbon(ctx, project3D, state.elapsedSeconds);
     }
 
-    // 相机视野扇区光锥
-    this.drawCameraFovCone(ctx, cx, cy);
+    const playerPt = project3D(state.playerX, state.playerY, state.playerZ, true);
+    if (!isPeninsula) {
+      this.drawCameraFovCone(ctx, playerPt.sx, playerPt.sy);
+    }
 
-    // 步行状态下绘制停放中的山城越野车位置与上下层高差角标
     if (!state.isDriving) {
       this.drawParkedVehicleBlip(ctx, state, project3D, w, h);
     }
 
-    // 绘制核心地标信标与动态 GPS 终点靶标（超出雷达框时自动沿内边缘吸附指示方向）
     this.drawLandmarkAndWaypointBlips(ctx, state, project3D, w, h);
-
-    // 顶部暗角渐晕与边缘北向罗盘徽章
-    this.drawRadarVignetteAndCompass(ctx, w, h, state.cameraYaw);
-
-    // 焦点中心玩家实时朝向战术三角箭头
-    this.drawPlayerChevron(ctx, cx, cy, state.playerYaw, state.cameraYaw, state.isDriving);
+    this.drawRadarVignetteAndCompass(ctx, w, h, this.currentViewYaw);
+    this.drawPlayerChevron(
+      ctx,
+      playerPt.sx,
+      playerPt.sy,
+      state.playerYaw,
+      this.currentViewYaw,
+      state.isDriving,
+    );
 
     ctx.restore();
   }
 
   private getFocusCenterY(): number {
-    return this.zoomMode === 'peninsula' ? this.cssHeight * 0.54 : this.cssHeight * 0.65;
+    return this.zoomMode === 'peninsula' ? this.cssHeight * 0.5 : this.cssHeight * 0.65;
   }
 
   private recomputeNavRoute(isDriving: boolean): void {
@@ -477,7 +500,6 @@ export class MinimapRenderer {
     cy: number,
     scale: number,
     cosTilt: number,
-    state: RadarFrameState,
   ): void {
     if (!this.pack || !this.reliefCanvas) {
       return;
@@ -488,25 +510,24 @@ export class MinimapRenderer {
     ctx.save();
     ctx.translate(cx, cy);
     ctx.scale(scale, scale * cosTilt);
-    ctx.rotate(state.cameraYaw);
+    ctx.rotate(this.currentViewYaw);
 
     ctx.drawImage(
       this.reliefCanvas,
-      -half - state.playerX,
-      -half - state.playerZ,
+      -half - this.currentFocusX,
+      -half - this.currentFocusZ,
       worldSpan,
       worldSpan,
     );
 
-    // 150m 战术空间坐标网格细线
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
     ctx.lineWidth = 1 / scale;
     ctx.beginPath();
     for (let g = -900; g <= 900; g += 150) {
-      ctx.moveTo(g - state.playerX, -half - state.playerZ);
-      ctx.lineTo(g - state.playerX, half - state.playerZ);
-      ctx.moveTo(-half - state.playerX, g - state.playerZ);
-      ctx.lineTo(half - state.playerX, g - state.playerZ);
+      ctx.moveTo(g - this.currentFocusX, -half - this.currentFocusZ);
+      ctx.lineTo(g - this.currentFocusX, half - this.currentFocusZ);
+      ctx.moveTo(-half - this.currentFocusX, g - this.currentFocusZ);
+      ctx.lineTo(half - this.currentFocusX, g - this.currentFocusZ);
     }
     ctx.stroke();
     ctx.restore();
@@ -514,7 +535,6 @@ export class MinimapRenderer {
 
   private drawBuildingsLayer(
     ctx: CanvasRenderingContext2D,
-    state: RadarFrameState,
     project3D: (wx: number, wy: number, wz: number, lift?: boolean) => ProjectedPt,
     cullRadius: number,
   ): void {
@@ -522,7 +542,6 @@ export class MinimapRenderer {
       return;
     }
 
-    // 普通山城街区建筑轮廓
     ctx.fillStyle = 'rgba(38, 56, 80, 0.62)';
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
     ctx.lineWidth = 0.75;
@@ -530,7 +549,7 @@ export class MinimapRenderer {
 
     const heroList = [];
     for (const b of this.pack.buildings) {
-      if (Math.hypot(b.cx - state.playerX, b.cz - state.playerZ) > cullRadius) {
+      if (Math.hypot(b.cx - this.currentFocusX, b.cz - this.currentFocusZ) > cullRadius) {
         continue;
       }
       if (b.hero) {
@@ -737,7 +756,7 @@ export class MinimapRenderer {
         if (p.sx < -14 || p.sx > this.cssWidth + 14 || p.sy < -14 || p.sy > this.cssHeight + 14) {
           continue;
         }
-        const heading = this.computeRadarScreenHeading(car.yaw, state.cameraYaw);
+        const heading = this.computeRadarScreenHeading(car.yaw, this.currentViewYaw);
         ctx.save();
         ctx.translate(p.sx, p.sy);
         ctx.rotate(heading);
@@ -821,7 +840,7 @@ export class MinimapRenderer {
     ctx.save();
     ctx.translate(clamped.x, clamped.y);
 
-    const relHeading = this.computeRadarScreenHeading(state.vehicleYaw, state.cameraYaw);
+    const relHeading = this.computeRadarScreenHeading(state.vehicleYaw, this.currentViewYaw);
     ctx.save();
     ctx.rotate(relHeading);
     ctx.fillStyle = '#0f172a';
@@ -858,21 +877,24 @@ export class MinimapRenderer {
       ctx.translate(clamped.x, clamped.y);
       ctx.globalAlpha = clamped.clamped ? 0.82 : 1;
 
-      // 菱形战术地标徽标
-      ctx.fillStyle = '#0f172a';
-      ctx.strokeStyle = '#f59e0b';
-      ctx.lineWidth = 1.5;
+      // 放大菱形战术地标徽标提升可读性，导航激活地标自动切换青蓝描边高亮
+      const isNavGoal =
+        this.navTarget !== null &&
+        Math.hypot(lm.x - this.navTarget.x, lm.z - this.navTarget.z) < 20;
+      ctx.fillStyle = isNavGoal ? '#0c4a6e' : '#0f172a';
+      ctx.strokeStyle = isNavGoal ? '#38bdf8' : '#f59e0b';
+      ctx.lineWidth = isNavGoal ? 1.8 : 1.5;
       ctx.beginPath();
-      ctx.moveTo(0, -6.5);
-      ctx.lineTo(6.5, 0);
-      ctx.lineTo(0, 6.5);
-      ctx.lineTo(-6.5, 0);
+      ctx.moveTo(0, -7.8);
+      ctx.lineTo(7.8, 0);
+      ctx.lineTo(0, 7.8);
+      ctx.lineTo(-7.8, 0);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = '#fbbf24';
-      ctx.font = '700 8.5px "JetBrains Mono", Consolas, monospace';
+      ctx.fillStyle = isNavGoal ? '#e0f2fe' : '#fbbf24';
+      ctx.font = '700 9.5px "JetBrains Mono", Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(i + 1), 0, 0.5);

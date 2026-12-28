@@ -1,0 +1,579 @@
+import type {
+  RadarBuildingFootprint,
+  RadarPackData,
+  RadarRoadSegment,
+} from '@/engine/minimap/RadarTypes';
+import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
+
+/** 单盏路灯的世界空间布设参数 */
+export interface StreetLampPlacement {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  headX: number;
+  headY: number;
+  headZ: number;
+  isBridge: boolean;
+}
+
+/** 单段护栏（大桥双横梁金属栏杆或临崖波形护栏）的世界空间端点 */
+export interface GuardrailPlacement {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  isBridge: boolean;
+}
+
+/** 单棵山城黄桷树的世界空间布设参数 */
+export interface HuangjueTreePlacement {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  scaleXZ: number;
+  scaleY: number;
+  tintIndex: number;
+}
+
+/** 全城街景道具离线布局计算结果（纯数据，便于渲染构建与空间断言复用） */
+export interface StreetFurnitureLayout {
+  lamps: StreetLampPlacement[];
+  bridgeRails: GuardrailPlacement[];
+  cliffRails: GuardrailPlacement[];
+  trees: HuangjueTreePlacement[];
+}
+
+interface IndexedRoadSegment {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  halfW: number;
+  tier: number;
+  bridge: boolean;
+}
+
+interface IndexedBuilding {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  pts: Array<[number, number]>;
+}
+
+export const LAMP_HEAD_LOCAL_Y = 6.72;
+export const LAMP_ARM_REACH = 1.68;
+
+const WORLD_BOUND_LIMIT = 890;
+
+function roadHalfWidth(seg: RadarRoadSegment): number {
+  if (seg.bridge) {
+    return seg.tier === 0 ? 5.5 : 4.2;
+  }
+  if (seg.tier === 0) {
+    return 5.8;
+  }
+  if (seg.tier === 1) {
+    return 4.4;
+  }
+  return 3.2;
+}
+
+export function deterministicHash(x: number, z: number, salt: number): number {
+  const n = Math.sin(x * 12.9898 + z * 78.233 + salt * 37.719) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+function pointInPolygonXZ(x: number, z: number, pts: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i, i += 1) {
+    const xi = pts[i][0];
+    const zi = pts[i][1];
+    const xj = pts[j][0];
+    const zj = pts[j][1];
+    const intersect =
+      zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi + 1e-9) + xi;
+    if (intersect) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function distSqPointToSegmentXZ(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): { distSq: number; t: number } {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-6) {
+    const ox = px - ax;
+    const oz = pz - az;
+    return { distSq: ox * ox + oz * oz, t: 0 };
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / lenSq));
+  const cx = ax + dx * t;
+  const cz = az + dz * t;
+  const ox = px - cx;
+  const oz = pz - cz;
+  return { distSq: ox * ox + oz * oz, t };
+}
+
+class SpatialPlacementGuard {
+  private readonly roadBuckets = new Map<string, IndexedRoadSegment[]>();
+  private readonly bldgBuckets = new Map<string, IndexedBuilding[]>();
+  private readonly cellSize = 32;
+  private readonly viewpoints: LandmarkViewpoint[];
+  private readonly waterY: number;
+
+  constructor(pack: RadarPackData, viewpoints: LandmarkViewpoint[]) {
+    this.viewpoints = viewpoints;
+    this.waterY = pack.waterY;
+
+    for (const road of pack.roads) {
+      if (road.pts.length < 2) {
+        continue;
+      }
+      const halfW = road.tier === 3 ? 2.2 : roadHalfWidth(road);
+      for (let i = 0; i < road.pts.length - 1; i += 1) {
+        const a = road.pts[i];
+        const b = road.pts[i + 1];
+        const item: IndexedRoadSegment = {
+          ax: a[0],
+          ay: a[1],
+          az: a[2],
+          bx: b[0],
+          by: b[1],
+          bz: b[2],
+          halfW,
+          tier: road.tier,
+          bridge: road.bridge,
+        };
+        const minCx = Math.floor((Math.min(a[0], b[0]) - halfW - 2) / this.cellSize);
+        const maxCx = Math.floor((Math.max(a[0], b[0]) + halfW + 2) / this.cellSize);
+        const minCz = Math.floor((Math.min(a[2], b[2]) - halfW - 2) / this.cellSize);
+        const maxCz = Math.floor((Math.max(a[2], b[2]) + halfW + 2) / this.cellSize);
+        for (let cx = minCx; cx <= maxCx; cx += 1) {
+          for (let cz = minCz; cz <= maxCz; cz += 1) {
+            const key = `${cx},${cz}`;
+            let list = this.roadBuckets.get(key);
+            if (!list) {
+              list = [];
+              this.roadBuckets.set(key, list);
+            }
+            list.push(item);
+          }
+        }
+      }
+    }
+
+    for (const b of pack.buildings) {
+      this.indexBuilding(b);
+    }
+  }
+
+  public isOverWater(y: number, margin = 1.6): boolean {
+    return y <= this.waterY + margin;
+  }
+
+  public isOutOfWorld(x: number, z: number): boolean {
+    return Math.abs(x) > WORLD_BOUND_LIMIT || Math.abs(z) > WORLD_BOUND_LIMIT;
+  }
+
+  public isNearViewpoint(x: number, z: number, minRadius = 10.5): boolean {
+    const rSq = minRadius * minRadius;
+    for (const vp of this.viewpoints) {
+      const dx = x - vp.x;
+      const dz = z - vp.z;
+      if (dx * dx + dz * dz < rSq) {
+        return true;
+      }
+      const vdx = x - vp.vehicleX;
+      const vdz = z - vp.vehicleZ;
+      if (vdx * vdx + vdz * vdz < rSq * 0.7) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 检测候选点是否落入任一同层道路内部或上覆过街天桥/高架垂向净空内（防止灯杆与树冠穿桥） */
+  public isInsideRoadway(
+    x: number,
+    y: number,
+    z: number,
+    extraMargin = 0.15,
+    verticalClearanceAbove = 4.5,
+  ): boolean {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    const list = this.roadBuckets.get(`${cx},${cz}`);
+    if (!list) {
+      return false;
+    }
+    for (const seg of list) {
+      const { distSq, t } = distSqPointToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+      const limit = Math.max(0.5, seg.halfW - 0.35 + extraMargin);
+      if (distSq < limit * limit) {
+        const roadY = seg.ay + (seg.by - seg.ay) * t;
+        const deltaY = roadY - y;
+        if (deltaY > -4.5 && deltaY < verticalClearanceAbove) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 检测候选点是否侵入任一建筑轮廓或其贴墙缓冲区 */
+  public isInsideBuilding(x: number, z: number, margin = 1.4): boolean {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    const list = this.bldgBuckets.get(`${cx},${cz}`);
+    if (!list) {
+      return false;
+    }
+    for (const b of list) {
+      if (
+        x < b.minX - margin ||
+        x > b.maxX + margin ||
+        z < b.minZ - margin ||
+        z > b.maxZ + margin
+      ) {
+        continue;
+      }
+      if (pointInPolygonXZ(x, z, b.pts)) {
+        return true;
+      }
+      if (margin > 0) {
+        const mSq = margin * margin;
+        for (let i = 0; i < b.pts.length; i += 1) {
+          const p0 = b.pts[i];
+          const p1 = b.pts[(i + 1) % b.pts.length];
+          if (distSqPointToSegmentXZ(x, z, p0[0], p0[1], p1[0], p1[1]).distSq < mSq) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private indexBuilding(b: RadarBuildingFootprint): void {
+    if (b.pts.length < 3) {
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const [px, pz] of b.pts) {
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (pz < minZ) minZ = pz;
+      if (pz > maxZ) maxZ = pz;
+    }
+    const indexed: IndexedBuilding = { minX, maxX, minZ, maxZ, pts: b.pts };
+    const pad = 2.5;
+    const minCx = Math.floor((minX - pad) / this.cellSize);
+    const maxCx = Math.floor((maxX + pad) / this.cellSize);
+    const minCz = Math.floor((minZ - pad) / this.cellSize);
+    const maxCz = Math.floor((maxZ + pad) / this.cellSize);
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const key = `${cx},${cz}`;
+        let list = this.bldgBuckets.get(key);
+        if (!list) {
+          list = [];
+          this.bldgBuckets.set(key, list);
+        }
+        list.push(indexed);
+      }
+    }
+  }
+}
+
+class SpacingGrid {
+  private readonly cells = new Map<string, Array<[number, number, number]>>();
+  private readonly minDist: number;
+  private readonly minDistSq: number;
+
+  constructor(minDist: number) {
+    this.minDist = minDist;
+    this.minDistSq = minDist * minDist;
+  }
+
+  public tryAccept(x: number, y: number, z: number): boolean {
+    const cx = Math.floor(x / this.minDist);
+    const cz = Math.floor(z / this.minDist);
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dz = -1; dz <= 1; dz += 1) {
+        const list = this.cells.get(`${cx + dx},${cz + dz}`);
+        if (!list) {
+          continue;
+        }
+        for (const [ox, oy, oz] of list) {
+          if (Math.abs(y - oy) > 8.0) {
+            continue;
+          }
+          const ddx = x - ox;
+          const ddz = z - oz;
+          if (ddx * ddx + ddz * ddz < this.minDistSq) {
+            return false;
+          }
+        }
+      }
+    }
+    const key = `${cx},${cz}`;
+    let list = this.cells.get(key);
+    if (!list) {
+      list = [];
+      this.cells.set(key, list);
+    }
+    list.push([x, y, z]);
+    return true;
+  }
+}
+
+/**
+ * 基于渝中半岛真实 OSM 三维路网、地形高程与建筑轮廓计算全城街景道具布设点位
+ * 统一执行边界裁剪、双幅路网避让、上层天桥垂向净空与核心地标打卡视线净空保护
+ */
+export function computeStreetFurnitureLayout(
+  pack: RadarPackData,
+  viewpoints: LandmarkViewpoint[],
+  sampleTerrainY: (worldX: number, worldZ: number) => number,
+): StreetFurnitureLayout {
+  const guard = new SpatialPlacementGuard(pack, viewpoints);
+  const lampGrid = new SpacingGrid(20.0);
+  const treeGrid = new SpacingGrid(15.0);
+
+  const lamps: StreetLampPlacement[] = [];
+  const bridgeRails: GuardrailPlacement[] = [];
+  const cliffRails: GuardrailPlacement[] = [];
+  const trees: HuangjueTreePlacement[] = [];
+
+  const maxLamps = 520;
+  const maxTrees = 460;
+  const maxRailSegments = 1800;
+
+  for (const road of pack.roads) {
+    if (road.tier === 3 || road.pts.length < 2) {
+      continue;
+    }
+    if (road.name.includes('隧道')) {
+      continue;
+    }
+
+    const halfW = roadHalfWidth(road);
+    const lampStep = road.bridge ? 34 : road.tier === 0 ? 34 : road.tier === 1 ? 42 : 56;
+    const treeStep = !road.bridge && road.tier <= 2 ? (road.tier === 0 ? 22 : 25) : 0;
+
+    let lampDistAcc = 12;
+    let treeDistAcc = 6;
+    let lampToggle = road.id % 2 === 0 ? 1 : -1;
+    let treeToggle = -lampToggle;
+
+    for (let i = 0; i < road.pts.length - 1; i += 1) {
+      const a = road.pts[i];
+      const b = road.pts[i + 1];
+      if (guard.isOutOfWorld(a[0], a[2]) || guard.isOutOfWorld(b[0], b[2])) {
+        continue;
+      }
+
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const dz = b[2] - a[2];
+      const segLen = Math.hypot(dx, dy, dz);
+      const horizLen = Math.hypot(dx, dz);
+      if (segLen < 1.2 || horizLen < 0.8) {
+        continue;
+      }
+
+      const dirX = dx / horizLen;
+      const dirZ = dz / horizLen;
+      const rightX = -dirZ;
+      const rightZ = dirX;
+
+      if (road.bridge && bridgeRails.length < maxRailSegments) {
+        const railOffset = halfW - 0.21;
+        for (const side of [-1, 1]) {
+          const midX = (a[0] + b[0]) * 0.5 + rightX * side * railOffset;
+          const midY = (a[1] + b[1]) * 0.5 + 1.05;
+          const midZ = (a[2] + b[2]) * 0.5 + rightZ * side * railOffset;
+          // 千厮门合并双幅桥面中间无内护栏，通过严格同层车道检测自动仅在最外侧临江边布设金属栏杆
+          if (!guard.isInsideRoadway(midX, midY - 1.05, midZ, 0.35, 3.0)) {
+            bridgeRails.push({
+              ax: a[0] + rightX * side * railOffset,
+              ay: a[1] + 1.05,
+              az: a[2] + rightZ * side * railOffset,
+              bx: b[0] + rightX * side * railOffset,
+              by: b[1] + 1.05,
+              bz: b[2] + rightZ * side * railOffset,
+              isBridge: true,
+            });
+          }
+        }
+      } else if (!road.bridge && road.tier <= 1 && cliffRails.length < maxRailSegments) {
+        const railOffset = halfW + 0.18;
+        const probeOffset = halfW + 2.8;
+        for (const side of [-1, 1]) {
+          const midRoadY = (a[1] + b[1]) * 0.5;
+          const probeX = (a[0] + b[0]) * 0.5 + rightX * side * probeOffset;
+          const probeZ = (a[2] + b[2]) * 0.5 + rightZ * side * probeOffset;
+          const drop = midRoadY - sampleTerrainY(probeX, probeZ);
+          if (drop <= 1.85) {
+            continue;
+          }
+          const midX = (a[0] + b[0]) * 0.5 + rightX * side * railOffset;
+          const midZ = (a[2] + b[2]) * 0.5 + rightZ * side * railOffset;
+          if (
+            !guard.isInsideRoadway(midX, midRoadY, midZ, 0.05, 3.5) &&
+            !guard.isInsideBuilding(midX, midZ, 0.6)
+          ) {
+            cliffRails.push({
+              ax: a[0] + rightX * side * railOffset,
+              ay: a[1],
+              az: a[2] + rightZ * side * railOffset,
+              bx: b[0] + rightX * side * railOffset,
+              by: b[1],
+              bz: b[2] + rightZ * side * railOffset,
+              isBridge: false,
+            });
+          }
+        }
+      }
+
+      if (lampStep > 0 && lamps.length < maxLamps) {
+        let cursor = lampStep - lampDistAcc;
+        while (cursor <= segLen && lamps.length < maxLamps) {
+          const t = cursor / segLen;
+          const px = a[0] + dx * t;
+          const py = a[1] + dy * t;
+          const pz = a[2] + dz * t;
+
+          const sidesToTry = road.bridge || road.tier === 0 ? [lampToggle, -lampToggle] : [lampToggle];
+          lampToggle = -lampToggle;
+
+          for (const side of sidesToTry) {
+            if (lamps.length >= maxLamps) {
+              break;
+            }
+            const latOffset = road.bridge ? halfW - 0.21 : halfW + 0.55;
+            const lx = px + rightX * side * latOffset;
+            const lz = pz + rightZ * side * latOffset;
+            let ly = road.bridge ? py + 0.96 : py - 0.12;
+
+            if (guard.isOutOfWorld(lx, lz)) {
+              continue;
+            }
+
+            if (!road.bridge) {
+              const terrainY = sampleTerrainY(lx, lz);
+              if (guard.isOverWater(terrainY, 1.5)) {
+                continue;
+              }
+              if (Math.abs(terrainY - py) > 3.2) {
+                continue;
+              }
+              ly = Math.min(py, terrainY) - 0.2;
+            } else if (guard.isOverWater(py, 1.5)) {
+              continue;
+            }
+
+            // 仅保持李子坝绿牌与穿楼洞口紧贴前方的窄走廊净空，保障沿路路灯与黄桷树正常生成
+            const inLizibaSightline =
+              lx >= -365 && lx <= -315 && lz >= -158 && lz <= -140;
+
+            if (
+              inLizibaSightline ||
+              guard.isInsideRoadway(lx, ly, lz, road.bridge ? -0.45 : 0.2, 8.2) ||
+              (!road.bridge && guard.isInsideBuilding(lx, lz, 0.85)) ||
+              guard.isNearViewpoint(lx, lz, 10.5)
+            ) {
+              continue;
+            }
+
+            if (!lampGrid.tryAccept(lx, ly, lz)) {
+              continue;
+            }
+
+            const inX = -rightX * side;
+            const inZ = -rightZ * side;
+            const yaw = Math.atan2(inX, inZ);
+            lamps.push({
+              x: lx,
+              y: ly,
+              z: lz,
+              yaw,
+              headX: lx + inX * LAMP_ARM_REACH,
+              headY: ly + LAMP_HEAD_LOCAL_Y,
+              headZ: lz + inZ * LAMP_ARM_REACH,
+              isBridge: road.bridge,
+            });
+          }
+
+          cursor += lampStep;
+        }
+        lampDistAcc = (lampDistAcc + segLen) % lampStep;
+      }
+
+      if (treeStep > 0 && trees.length < maxTrees) {
+        let cursor = treeStep - treeDistAcc;
+        while (cursor <= segLen && trees.length < maxTrees) {
+          const t = cursor / segLen;
+          const px = a[0] + dx * t;
+          const py = a[1] + dy * t;
+          const pz = a[2] + dz * t;
+
+          const side = treeToggle;
+          treeToggle = -treeToggle;
+
+          const latOffset = halfW + 2.05;
+          const tx = px + rightX * side * latOffset;
+          const tz = pz + rightZ * side * latOffset;
+          const terrainY = sampleTerrainY(tx, tz);
+
+          if (
+            !guard.isOutOfWorld(tx, tz) &&
+            !guard.isOverWater(terrainY, 2.2) &&
+            Math.abs(terrainY - py) <= 3.2 &&
+            !guard.isInsideRoadway(tx, terrainY, tz, 0.85, 7.6) &&
+            !guard.isInsideBuilding(tx, tz, 2.2) &&
+            !guard.isNearViewpoint(tx, tz, 11.5) &&
+            treeGrid.tryAccept(tx, terrainY, tz)
+          ) {
+            const h1 = deterministicHash(tx, tz, 1);
+            const h2 = deterministicHash(tx, tz, 2);
+            const h3 = deterministicHash(tx, tz, 3);
+            trees.push({
+              x: tx,
+              y: Math.min(py, terrainY) - 0.35,
+              z: tz,
+              yaw: h1 * Math.PI * 2,
+              scaleXZ: 0.84 + h2 * 0.42,
+              scaleY: 0.86 + h3 * 0.34,
+              tintIndex: Math.floor(h1 * 4),
+            });
+          }
+
+          cursor += treeStep;
+        }
+        treeDistAcc = (treeDistAcc + segLen) % treeStep;
+      }
+    }
+  }
+
+  return { lamps, bridgeRails, cliffRails, trees };
+}

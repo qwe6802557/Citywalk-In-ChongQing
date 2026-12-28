@@ -18,6 +18,8 @@ interface EmissiveControlEntry {
   material: THREE.MeshStandardMaterial;
   duskIntensity: number;
   dayIntensity: number;
+  duskColor?: string;
+  dayColor?: string;
 }
 
 /**
@@ -109,6 +111,9 @@ export class CityMaterialUpgrader {
 
     for (const entry of this.emissiveControls) {
       entry.material.emissiveIntensity = isDusk ? entry.duskIntensity : entry.dayIntensity;
+      if (entry.duskColor && entry.dayColor) {
+        entry.material.color.set(isDusk ? entry.duskColor : entry.dayColor);
+      }
     }
 
     this.waterSurface?.applyLightingPreset(preset);
@@ -185,28 +190,64 @@ export class CityMaterialUpgrader {
         mat.needsUpdate = true;
         break;
       case 'Mat_LZB_StationWarmGlow':
-        // 压低穿楼站厅大面积顶棚过曝强度，保留暖色站台深邃内透氛围而不再刺眼泛黄
-        mat.color.set('#8c5a34');
-        mat.emissive.set('#d68438');
-        this.emissiveControls.push({ material: mat, duskIntensity: 0.46, dayIntensity: 0.1 });
+        // 压低穿楼拱洞顶板照明为克制暗暖混凝土质感，避免形成突兀纯橙大色块
+        mat.emissive.set('#c47c38');
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 0.24,
+          dayIntensity: 0.02,
+          duskColor: '#5c4a3a',
+          dayColor: '#48505a',
+        });
         break;
       case 'Mat_HYD_WarmWindowGlow':
-        this.emissiveControls.push({ material: mat, duskIntensity: 1.85, dayIntensity: 0.18 });
+        // 日间切回深褐木窗玻璃基色并压低自发光，彻底消除日光下窗户平涂亮黄感
+        mat.roughness = 0.24;
+        mat.metalness = 0.22;
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 1.52,
+          dayIntensity: 0.04,
+          duskColor: '#f5b254',
+          dayColor: '#3a3129',
+        });
         break;
       case 'Mat_HYD_CrimsonLantern':
-        this.emissiveControls.push({ material: mat, duskIntensity: 1.65, dayIntensity: 0.25 });
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 1.38,
+          dayIntensity: 0.08,
+          duskColor: '#dc3826',
+          dayColor: '#9c241b',
+        });
         break;
       case 'Mat_RFC_SkyGardenGlow':
-        // 日间压低来福士发光条避免像黄胶带，暮色与 Bloom 协同呈现水晶连廊内透
-        this.emissiveControls.push({ material: mat, duskIntensity: 1.45, dayIntensity: 0.14 });
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 1.32,
+          dayIntensity: 0.08,
+          duskColor: '#ffd282',
+          dayColor: '#7a8a99',
+        });
         break;
       case 'Mat_Skyline_AmberGlow':
-        // 压抑千厮门大桥与天际线过曝白条，暮色呈克制暖琥珀勾边
         mat.emissive.set('#e68a2e');
-        this.emissiveControls.push({ material: mat, duskIntensity: 1.05, dayIntensity: 0.12 });
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 1.05,
+          dayIntensity: 0.06,
+          duskColor: '#f5ba5c',
+          dayColor: '#7c766c',
+        });
         break;
       case 'Mat_JFB_ClockGlow':
-        this.emissiveControls.push({ material: mat, duskIntensity: 1.4, dayIntensity: 0.28 });
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 1.25,
+          dayIntensity: 0.16,
+          duskColor: '#fff4d4',
+          dayColor: '#e5e2d9',
+        });
         break;
       default:
         break;

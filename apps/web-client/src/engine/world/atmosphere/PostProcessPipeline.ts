@@ -16,21 +16,20 @@ export class PostProcessPipeline {
     const scenePass = pass(scene, camera);
     const scenePassColor = scenePass.getTextureNode('output');
 
-    // 初始阈值与强度保持克制，杜绝廉价过曝「光污染」
-    this.bloomNode = bloom(scenePassColor, 0.26, 0.42, 0.98);
+    this.bloomNode = bloom(scenePassColor, 0.19, 0.42, 1.1);
     this.pipeline = new RenderPipeline(renderer, scenePassColor.add(this.bloomNode));
   }
 
-  /** 按昼夜时段动态调节泛光阈值与强度：暮色柔和泛光，日光高度克制 */
+  /** 按昼夜时段动态调节泛光阈值与强度：暮色柔和泛光不糊字，日光高度克制 */
   public applyLightingPreset(preset: LightingPreset): void {
     if (preset === 'dusk') {
-      this.bloomNode.strength.value = 0.28;
-      this.bloomNode.radius.value = 0.46;
-      this.bloomNode.threshold.value = 0.94;
+      this.bloomNode.strength.value = 0.19;
+      this.bloomNode.radius.value = 0.42;
+      this.bloomNode.threshold.value = 1.1;
     } else {
-      this.bloomNode.strength.value = 0.08;
-      this.bloomNode.radius.value = 0.32;
-      this.bloomNode.threshold.value = 1.25;
+      this.bloomNode.strength.value = 0.06;
+      this.bloomNode.radius.value = 0.28;
+      this.bloomNode.threshold.value = 1.32;
     }
   }
 

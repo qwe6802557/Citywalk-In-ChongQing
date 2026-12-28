@@ -177,13 +177,13 @@ function buildFacadeSet(options: {
   };
 }
 
-/** 合成高真实感深色矿料沥青路面贴图（颗粒反照率 + 粗糙度变化 + 凹凸微纹理） */
+/** 合成 512×512 细腻矿料沥青路面贴图（微颗粒反照率 + 柔和纵向车辙磨耗 + 细密凹凸，彻底消除大圆斑伪影） */
 function buildAsphaltTextures(): {
   map: THREE.CanvasTexture;
   roughness: THREE.CanvasTexture;
   bump: THREE.CanvasTexture;
 } {
-  const size = 256;
+  const size = 512;
   const rand = makeSeededRand(9012);
 
   const aCanvas = document.createElement('canvas');
@@ -196,48 +196,53 @@ function buildAsphaltTextures(): {
   const rCtx = rCanvas.getContext('2d')!;
   const bCtx = bCanvas.getContext('2d')!;
 
-  aCtx.fillStyle = '#252931';
-  aCtx.fillRect(0, 0, size, size);
-  rCtx.fillStyle = '#cfcfcf';
-  rCtx.fillRect(0, 0, size, size);
-  bCtx.fillStyle = '#808080';
-  bCtx.fillRect(0, 0, size, size);
+  const aImg = aCtx.createImageData(size, size);
+  const rImg = rCtx.createImageData(size, size);
+  const bImg = bCtx.createImageData(size, size);
+  const ad = aImg.data;
+  const rd = rImg.data;
+  const bd = bImg.data;
 
-  // 沥青斑驳磨耗云斑（消除平铺均质感）
-  for (let i = 0; i < 40; i += 1) {
-    const cx = rand() * size;
-    const cy = rand() * size;
-    const rad = 16 + rand() * 38;
-    const g = aCtx.createRadialGradient(cx, cy, 2, cx, cy, rad);
-    g.addColorStop(0, rand() > 0.5 ? 'rgba(54, 60, 70, 0.22)' : 'rgba(16, 18, 24, 0.25)');
-    g.addColorStop(1, 'rgba(37, 41, 49, 0)');
-    aCtx.fillStyle = g;
-    aCtx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
+  const twoPi = Math.PI * 2;
+  for (let y = 0; y < size; y += 1) {
+    const v = (y / size) * twoPi;
+    for (let x = 0; x < size; x += 1) {
+      const u = (x / size) * twoPi;
+      // 低频无缝周期宏观沥青色差，避免局部圆斑与接缝
+      const macro =
+        Math.sin(u + 0.6) * Math.cos(v * 2 - 0.4) * 3.2 +
+        Math.sin(u * 2 - v) * 2.1;
+      const grain = (rand() - 0.5) * 14 + (rand() < 0.08 ? 10 : 0);
+      const base = Math.max(24, Math.min(68, Math.round(39 + macro + grain)));
+      const idx = (y * size + x) * 4;
 
-    const rg = rCtx.createRadialGradient(cx, cy, 2, cx, cy, rad);
-    rg.addColorStop(0, rand() > 0.5 ? 'rgba(145, 145, 145, 0.35)' : 'rgba(235, 235, 235, 0.3)');
-    rg.addColorStop(1, 'rgba(207, 207, 207, 0)');
-    rCtx.fillStyle = rg;
-    rCtx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
+      ad[idx] = base;
+      ad[idx + 1] = base + 2;
+      ad[idx + 2] = base + 5;
+      ad[idx + 3] = 255;
+
+      const rough = Math.max(155, Math.min(242, Math.round(206 - macro * 3.5 + (rand() - 0.5) * 18)));
+      rd[idx] = rough;
+      rd[idx + 1] = rough;
+      rd[idx + 2] = rough;
+      rd[idx + 3] = 255;
+
+      const bump = Math.max(85, Math.min(175, Math.round(128 + grain * 2.2)));
+      bd[idx] = bump;
+      bd[idx + 1] = bump;
+      bd[idx + 2] = bump;
+      bd[idx + 3] = 255;
+    }
   }
 
-  // 细密玄武岩骨料颗粒
-  for (let i = 0; i < 5200; i += 1) {
-    const x = Math.floor(rand() * size);
-    const y = Math.floor(rand() * size);
-    const v = 28 + Math.floor(rand() * 36);
-    aCtx.fillStyle = `rgb(${v}, ${v + 2}, ${v + 6})`;
-    aCtx.fillRect(x, y, 2, 2);
-
-    const bv = 92 + Math.floor(rand() * 76);
-    bCtx.fillStyle = `rgb(${bv}, ${bv}, ${bv})`;
-    bCtx.fillRect(x, y, 2, 2);
-  }
+  aCtx.putImageData(aImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
 
   return {
-    map: configureTexture(aCanvas, true),
-    roughness: configureTexture(rCanvas, false),
-    bump: configureTexture(bCanvas, false),
+    map: configureTexture(aCanvas, true, 16),
+    roughness: configureTexture(rCanvas, false, 16),
+    bump: configureTexture(bCanvas, false, 16),
   };
 }
 

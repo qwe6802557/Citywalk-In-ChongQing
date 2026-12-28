@@ -20,7 +20,7 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   speedKmh: 0,
   canToggleVehicle: true,
   pointerLocked: false,
-  districtName: '渝中区 · 洪崖洞11层悬挑吊脚楼群',
+  districtName: '渝中区 · 沧白路山脊街区',
   activeChunks: 9,
   landmarks: [],
   radarZoomMode: 'street',
@@ -36,6 +36,7 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   menuOpen: false,
   audioMuted: false,
   audioUnlocked: false,
+  showTelemetry: false,
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
@@ -52,6 +53,10 @@ function handleToggleHeadlights(): void {
 
 function handleToggleAudioMuted(): void {
   engineInstance?.toggleAudioMuted();
+}
+
+function handleToggleTelemetry(): void {
+  engineInstance?.toggleTelemetry();
 }
 
 function handleToggleMenu(): void {
@@ -132,6 +137,7 @@ onBeforeUnmount(() => {
       @toggle-lighting="handleToggleLighting"
       @toggle-headlights="handleToggleHeadlights"
       @toggle-audio-muted="handleToggleAudioMuted"
+      @toggle-telemetry="handleToggleTelemetry"
       @toggle-menu="handleToggleMenu"
       @close-menu="handleCloseMenu"
       @cycle-transit="handleCycleTransit"

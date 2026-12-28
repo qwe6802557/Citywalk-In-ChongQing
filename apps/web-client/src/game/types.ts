@@ -58,4 +58,6 @@ export interface HudSnapshot {
   audioMuted: boolean;
   /** 浏览器 AudioContext 是否已随用户手势解锁激活 */
   audioUnlocked: boolean;
+  /** 右上角 WebGPU / FPS 性能遥测角标是否显示 */
+  showTelemetry: boolean;
 }

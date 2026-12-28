@@ -27,17 +27,52 @@ export class ThirdPersonCamera {
     this.camera.updateProjectionMatrix();
   }
 
-  /** 每帧平滑更新弹簧臂目标位置、BVH 碰撞收缩与高速动态视场角 */
+  /** 每帧平滑更新弹簧臂目标位置、BVH 碰撞收缩与高速动态视场角（轨道模式自动切入车头无遮挡全景观景） */
   public update(params: {
     dt: number;
     targetPosition: THREE.Vector3;
     yaw: number;
     pitch: number;
     isDriving: boolean;
+    isTransit?: boolean;
     speedKmh: number;
     occluders: THREE.Object3D[];
   }): void {
-    const { dt, targetPosition, yaw, pitch, isDriving, speedKmh, occluders } = params;
+    const {
+      dt,
+      targetPosition,
+      yaw,
+      pitch,
+      isDriving,
+      isTransit = false,
+      speedKmh,
+      occluders,
+    } = params;
+
+    if (isTransit) {
+      // 轨道乘行使用车头前方无遮挡全景观景位，彻底规避穿楼门洞顶板与桥体上层箱梁遮挡
+      const posLerp = 1 - Math.exp(-18 * dt);
+      this.camera.position.lerp(targetPosition, posLerp);
+
+      const cosPitch = Math.cos(pitch);
+      const lookX = -Math.sin(yaw) * cosPitch;
+      const lookY = -Math.sin(pitch);
+      const lookZ = -Math.cos(yaw) * cosPitch;
+      this.pivotTarget.set(
+        this.camera.position.x + lookX * 32,
+        this.camera.position.y + lookY * 32,
+        this.camera.position.z + lookZ * 32,
+      );
+      this.currentLookAt.copy(this.pivotTarget);
+      this.camera.lookAt(this.currentLookAt);
+
+      const transitFov = 68;
+      if (Math.abs(this.camera.fov - transitFov) > 0.05) {
+        this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, transitFov, 1 - Math.exp(-8 * dt));
+        this.camera.updateProjectionMatrix();
+      }
+      return;
+    }
 
     const verticalOffset = isDriving ? 1.75 : 1.55;
     const baseArmLength = isDriving ? 7.6 : 4.6;

@@ -4,7 +4,6 @@ import type { HudSnapshot } from '@/game/types';
 
 defineProps<{
   snapshot: HudSnapshot;
-  showTelemetry: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -35,7 +34,7 @@ const emit = defineEmits<{
 
       <div class="sheet-grid">
         <div class="sheet-column">
-          <div class="section-label">核心地标巡礼 · 快捷键 1–5</div>
+          <div class="section-label">核心地标巡礼 · 按 1–5 键快速瞬移</div>
           <ul class="landmark-list">
             <li
               v-for="(lm, idx) in snapshot.landmarks"
@@ -76,10 +75,10 @@ const emit = defineEmits<{
               </span>
             </button>
 
-            <button type="button" class="control-row" @click="emit('cycleTransit')">
+            <button type="button" class="control-row is-action" @click="emit('cycleTransit')">
               <span class="ctrl-name">轨道穿楼与跨江乘车视角</span>
               <span
-                class="ctrl-val"
+                class="ctrl-pill"
                 :class="{ 'is-on': snapshot.mode === LocomotionMode.Transit }"
               >
                 {{ snapshot.mode === LocomotionMode.Transit ? '乘行中 / 换乘' : '立即登车' }} · [T]
@@ -87,7 +86,7 @@ const emit = defineEmits<{
             </button>
 
             <button type="button" class="control-row" @click="emit('toggleHeadlights')">
-              <span class="ctrl-name">山城越野车双聚光远光灯</span>
+              <span class="ctrl-name">山城超跑双聚光远光灯</span>
               <span class="ctrl-val" :class="{ 'is-on': snapshot.headlightsOn }">
                 {{ snapshot.headlightsOn ? '已开启' : '已关闭' }} · [H]
               </span>
@@ -118,21 +117,20 @@ const emit = defineEmits<{
 
             <button type="button" class="control-row" @click="emit('toggleTelemetry')">
               <span class="ctrl-name">右上角性能遥测（FPS / 渲染后端）</span>
-              <span class="ctrl-val" :class="{ 'is-on': showTelemetry }">
-                {{ showTelemetry ? '显示' : '隐藏' }}
+              <span class="ctrl-val" :class="{ 'is-on': snapshot.showTelemetry }">
+                {{ snapshot.showTelemetry ? '显示' : '隐藏' }} · [P]
               </span>
             </button>
           </div>
-
-          <div class="key-legend">
-            <span>WASD 移动/驾驶</span>
-            <span>Shift 冲刺</span>
-            <span>Space 跳跃/手刹</span>
-            <span>F 上下车</span>
-            <span>V 静音</span>
-            <span>点击画面 锁定自由视角</span>
-          </div>
         </div>
+      </div>
+
+      <div class="key-legend">
+        <span>WASD 移动/驾驶</span>
+        <span>Shift 冲刺</span>
+        <span>Space 跳跃/手刹</span>
+        <span>F 上下车</span>
+        <span>点击画面 自由环视</span>
       </div>
     </section>
   </div>
@@ -313,10 +311,31 @@ const emit = defineEmits<{
   color: var(--cq-hud-text-secondary);
 }
 
+.control-row.is-action {
+  border-color: rgba(16, 185, 129, 0.28);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.ctrl-pill {
+  font-family: var(--cq-font-mono);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.22);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+}
+
+.ctrl-pill.is-on {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
 .ctrl-val {
   font-family: var(--cq-font-mono);
   font-size: 12px;
-  color: var(--cq-hud-text-muted);
+  color: rgba(226, 232, 240, 0.9);
 }
 
 .ctrl-val.is-on {
@@ -326,12 +345,13 @@ const emit = defineEmits<{
 .key-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 14px;
-  margin-top: 16px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(248, 250, 252, 0.08);
+  justify-content: center;
+  gap: 8px 20px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(248, 250, 252, 0.1);
   font-family: var(--cq-font-mono);
-  font-size: 11px;
-  color: var(--cq-hud-text-muted);
+  font-size: 11.5px;
+  color: rgba(226, 232, 240, 0.86);
 }
 </style>

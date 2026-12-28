@@ -13,8 +13,8 @@ import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import { ChongqingSkyBuilder } from '@/engine/world/atmosphere/ChongqingSkyBuilder';
 import { CityMaterialUpgrader } from '@/engine/world/materials/CityMaterialUpgrader';
 import { RoadMarkingsBuilder } from '@/engine/world/materials/RoadMarkingsBuilder';
-import { ChongqingSignageBuilder } from '@/engine/world/props/ChongqingSignageBuilder';
-import { StreetFurnitureBuilder } from '@/engine/world/props/StreetFurnitureBuilder';
+import { StreetFurnitureBuilder } from '@/engine/world/props/furniture/StreetFurnitureBuilder';
+import { ChongqingSignageBuilder } from '@/engine/world/props/signage/ChongqingSignageBuilder';
 import type { LightingPreset } from '@/game/types';
 
 /** 地标巡礼观景点空间姿态契约 */
@@ -271,6 +271,7 @@ export class YuzhongWorldScene {
     this.sunLight.shadow.camera.top = extent;
     this.sunLight.shadow.camera.bottom = -extent;
     this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.06;
     scene.add(this.sunLight);
   }
 }

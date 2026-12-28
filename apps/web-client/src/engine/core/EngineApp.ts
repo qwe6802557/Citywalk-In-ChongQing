@@ -17,6 +17,7 @@ import { CityTrafficSystem } from '@/engine/traffic/CityTrafficSystem';
 import { TransitSystem } from '@/engine/traffic/TransitSystem';
 import { PostProcessPipeline } from '@/engine/world/atmosphere/PostProcessPipeline';
 import { ChunkStreamer } from '@/engine/world/ChunkStreamer';
+import { GpsBeaconGuide } from '@/engine/world/props/GpsBeaconGuide';
 import { YuzhongWorldScene } from '@/engine/world/YuzhongWorldScene';
 import { InputController } from '@/game/InputController';
 import type { GraphicsBackend, HudSnapshot } from '@/game/types';
@@ -47,6 +48,7 @@ export class EngineApp {
 
   private cameraController!: ThirdPersonCamera;
   private postProcess!: PostProcessPipeline;
+  private gpsGuide: GpsBeaconGuide | null = null;
   private input!: InputController;
   private assetLoader!: AssetLoader;
 
@@ -54,6 +56,7 @@ export class EngineApp {
   private activeTransitLineIndex = -1;
   private headlightsOn = true;
   private menuOpen = false;
+  private showTelemetry = false;
   private elevationDatum = 168.0;
   private running = false;
   private rafId = 0;
@@ -138,6 +141,9 @@ export class EngineApp {
       );
     }
     await this.traffic.initialize(this.scene, roadSegments, this.assetLoader);
+    this.transit.applyLightingPreset(this.worldScene.getLightingPreset());
+    this.traffic.applyLightingPreset(this.worldScene.getLightingPreset());
+    this.gpsGuide = new GpsBeaconGuide(this.scene);
     this.worldScene.bindPhysics(this.physics);
     this.navMesh.buildFromWalkableMeshes(this.worldScene.roadColliderMeshes);
 
@@ -177,16 +183,18 @@ export class EngineApp {
     return this.assetLoader;
   }
 
-  /** 切换山城晴朗日光与渝中鎏金暮色时段，并联动光学 Bloom 强度与车头大灯默认开闭 */
+  /** 切换山城晴朗日光与渝中鎏金暮色时段，并联动光学 Bloom、轨道窗光、AI 车流灯效与车头远光 */
   public toggleLightingPreset(): void {
     const next = this.worldScene.getLightingPreset() === 'dusk' ? 'day' : 'dusk';
     this.worldScene.applyLightingPreset(this.scene, next);
     this.postProcess.applyLightingPreset(next);
+    this.transit.applyLightingPreset(next);
+    this.traffic.applyLightingPreset(next);
     this.renderer.toneMappingExposure = next === 'dusk' ? 1.06 : 1.04;
     this.headlightsOn = next === 'dusk';
   }
 
-  /** 独立开关主角山城越野车双聚光远光大灯 */
+  /** 独立开关主角山城超跑双聚光远光大灯 */
   public toggleHeadlights(): void {
     this.headlightsOn = !this.headlightsOn;
   }
@@ -194,6 +202,11 @@ export class EngineApp {
   /** 一键静音或恢复 Web Audio 3D 空间环境音效 */
   public toggleAudioMuted(): void {
     this.spatialAudio.toggleMuted();
+  }
+
+  /** 切换右上角 WebGPU / FPS 性能遥测角标显隐 */
+  public toggleTelemetry(): void {
+    this.showTelemetry = !this.showTelemetry;
   }
 
   /** 开关 [Tab] 山城战术导览与系统菜单 */
@@ -226,13 +239,14 @@ export class EngineApp {
     );
     this.interpolationPrimed = false;
     this.input.setCameraYaw(vp.yaw);
-    const pitch =
-      vp.id === 'liziba_pierce'
-        ? -0.22
-        : vp.id === 'raffles' || vp.id === 'hongyadong'
-          ? -0.15
-          : 0.08;
-    this.input.setCameraPitch(pitch);
+    const pitchByLandmark: Record<string, number> = {
+      hongyadong: -0.16,
+      jiefangbei: -0.25,
+      raffles: -0.12,
+      qiansimen: -0.1,
+      liziba_pierce: -0.26,
+    };
+    this.input.setCameraPitch(pitchByLandmark[vp.id] ?? 0.04);
   }
 
   /** 循环切换重庆轨道交通乘车观景模式（漫游 -> 2号线穿楼单轨 -> 6号线千厮门跨江线 -> 漫游） */
@@ -257,8 +271,12 @@ export class EngineApp {
 
     const view = this.transit.getRideView(this.activeTransitLineIndex);
     if (view) {
-      this.input.setCameraYaw(Math.atan2(-view.forward.x, -view.forward.z) + 0.35);
-      this.input.setCameraPitch(0.14);
+      const baseYaw = Math.atan2(-view.forward.x, -view.forward.z);
+      const isLine6 = view.lineId === 'line6_qiansimen';
+      // 6 号线位于大桥西侧江面高空，视角微微向桥身内侧微偏以将列车、红塔与江面同框
+      const inwardOffset = view.forward.z < 0 ? -0.36 : 0.36;
+      this.input.setCameraYaw(isLine6 ? baseYaw + inwardOffset : baseYaw);
+      this.input.setCameraPitch(isLine6 ? 0.14 : 0.04);
     }
   }
 
@@ -272,7 +290,7 @@ export class EngineApp {
     this.minimap.toggleZoomMode();
   }
 
-  /** 将指定核心地标设为立体路网 GPS 导航终点（不瞬移，供玩家亲自驾车/漫游前往） */
+  /** 将指定核心地标设为立体路网 GPS 导航终点并关闭战术菜单，方便玩家即刻驾车/漫游出发 */
   public routeToLandmark(index: number): void {
     const viewpoints = this.worldScene.getViewpoints();
     if (index < 0 || index >= viewpoints.length) {
@@ -286,6 +304,7 @@ export class EngineApp {
       vp.label,
       this.mode === LocomotionMode.Driving,
     );
+    this.setTacticalMenuOpen(false);
   }
 
   /** 根据小地图画布点击像素位置建立三维路网 GPS 导航 */
@@ -307,6 +326,7 @@ export class EngineApp {
     window.removeEventListener('resize', this.onResizeBound);
     this.input.dispose();
     this.spatialAudio.dispose();
+    this.gpsGuide?.dispose();
     this.postProcess?.dispose();
     this.worldScene.dispose();
     this.assetLoader.dispose();
@@ -354,6 +374,9 @@ export class EngineApp {
     }
     if (this.input.consumeAudioMuteToggle()) {
       this.toggleAudioMuted();
+    }
+    if (this.input.consumeTelemetryToggle()) {
+      this.toggleTelemetry();
     }
     const jumpIdx = this.input.consumeLandmarkJumpIndex();
     if (jumpIdx >= 0) {
@@ -525,15 +548,19 @@ export class EngineApp {
       isBraking: vehicleState.isBraking,
       isDusk: this.worldScene.getLightingPreset() === 'dusk',
       headlightsOn: this.headlightsOn,
+      occupied: isDriving,
     });
     this.worldScene.updateAtmosphereAndShadowFocus(this.elapsedSeconds, activePosition);
+    const navRoute = this.minimap.getNavRouteSnapshot();
+    this.gpsGuide?.update(this.elapsedSeconds, navRoute.target, navRoute.path);
 
     this.cameraController.update({
       dt: frameDt,
       targetPosition: activePosition,
       yaw: this.input.getCameraYaw(),
       pitch: this.input.getCameraPitch(),
-      isDriving: isDriving || isTransit,
+      isDriving,
+      isTransit,
       speedKmh: activeSpeedKmh,
       occluders: isTransit ? [] : this.worldScene.occluders,
     });
@@ -619,6 +646,7 @@ export class EngineApp {
         menuOpen: this.menuOpen,
         audioMuted: this.spatialAudio.isMuted(),
         audioUnlocked: this.spatialAudio.isUnlocked(),
+        showTelemetry: this.showTelemetry,
       });
     }
   }

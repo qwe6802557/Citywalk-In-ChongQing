@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import { LocomotionMode } from '@chongqing/protocol';
 import type { HudSnapshot } from '@/game/types';
 import DistrictBanner from '@/ui/DistrictBanner.vue';
@@ -14,6 +14,7 @@ const emit = defineEmits<{
   toggleLighting: [];
   toggleHeadlights: [];
   toggleAudioMuted: [];
+  toggleTelemetry: [];
   toggleMenu: [];
   closeMenu: [];
   cycleTransit: [];
@@ -25,25 +26,20 @@ const emit = defineEmits<{
   clearRadarWaypoint: [];
 }>();
 
-// 开发者性能遥测默认隐藏，保持纯净电影级游戏视野（可在 [Tab] 菜单中随时开启）
-const showTelemetry = ref<boolean>(false);
-
-const interactHint = computed(() => {
+const centerInteractHint = computed(() => {
   if (props.snapshot.mode === LocomotionMode.Transit) {
     return `${props.snapshot.transitRideLabel} · [T] 换乘 · [F] 下车`;
   }
-  if (!props.snapshot.canToggleVehicle) {
-    return '';
+  if (props.snapshot.mode === LocomotionMode.OnFoot && props.snapshot.canToggleVehicle) {
+    return '[F] 驾驶山城超跑座驾';
   }
-  return props.snapshot.mode === LocomotionMode.Driving
-    ? '[F] 下车漫游'
-    : '[F] 驾驶山城超跑座驾';
+  return '';
 });
 
-const isSpeedActive = computed(
+const showSpeedometer = computed(
   () =>
     props.snapshot.mode !== LocomotionMode.OnFoot ||
-    props.snapshot.speedKmh >= 1.5,
+    props.snapshot.speedKmh >= 1.2,
 );
 </script>
 
@@ -58,7 +54,7 @@ const isSpeedActive = computed(
       </div>
 
       <div class="top-right-cluster">
-        <span v-if="showTelemetry" class="quiet-telemetry">
+        <span v-if="snapshot.showTelemetry" class="quiet-telemetry">
           {{ snapshot.backend }} · {{ snapshot.fps }} FPS
         </span>
         <button
@@ -74,8 +70,8 @@ const isSpeedActive = computed(
 
     <div class="hud-center-lower">
       <transition name="fade">
-        <div v-if="interactHint && !snapshot.menuOpen" class="interact-chip">
-          {{ interactHint }}
+        <div v-if="centerInteractHint && !snapshot.menuOpen" class="interact-chip">
+          {{ centerInteractHint }}
         </div>
       </transition>
     </div>
@@ -96,8 +92,14 @@ const isSpeedActive = computed(
         点击画面自由环视 · 按 <kbd>Tab</kbd> 打开地标巡礼与昼夜控制
       </div>
 
-      <div class="speed-cluster" :class="{ 'is-idle': !isSpeedActive }">
+      <div class="speed-cluster" :class="{ 'is-hidden': !showSpeedometer }">
         <div class="vehicle-indicators">
+          <span
+            v-if="snapshot.mode === LocomotionMode.Driving"
+            class="exit-vehicle-tag"
+          >
+            [F] 下车
+          </span>
           <span
             v-if="snapshot.mode === LocomotionMode.Driving"
             class="indicator-tag"
@@ -123,14 +125,13 @@ const isSpeedActive = computed(
       <TacticalMenu
         v-if="snapshot.menuOpen"
         :snapshot="snapshot"
-        :show-telemetry="showTelemetry"
         @close="emit('closeMenu')"
         @toggle-lighting="emit('toggleLighting')"
         @toggle-headlights="emit('toggleHeadlights')"
         @toggle-audio-muted="emit('toggleAudioMuted')"
         @cycle-transit="emit('cycleTransit')"
         @toggle-radar-zoom="emit('toggleRadarZoom')"
-        @toggle-telemetry="showTelemetry = !showTelemetry"
+        @toggle-telemetry="emit('toggleTelemetry')"
         @jump-landmark="(idx) => emit('jumpLandmark', idx)"
         @route-landmark="(idx) => emit('routeLandmark', idx)"
       />
@@ -174,8 +175,12 @@ const isSpeedActive = computed(
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.06em;
-  color: rgba(226, 232, 240, 0.65);
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.8);
+  color: rgba(241, 245, 249, 0.88);
+  background: rgba(10, 15, 28, 0.56);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(248, 250, 252, 0.14);
+  border-radius: 5px;
+  padding: 5px 10px;
 }
 
 .quiet-menu-trigger {
@@ -221,24 +226,6 @@ const isSpeedActive = computed(
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
 }
 
-.whisper-hint {
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  color: rgba(226, 232, 240, 0.76);
-  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.92);
-}
-
-.whisper-hint kbd {
-  font-family: var(--cq-font-mono);
-  font-size: 11px;
-  padding: 1px 5px;
-  margin: 0 2px;
-  border-radius: 3px;
-  background: rgba(15, 23, 42, 0.6);
-  border: 1px solid rgba(248, 250, 252, 0.2);
-  color: var(--cq-accent-amber);
-}
-
 .hud-bottom {
   display: flex;
   align-items: flex-end;
@@ -247,11 +234,27 @@ const isSpeedActive = computed(
 }
 
 .whisper-hint {
-  margin-bottom: 6px;
+  margin-bottom: 4px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  background: rgba(9, 14, 24, 0.62);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(248, 250, 252, 0.12);
   font-size: 11.5px;
   letter-spacing: 0.04em;
-  color: rgba(226, 232, 240, 0.72);
-  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.92);
+  color: rgba(241, 245, 249, 0.86);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
+}
+
+.whisper-hint kbd {
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  margin: 0 2px;
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(248, 250, 252, 0.22);
+  color: var(--cq-accent-amber);
 }
 
 .speed-cluster {
@@ -259,13 +262,28 @@ const isSpeedActive = computed(
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
-  padding: 4px 6px;
-  transition: opacity 260ms ease;
-  text-shadow: 0 2px 14px rgba(2, 6, 23, 0.9);
+  margin-right: 36px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(9, 14, 24, 0.56);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(248, 250, 252, 0.12);
+  transition: opacity 220ms ease;
+  text-shadow: 0 2px 12px rgba(2, 6, 23, 0.85);
 }
 
-.speed-cluster.is-idle {
-  opacity: 0.42;
+.speed-cluster.is-hidden {
+  opacity: 0;
+}
+
+.exit-vehicle-tag {
+  font-family: var(--cq-font-mono);
+  font-size: 10.5px;
+  color: rgba(241, 245, 249, 0.82);
+  background: rgba(9, 14, 24, 0.6);
+  border: 1px solid rgba(248, 250, 252, 0.14);
+  border-radius: 4px;
+  padding: 1px 6px;
 }
 
 .vehicle-indicators {

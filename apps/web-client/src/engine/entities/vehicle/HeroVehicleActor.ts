@@ -119,6 +119,7 @@ export class HeroVehicleActor {
       payload.headlightsOn,
       payload.isDusk,
       payload.isBraking,
+      payload.occupied,
     );
   }
 }

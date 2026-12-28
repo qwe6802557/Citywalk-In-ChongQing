@@ -55,24 +55,24 @@ export function createAntiMoireWaterMaterial(
   const viewDist = length(viewVec);
   const ndotv = abs(normalize(viewVec).y);
 
-  const distFade = float(1.0).sub(smoothstep(75.0, 440.0, viewDist));
-  const grazingFade = smoothstep(0.04, 0.34, ndotv);
-  const antiAliasWeight = clamp(distFade.mul(grazingFade), 0.05, 1.0);
+  const distFade = float(1.0).sub(smoothstep(85.0, 520.0, viewDist));
+  const grazingFade = smoothstep(0.03, 0.32, ndotv);
+  const antiAliasWeight = clamp(distFade.mul(grazingFade), 0.09, 1.0);
 
   const material = new MeshStandardNodeMaterial({
-    color: '#102236',
-    metalness: 0.34,
-    roughness: 0.14,
-    envMapIntensity: 1.85,
+    color: '#102438',
+    metalness: 0.38,
+    roughness: 0.12,
+    envMapIntensity: 2.1,
   });
   material.name = 'Mat_TwoRivers_Water_TSL';
-  material.normalNode = normalMap(blendedNormalTex, vec2(antiAliasWeight.mul(0.3)));
-  material.roughnessNode = mix(float(0.28), float(0.11), antiAliasWeight);
+  material.normalNode = normalMap(blendedNormalTex, vec2(antiAliasWeight.mul(0.42)));
+  material.roughnessNode = mix(float(0.24), float(0.09), antiAliasWeight);
 
   const applyLightingPreset = (preset: LightingPreset): void => {
     const isDusk = preset === 'dusk';
-    material.color.set(isDusk ? '#102236' : '#2a5a78');
-    material.envMapIntensity = isDusk ? 1.85 : 1.35;
+    material.color.set(isDusk ? '#102438' : '#235978');
+    material.envMapIntensity = isDusk ? 2.1 : 1.55;
   };
 
   applyLightingPreset(initialPreset);

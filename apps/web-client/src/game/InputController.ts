@@ -12,6 +12,7 @@ export class InputController {
   private transitCycleQueued = false;
   private menuToggleQueued = false;
   private audioMuteToggleQueued = false;
+  private telemetryToggleQueued = false;
   private landmarkIndexQueued = -1;
   private pointerLocked = false;
   private menuOpen = false;
@@ -65,6 +66,9 @@ export class InputController {
       }
       if (event.code === 'KeyV' && !event.repeat) {
         this.audioMuteToggleQueued = true;
+      }
+      if (event.code === 'KeyP' && !event.repeat) {
+        this.telemetryToggleQueued = true;
       }
       if (!event.repeat && event.code.startsWith('Digit')) {
         const idx = Number(event.code.slice(5)) - 1;
@@ -175,7 +179,14 @@ export class InputController {
     return triggered;
   }
 
-  /** 消费一次性数字键 1-4 地标巡礼跳转请求 */
+  /** 消费一次性 P 键性能遥测角标显隐切换请求 */
+  public consumeTelemetryToggle(): boolean {
+    const triggered = this.telemetryToggleQueued;
+    this.telemetryToggleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性数字键 1–5 地标巡礼瞬移请求 */
   public consumeLandmarkJumpIndex(): number {
     const idx = this.landmarkIndexQueued;
     this.landmarkIndexQueued = -1;

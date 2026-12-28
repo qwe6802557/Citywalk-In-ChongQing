@@ -1306,34 +1306,40 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
     if not qsm_ways:
         return builder.to_object("Vis_Hero_QiansimenBridge", vis_col)
 
-    # 计算上下行双幅桥面合成中心线
-    primary_pts = max(qsm_ways, key=len)
+    # 按南向北统一排序并计算双幅平齐桥面的中心线与逐点实际外缘半宽（杜绝拉索与灯带悬空）
+    primary_pts = sorted(max(qsm_ways, key=len), key=lambda q: q[1])
     secondary_pts = min(qsm_ways, key=len) if len(qsm_ways) >= 2 else primary_pts
 
     centerline: list[Vector] = []
+    outer_half_widths: list[float] = []
     for pt in primary_pts:
         p_vec = Vector(pt)
         nearest = min(secondary_pts, key=lambda q: (q[0] - pt[0]) ** 2 + (q[1] - pt[1]) ** 2)
         n_vec = Vector(nearest)
-        if (p_vec.xy - n_vec.xy).length < 40.0:
+        sep = (p_vec.xy - n_vec.xy).length
+        if sep < 36.0:
             centerline.append(0.5 * (p_vec + n_vec))
+            outer_half_widths.append(min(12.2, max(8.2, sep * 0.5 + 5.8)))
         else:
             centerline.append(p_vec)
+            outer_half_widths.append(6.0)
 
     mid_i = len(centerline) // 2
     p_mid = centerline[mid_i]
+    mid_outer_w = outer_half_widths[mid_i]
     tan_xy = (centerline[min(len(centerline) - 1, mid_i + 2)] - centerline[max(0, mid_i - 2)]).xy.normalized()
     u_along = (tan_xy.x, tan_xy.y)
     v_cross = (-tan_xy.y, tan_xy.x)
     deck_z = p_mid.z
 
-    # 江心椭圆形防撞混凝土承台与下塔柱（z=-6.5m .. deck_z-1.2m）
-    pier_poly = regular_ngon_xy(p_mid.x, p_mid.y, 13.5, 12)
+    # 江心椭圆形防撞混凝土承台与下塔柱（z=-6.5m .. deck_z-1.35m）
+    pier_poly = regular_ngon_xy(p_mid.x, p_mid.y, mid_outer_w + 2.8, 12)
     builder.add_extruded_polygon(pier_poly, -6.5, 3.5, IDX_TRUSS, IDX_TRUSS)
-    builder.add_local_box((p_mid.x, p_mid.y), u_along, v_cross, 0.0, -10.8, 3.5, 7.2, 4.2, deck_z - 4.0, IDX_CRIMSON)
-    builder.add_local_box((p_mid.x, p_mid.y), u_along, v_cross, 0.0, 10.8, 3.5, 7.2, 4.2, deck_z - 4.0, IDX_CRIMSON)
+    tower_leg_lat = mid_outer_w + 1.4
+    builder.add_local_box((p_mid.x, p_mid.y), u_along, v_cross, 0.0, -tower_leg_lat, 3.5, 6.8, 3.8, deck_z - 4.85, IDX_CRIMSON)
+    builder.add_local_box((p_mid.x, p_mid.y), u_along, v_cross, 0.0, tower_leg_lat, 3.5, 6.8, 3.8, deck_z - 4.85, IDX_CRIMSON)
 
-    # 天梭形中空双肢曲线桥塔（桥面以上左右双肢向外微张再于高空闭合为天梭尖顶，中间净空 19m 供车辆穿行！）
+    # 天梭形中空双肢曲线桥塔（桥面以上左右双肢贴合双幅桥面外缘向上合龙，内部净空完整不阻挡车流）
     tower_top_z = deck_z + 112.0
     split_height = deck_z + 64.0
     n_seg = 12
@@ -1341,11 +1347,10 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
         for s in range(n_seg):
             t0 = s / n_seg
             t1 = (s + 1) / n_seg
-            z0 = (deck_z - 1.0) + t0 * (split_height - (deck_z - 1.0))
-            z1 = (deck_z - 1.0) + t1 * (split_height - (deck_z - 1.0))
-            # 天梭曲线：腰部略鼓（v=±12.2m），向上优雅收拢至中心（v=±1.8m）
-            lat0 = side * (11.2 + math.sin(t0 * math.pi * 0.65) * 2.2) * (1.0 - 0.84 * (t0 ** 1.45))
-            lat1 = side * (11.2 + math.sin(t1 * math.pi * 0.65) * 2.2) * (1.0 - 0.84 * (t1 ** 1.45))
+            z0 = (deck_z - 1.2) + t0 * (split_height - (deck_z - 1.2))
+            z1 = (deck_z - 1.2) + t1 * (split_height - (deck_z - 1.2))
+            lat0 = side * (tower_leg_lat + math.sin(t0 * math.pi * 0.65) * 2.0) * (1.0 - 0.85 * (t0 ** 1.45))
+            lat1 = side * (tower_leg_lat + math.sin(t1 * math.pi * 0.65) * 2.0) * (1.0 - 0.85 * (t1 ** 1.45))
             p_a = Vector((
                 p_mid.x + v_cross[0] * lat0,
                 p_mid.y + v_cross[1] * lat0,
@@ -1356,18 +1361,17 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
                 p_mid.y + v_cross[1] * lat1,
                 z1,
             ))
-            builder.add_strut_beam(p_a, p_b, 2.35 - 0.55 * t0, IDX_CRIMSON)
+            builder.add_strut_beam(p_a, p_b, 2.25 - 0.5 * t0, IDX_CRIMSON)
 
-            # 左右塔肢外侧物理碰撞柱（不阻挡中间车道）
             if s < 3:
                 builder.add_local_box(
                     (p_mid.x, p_mid.y), u_along, v_cross,
-                    0.0, lat0, z0, 5.2, 3.8, z1 - z0, IDX_CRIMSON,
+                    0.0, lat0, z0, 4.8, 3.4, z1 - z0, IDX_CRIMSON,
                 )
 
     for side in (-1.0, 1.0):
-        hu, hv = 3.0, 2.2
-        vc = side * 11.4
+        hu, hv = 2.8, 2.0
+        vc = side * tower_leg_lat
         c_pts = [
             Vector((p_mid.x + u_along[0] * du + v_cross[0] * (vc + dv), p_mid.y + u_along[1] * du + v_cross[1] * (vc + dv), deck_z - 1.0))
             for du, dv in ((-hu, -hv), (hu, -hv), (hu, hv), (-hu, hv))
@@ -1391,9 +1395,9 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
             IDX_CRIMSON,
         )
 
-    # 下层公轨两用钢桁架箱梁（轨道 6 号线穿行层）与桥面两侧暖光灯带
-    truss_depth = 6.2
-    half_truss_w = 10.5
+    # 下层公轨两用钢桁架箱梁（严格位于上层公路桥板底面以下，不穿插路面与护栏）与紧贴桥缘侧壁的连续暖光灯带
+    truss_top_offset = 1.42
+    truss_depth = 6.85
     for i in range(len(centerline) - 1):
         pa = centerline[i]
         pb = centerline[i + 1]
@@ -1405,39 +1409,46 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
         va = (-ua[1], ua[0])
         mid_xy = (0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y))
         z_avg = 0.5 * (pa.z + pb.z)
+        seg_outer_w = 0.5 * (outer_half_widths[i] + outer_half_widths[i + 1])
+        truss_w = max(5.2, min(9.4, seg_outer_w - 1.15))
 
-        # 下层轻轨底板梁
-        builder.add_local_box(mid_xy, ua, va, 0.0, 0.0, z_avg - truss_depth, slen + 0.3, half_truss_w * 1.8, 0.75, IDX_TRUSS)
+        # 下层轨道 6 号线承重底板梁（顶面位于 z_avg - 6.05m，净空完整）
+        builder.add_local_box(mid_xy, ua, va, 0.0, 0.0, z_avg - truss_depth, slen + 0.25, truss_w * 2.0, 0.80, IDX_TRUSS)
 
-        # 两侧 Warren 三角形斜腹杆钢桁架与桥面暖光路灯带
+        # 两侧 Warren 三角形斜腹杆钢桁架与紧贴桥身混凝土侧沿的无缝连续暖光灯带
         for side in (-1.0, 1.0):
-            p1 = Vector((pa.x + va[0] * side * half_truss_w, pa.y + va[1] * side * half_truss_w, pa.z - 0.8))
-            p2 = Vector((pb.x + va[0] * side * half_truss_w, pb.y + va[1] * side * half_truss_w, pb.z - truss_depth + 0.4))
-            p3 = Vector((pa.x + va[0] * side * half_truss_w, pa.y + va[1] * side * half_truss_w, pa.z - truss_depth + 0.4))
-            p4 = Vector((pb.x + va[0] * side * half_truss_w, pb.y + va[1] * side * half_truss_w, pb.z - 0.8))
-            builder.add_strut_beam(p1, p2, 0.24, IDX_TRUSS)
-            builder.add_strut_beam(p3, p4, 0.24, IDX_TRUSS)
+            p1 = Vector((pa.x + va[0] * side * truss_w, pa.y + va[1] * side * truss_w, pa.z - truss_top_offset))
+            p2 = Vector((pb.x + va[0] * side * truss_w, pb.y + va[1] * side * truss_w, pb.z - truss_depth + 0.45))
+            p3 = Vector((pa.x + va[0] * side * truss_w, pa.y + va[1] * side * truss_w, pa.z - truss_depth + 0.45))
+            p4 = Vector((pb.x + va[0] * side * truss_w, pb.y + va[1] * side * truss_w, pb.z - truss_top_offset))
+            builder.add_strut_beam(p1, p2, 0.22, IDX_TRUSS)
+            builder.add_strut_beam(p3, p4, 0.22, IDX_TRUSS)
 
-            # 桥面护栏上方连续暖光照明灯带
-            builder.add_local_box(mid_xy, ua, va, 0.0, side * (half_truss_w + 1.8), z_avg + 1.05, slen * 0.85, 0.22, 0.18, IDX_LIGHT)
+            # 紧贴桥面板侧面实体嵌装的连续暖光景观灯带（零断口、零悬空）
+            builder.add_local_box(mid_xy, ua, va, 0.0, side * (seg_outer_w + 0.04), z_avg - 0.62, slen + 0.14, 0.16, 0.22, IDX_LIGHT)
 
-    # 中央扇形斜拉钢索（锚固于天梭塔冠与桥面中央分隔带/双侧锚点）
+    # 双索面扇形斜拉钢索（严格锚固于实际双幅桥面外缘顶面，绝不悬空截断）
     stride = max(1, len(centerline) // 18)
     for idx in range(2, len(centerline) - 2, stride):
         if abs(idx - mid_i) <= 2:
             continue
         pt = centerline[idx]
+        prev_pt = centerline[idx - 1]
+        next_pt = centerline[idx + 1]
+        seg_tan = (next_pt - prev_pt).xy.normalized()
+        seg_v = (-seg_tan.y, seg_tan.x)
+        anchor_lat = max(5.6, outer_half_widths[idx] - 0.22)
         dist_ratio = min(1.0, abs(idx - mid_i) / (len(centerline) * 0.5))
         anchor_z = split_height + 6.0 + dist_ratio * (tower_top_z - split_height - 10.0)
         p_top = Vector((p_mid.x, p_mid.y, anchor_z))
         for side in (-1.0, 1.0):
             p_deck = Vector((
-                pt.x + v_cross[0] * side * 11.5,
-                pt.y + v_cross[1] * side * 11.5,
-                pt.z + 0.8,
+                pt.x + seg_v[0] * side * anchor_lat,
+                pt.y + seg_v[1] * side * anchor_lat,
+                pt.z + 0.15,
             ))
-            if (p_deck - p_top).length < 380.0:
-                builder.add_strut_beam(p_top, p_deck, 0.13, IDX_CABLE)
+            if (p_deck - p_top).length < 360.0:
+                builder.add_strut_beam(p_top, p_deck, 0.11, IDX_CABLE)
 
     return builder.to_object("Vis_Hero_QiansimenBridge", vis_col)
 
@@ -1650,16 +1661,18 @@ def sculpt_monorail_pierce_complex(
     builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 14.5, 14.2, 34.0, 8.6, 3.4, IDX_CONC)
     builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 18.6, 17.6, 34.0, 0.35, 1.05, IDX_TERRA)
 
-    for lv_low in range(3):
-        wz = 19.5 + lv_low * 4.2
-        for wu in range(-22, 26, 6):
-            for side_v in (-1.0, 1.0):
-                builder.add_local_box(
-                    origin_xy, u_ax, v_ax,
-                    float(wu), side_v * (bldg_d * 0.5 + 0.08), wz,
-                    3.6, 0.18, 2.4,
-                    IDX_GLOW if (wu + lv_low) % 2 == 0 else IDX_DARK,
-                )
+    # 1F~5F 崖壁商住基座水平建筑腰线与结构壁柱（保留 Mat_LZB_CreamFacade 精细程序化立面窗格，绝不叠加纯色占位盒）
+    for lv_low in range(1, 5):
+        band_z = base_z + lv_low * ((tunnel_bot_z - base_z) / 5.0)
+        builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 0.0, band_z, bldg_w + 0.4, bldg_d + 0.4, 0.34, IDX_CONC)
+    for pu in range(-24, 25, 8):
+        for side_v in (-1.0, 1.0):
+            builder.add_local_box(
+                origin_xy, u_ax, v_ax,
+                float(pu), side_v * (bldg_d * 0.5 + 0.16), base_z,
+                0.72, 0.36, tunnel_bot_z - base_z,
+                IDX_CONC,
+            )
 
     # 6F~8F 南北两侧车站翼楼与中央 10.4m 净宽贯通式镂空穿楼站厅（绝不封堵中间轨道！）
     wing_thickness = (bldg_d * 0.5) - tunnel_half_v
@@ -1686,50 +1699,47 @@ def sculpt_monorail_pierce_complex(
             bldg_w - 2.4, 0.22, 0.12,
             IDX_GLOW,
         )
-        # 翼楼外立面车站高窗光带
-        builder.add_local_box(
-            origin_xy, u_ax, v_ax,
-            0.0, side_sign * (bldg_d * 0.5 + 0.08), tunnel_bot_z + 2.4,
-            bldg_w * 0.86, 0.2, 4.8,
-            IDX_GLOW,
-        )
+        # 6F~8F 站厅外立面分间铝合金落地窗框与结构柱（用立面分格框架取代大片纯橙色平板）
+        outer_v = side_sign * (bldg_d * 0.5 + 0.14)
+        builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, outer_v, tunnel_bot_z + 1.8, bldg_w + 0.4, 0.32, 0.42, IDX_DARK)
+        builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, outer_v, tunnel_top_z - 1.5, bldg_w + 0.4, 0.32, 0.42, IDX_DARK)
+        for col_u in range(-24, 25, 6):
+            builder.add_local_box(
+                origin_xy, u_ax, v_ax,
+                float(col_u), outer_v, tunnel_bot_z,
+                0.78, 0.44, tunnel_h,
+                IDX_CONC,
+            )
 
     # 穿楼隧道顶部站厅内透照明灯带与东西两侧标志性朱红穿楼洞门装饰框
     builder.add_local_box(
         origin_xy, u_ax, v_ax,
         0.0, 0.0, tunnel_top_z - 0.35,
-        bldg_w - 1.0, 7.2, 0.3,
+        bldg_w - 1.0, 6.2, 0.26,
         IDX_GLOW,
         cap_bottom=True,
     )
     for end_sign in (-1.0, 1.0):
         eu = end_sign * (bldg_w * 0.5 + 0.35)
-        builder.add_local_box(origin_xy, u_ax, v_ax, eu, 0.0, tunnel_top_z - 0.4, 0.9, 12.6, 1.6, IDX_TERRA, cap_bottom=True)
+        builder.add_local_box(origin_xy, u_ax, v_ax, eu, 0.0, tunnel_top_z - 0.4, 1.1, 12.8, 1.8, IDX_TERRA, cap_bottom=True)
         for p_side in (-1.0, 1.0):
-            builder.add_local_box(origin_xy, u_ax, v_ax, eu, p_side * 5.7, tunnel_bot_z, 0.9, 1.2, tunnel_h + 1.2, IDX_TERRA)
+            builder.add_local_box(origin_xy, u_ax, v_ax, eu, p_side * 5.7, tunnel_bot_z, 1.1, 1.3, tunnel_h + 1.4, IDX_TERRA)
 
-    # 9F~15F 上部 7 层山城公寓主塔楼（完整横跨穿楼洞口上方）
+    # 9F~15F 上部 7 层山城公寓主塔楼（清晰层间挑板 + 简洁阳台栏板，避免纯色窗块覆盖建筑贴图）
     upper_floors = 7
     uf_h = 3.25
     for uf in range(upper_floors):
         fz = tunnel_top_z + uf * uf_h
         builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 0.0, fz, bldg_w - 1.2, bldg_d - 0.8, uf_h - 0.12, IDX_WALL)
-        builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 0.0, fz + uf_h - 0.22, bldg_w - 0.4, bldg_d, 0.22, IDX_CONC)
+        builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 0.0, fz + uf_h - 0.24, bldg_w + 0.2, bldg_d + 0.4, 0.24, IDX_CONC)
 
         for wu in range(-21, 25, 6):
             for side_v in (-1.0, 1.0):
-                # 住宅阳台外挑隔板与暖光住户窗格
                 builder.add_local_box(
                     origin_xy, u_ax, v_ax,
-                    float(wu), side_v * (bldg_d * 0.5 - 0.32), fz + 0.45,
-                    3.8, 0.22, 2.15,
-                    IDX_GLOW if (wu * 3 + uf) % 3 != 0 else IDX_DARK,
-                )
-                builder.add_local_box(
-                    origin_xy, u_ax, v_ax,
-                    float(wu), side_v * (bldg_d * 0.5 + 0.25), fz,
-                    4.2, 0.75, 0.95,
-                    IDX_TERRA if uf == upper_floors - 1 else IDX_WALL,
+                    float(wu), side_v * (bldg_d * 0.5 + 0.22), fz,
+                    4.0, 0.65, 0.88,
+                    IDX_TERRA if uf == upper_floors - 1 else IDX_CONC,
                 )
 
     roof_z = tunnel_top_z + upper_floors * uf_h

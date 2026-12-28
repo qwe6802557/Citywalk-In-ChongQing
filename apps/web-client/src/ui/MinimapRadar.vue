@@ -89,6 +89,12 @@ onBeforeUnmount(() => {
       </button>
     </header>
 
+    <div class="layer-legend-bar">
+      <span class="legend-item"><span class="legend-dot is-upper" />高架/跨江桥</span>
+      <span class="legend-item"><span class="legend-dot is-grade" />同层</span>
+      <span class="legend-item"><span class="legend-dot is-steps" />梯坎</span>
+    </div>
+
     <div class="radar-viewport">
       <canvas
         ref="canvasRef"
@@ -96,11 +102,6 @@ onBeforeUnmount(() => {
         @click.stop="handleCanvasClick"
         @contextmenu.prevent="emit('clearWaypoint')"
       />
-      <div class="layer-micro-legend">
-        <span class="legend-dot is-upper" />高架/跨江桥
-        <span class="legend-dot is-grade" />同层
-        <span class="legend-dot is-steps" />梯坎
-      </div>
     </div>
 
     <footer class="radar-footer">
@@ -247,32 +248,28 @@ onBeforeUnmount(() => {
   cursor: crosshair;
 }
 
-.layer-micro-legend {
-  position: absolute;
-  left: 8px;
-  bottom: 6px;
-  pointer-events: none;
+.layer-legend-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  background: rgba(10, 18, 32, 0.9);
+  border-bottom: 1px solid rgba(248, 250, 252, 0.08);
+  font-size: 10px;
+  color: rgba(203, 213, 225, 0.78);
+}
+
+.legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: 4px;
-  background: rgba(8, 15, 28, 0.74);
-  border: 1px solid rgba(248, 250, 252, 0.09);
-  font-size: 10px;
-  color: var(--cq-hud-text-muted);
+  gap: 4px;
 }
 
 .legend-dot {
   display: inline-block;
-  width: 7px;
+  width: 8px;
   height: 3px;
   border-radius: 1px;
-  margin-left: 3px;
-}
-
-.legend-dot:first-child {
-  margin-left: 0;
 }
 
 .legend-dot.is-upper {

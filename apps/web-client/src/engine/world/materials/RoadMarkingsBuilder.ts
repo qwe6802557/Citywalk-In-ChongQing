@@ -26,19 +26,32 @@ export class RoadMarkingsBuilder {
     const rightVec = new THREE.Vector3();
     const upVec = new THREE.Vector3(0, 1, 0);
 
+    const worldLimit = 892;
+
     for (const seg of roads) {
       if (seg.tier === 3 || seg.pts.length < 2) {
         continue;
       }
 
-      const isMajor = seg.bridge || seg.tier === 0;
+      const isQiansimen = seg.bridge && seg.name.includes('千厮门');
+      const isMajor = seg.tier === 0;
+      const isSecondary = seg.tier === 1;
       let distAcc = 0;
 
       for (let i = 0; i < seg.pts.length - 1; i += 1) {
         const a = seg.pts[i];
         const b = seg.pts[i + 1];
-        p0.set(a[0], a[1] + 0.055, a[2]);
-        p1.set(b[0], b[1] + 0.055, b[2]);
+        // 严格过滤越出地形区块边界的外延路段，杜绝远景水面悬空标线
+        if (
+          Math.abs(a[0]) > worldLimit ||
+          Math.abs(a[2]) > worldLimit ||
+          Math.abs(b[0]) > worldLimit ||
+          Math.abs(b[2]) > worldLimit
+        ) {
+          continue;
+        }
+        p0.set(a[0], a[1] + 0.085, a[2]);
+        p1.set(b[0], b[1] + 0.085, b[2]);
 
         segDir.subVectors(p1, p0);
         const segLen = segDir.length();
@@ -52,19 +65,27 @@ export class RoadMarkingsBuilder {
         }
         rightVec.normalize();
 
-        if (isMajor) {
-          // 城市主干道与跨江大桥：双黄实线中线 + 两侧车道白色长虚线与路缘白边线
+        if (isQiansimen) {
+          // 千厮门单向双幅公轨桥面：每幅居中白色车道虚线 + 左侧内缘单黄线 + 右侧外缘白边线（杜绝双套双黄实线拼接）
+          this.appendQuad(yellowAcc, p0, p1, rightVec, -4.15, 0.11);
+          this.appendQuad(whiteAcc, p0, p1, rightVec, 4.45, 0.11);
+          this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, 0, 0.11, 4.4, 5.6, distAcc);
+        } else if (isMajor) {
+          // 主干道与宽体跨江大桥：双黄中线 + 车道虚线 + 内收安全白边线
           this.appendQuad(yellowAcc, p0, p1, rightVec, -0.14, 0.09);
           this.appendQuad(yellowAcc, p0, p1, rightVec, 0.14, 0.09);
 
-          const edgeOff = seg.bridge ? 5.1 : 4.2;
-          this.appendQuad(whiteAcc, p0, p1, rightVec, -edgeOff, 0.12);
-          this.appendQuad(whiteAcc, p0, p1, rightVec, edgeOff, 0.12);
+          const edgeOff = seg.bridge ? 4.65 : 4.25;
+          this.appendQuad(whiteAcc, p0, p1, rightVec, -edgeOff, 0.11);
+          this.appendQuad(whiteAcc, p0, p1, rightVec, edgeOff, 0.11);
 
           this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, -2.15, 0.11, 4.2, 5.4, distAcc);
           this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, 2.15, 0.11, 4.2, 5.4, distAcc);
-        } else if (seg.tier === 1) {
-          // 次干道与立交匝道：居中白色虚线
+        } else if (isSecondary) {
+          // 次干道与立交窄匝道：居中白虚线 + 贴合窄桥面宽度的双侧白边线（杜绝悬出匝道护栏）
+          const edgeOff = seg.bridge ? 2.85 : 3.2;
+          this.appendQuad(whiteAcc, p0, p1, rightVec, -edgeOff, 0.1);
+          this.appendQuad(whiteAcc, p0, p1, rightVec, edgeOff, 0.1);
           this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, 0, 0.11, 3.6, 4.8, distAcc);
         }
 

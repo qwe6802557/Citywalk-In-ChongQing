@@ -112,9 +112,14 @@ export class SpatialAudioEngine {
     this.listenerUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
 
     if (this.hasPrevListener && dt > 0.0005) {
-      this.listenerVel
-        .subVectors(this.listenerPos, this.prevListenerPos)
-        .divideScalar(dt);
+      // 地标瞬移会产生单帧数百米位移跳变，超过 20m 时直接清零听者速度防多普勒瞬态畸变
+      if (this.listenerPos.distanceToSquared(this.prevListenerPos) > 400) {
+        this.listenerVel.set(0, 0, 0);
+      } else {
+        this.listenerVel
+          .subVectors(this.listenerPos, this.prevListenerPos)
+          .divideScalar(dt);
+      }
     } else {
       this.listenerVel.set(0, 0, 0);
       this.hasPrevListener = true;
@@ -189,20 +194,24 @@ export class SpatialAudioEngine {
       this.compressor = compressor;
     }
 
+    const detachListeners = (): void => {
+      window.removeEventListener('pointerdown', this.onGestureUnlockBound);
+      window.removeEventListener('keydown', this.onGestureUnlockBound);
+    };
+
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().then(() => {
-        if (!this.disposed) {
+        if (!this.disposed && this.ctx?.state === 'running') {
           this.unlocked = true;
           this.syncMasterGain();
+          detachListeners();
         }
       });
     } else if (this.ctx.state === 'running') {
       this.unlocked = true;
       this.syncMasterGain();
+      detachListeners();
     }
-
-    window.removeEventListener('pointerdown', this.onGestureUnlockBound);
-    window.removeEventListener('keydown', this.onGestureUnlockBound);
   }
 
   private syncMasterGain(): void {
