@@ -17,11 +17,11 @@ export class VehicleLightingRig {
 
   constructor(
     chassisGroup: THREE.Group,
-    headlightMesh: THREE.Mesh,
-    brakelightMesh: THREE.Mesh,
+    headlightRoot: THREE.Object3D,
+    brakelightRoot: THREE.Object3D,
   ) {
-    this.headlampMats = this.extractUniqueStandardMaterials(headlightMesh);
-    this.brakelightMats = this.extractUniqueStandardMaterials(brakelightMesh);
+    this.headlampMats = this.extractUniqueStandardMaterials(headlightRoot);
+    this.brakelightMats = this.extractUniqueStandardMaterials(brakelightRoot);
 
     // 真实双车头聚光灯（Three.js 载具局部空间 +Z 为正前方，向路面微倾投射 72m 远光照明）
     this.headSpotLeft = this.createHeadSpotLight(chassisGroup, 0.69);
@@ -122,14 +122,23 @@ export class VehicleLightingRig {
     return spot;
   }
 
-  private extractUniqueStandardMaterials(mesh: THREE.Mesh): THREE.MeshStandardMaterial[] {
-    const rawList = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    const clonedList = rawList.map((mat) =>
-      mat instanceof THREE.MeshStandardMaterial ? mat.clone() : mat,
-    );
-    mesh.material = Array.isArray(mesh.material) ? clonedList : clonedList[0];
-    return clonedList.filter(
-      (mat): mat is THREE.MeshStandardMaterial => mat instanceof THREE.MeshStandardMaterial,
-    );
+  private extractUniqueStandardMaterials(root: THREE.Object3D): THREE.MeshStandardMaterial[] {
+    const collected: THREE.MeshStandardMaterial[] = [];
+    root.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) {
+        return;
+      }
+      const rawList = Array.isArray(node.material) ? node.material : [node.material];
+      const clonedList = rawList.map((mat) =>
+        mat instanceof THREE.MeshStandardMaterial ? mat.clone() : mat,
+      );
+      node.material = Array.isArray(node.material) ? clonedList : clonedList[0];
+      for (const mat of clonedList) {
+        if (mat instanceof THREE.MeshStandardMaterial) {
+          collected.push(mat);
+        }
+      }
+    });
+    return collected;
   }
 }

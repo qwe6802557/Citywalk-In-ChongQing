@@ -11,7 +11,7 @@ export class HeroVehicleActor {
   public readonly root = new THREE.Group();
   private readonly chassisTiltGroup = new THREE.Group();
   private readonly wheelPivots: THREE.Group[] = [];
-  private readonly wheelSpinNodes: THREE.Object3D[] = [];
+  private readonly wheelSpinGroups: THREE.Group[] = [];
   private lightingRig: VehicleLightingRig | null = null;
 
   private prevForwardSpeedMs = 0;
@@ -21,57 +21,36 @@ export class HeroVehicleActor {
   public async load(scene: THREE.Scene, assetLoader: AssetLoader): Promise<void> {
     const gltf = await assetLoader.loadModelGlb('/models/mountain_suv.glb');
 
-    let chassisMesh: THREE.Mesh | null = null;
-    let headlightMesh: THREE.Mesh | null = null;
-    let brakelightMesh: THREE.Mesh | null = null;
-    let wheelTemplateL: THREE.Mesh | null = null;
-    let wheelTemplateR: THREE.Mesh | null = null;
-
     gltf.scene.traverse((node) => {
-      if (!(node instanceof THREE.Mesh)) {
-        return;
-      }
-      node.castShadow = true;
-      node.receiveShadow = true;
-
-      if (node.name === 'Chassis_Body') {
-        chassisMesh = node;
-      } else if (node.name === 'Lamp_Headlights') {
-        headlightMesh = node;
-      } else if (node.name === 'Lamp_Brakelights') {
-        brakelightMesh = node;
-      } else if (node.name === 'Wheel_Unit_L') {
-        wheelTemplateL = node;
-      } else if (node.name === 'Wheel_Unit_R') {
-        wheelTemplateR = node;
+      if (node instanceof THREE.Mesh) {
+        node.castShadow = true;
+        node.receiveShadow = true;
       }
     });
 
+    // 多材质 glTF 网格会被 GLTFLoader 解析为 THREE.Group，且节点自身携带 Meshopt 顶点反量化变换，须按 Object3D 原样挂载
+    const chassisNode = gltf.scene.getObjectByName('Chassis_Body');
+    const headlightNode = gltf.scene.getObjectByName('Lamp_Headlights');
+    const brakelightNode = gltf.scene.getObjectByName('Lamp_Brakelights');
+    const wheelTemplateL = gltf.scene.getObjectByName('Wheel_Unit_L');
+    const wheelTemplateR = gltf.scene.getObjectByName('Wheel_Unit_R');
+
     if (
-      !chassisMesh ||
-      !headlightMesh ||
-      !brakelightMesh ||
+      !chassisNode ||
+      !headlightNode ||
+      !brakelightNode ||
       !wheelTemplateL ||
       !wheelTemplateR
     ) {
       throw new Error('山城越野车 GLB 缺少必需的车身、车灯或左右独立车轮节点');
     }
 
-    const bodyNode: THREE.Mesh = chassisMesh;
-    const headNode: THREE.Mesh = headlightMesh;
-    const brakeNode: THREE.Mesh = brakelightMesh;
-    const leftWheelSource: THREE.Mesh = wheelTemplateL;
-    const rightWheelSource: THREE.Mesh = wheelTemplateR;
-
-    bodyNode.position.set(0, 0, 0);
-    headNode.position.set(0, 0, 0);
-    brakeNode.position.set(0, 0, 0);
-    this.chassisTiltGroup.add(bodyNode, headNode, brakeNode);
+    this.chassisTiltGroup.add(chassisNode, headlightNode, brakelightNode);
 
     this.lightingRig = new VehicleLightingRig(
       this.chassisTiltGroup,
-      headNode,
-      brakeNode,
+      headlightNode,
+      brakelightNode,
     );
     this.root.add(this.chassisTiltGroup);
 
@@ -79,16 +58,20 @@ export class HeroVehicleActor {
     const wheelSides: Array<'R' | 'L'> = ['R', 'L', 'R', 'L'];
     for (const side of wheelSides) {
       const pivot = new THREE.Group();
-      const wheelClone = (side === 'L' ? leftWheelSource : rightWheelSource).clone();
-      wheelClone.position.set(0, 0, 0);
-      wheelClone.rotation.set(0, 0, 0);
-      wheelClone.castShadow = true;
-      wheelClone.receiveShadow = true;
+      const spinGroup = new THREE.Group();
+      const wheelClone = (side === 'L' ? wheelTemplateL : wheelTemplateR).clone(true);
+      wheelClone.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.castShadow = true;
+          child.receiveShadow = true;
+        }
+      });
 
-      pivot.add(wheelClone);
+      spinGroup.add(wheelClone);
+      pivot.add(spinGroup);
       this.root.add(pivot);
       this.wheelPivots.push(pivot);
-      this.wheelSpinNodes.push(wheelClone);
+      this.wheelSpinGroups.push(spinGroup);
     }
 
     scene.add(this.root);
@@ -107,7 +90,7 @@ export class HeroVehicleActor {
         w.connection.z,
       );
       pivot.rotation.y = w.steering;
-      this.wheelSpinNodes[i].rotation.x = w.rotation;
+      this.wheelSpinGroups[i].rotation.x = w.rotation;
     }
 
     // 依据纵向加速度与横向离心力模拟越野高悬挂车身俯仰（刹车点头/起步抬头）与过弯侧倾
