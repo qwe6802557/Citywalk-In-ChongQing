@@ -52,4 +52,6 @@ export interface HudSnapshot {
   characterAnimState: CharacterAnimState;
   /** 主角座驾远光聚光大灯是否开启 */
   headlightsOn: boolean;
+  /** [Tab] 山城战术导览与系统菜单是否展开 */
+  menuOpen: boolean;
 }

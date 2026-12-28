@@ -1,0 +1,319 @@
+<script setup lang="ts">
+import { LocomotionMode } from '@chongqing/protocol';
+import type { HudSnapshot } from '@/game/types';
+
+defineProps<{
+  snapshot: HudSnapshot;
+  showTelemetry: boolean;
+}>();
+
+const emit = defineEmits<{
+  close: [];
+  toggleLighting: [];
+  toggleHeadlights: [];
+  cycleTransit: [];
+  toggleRadarZoom: [];
+  toggleTelemetry: [];
+  jumpLandmark: [index: number];
+  routeLandmark: [index: number];
+}>();
+</script>
+
+<template>
+  <div class="tactical-backdrop" @click.self="emit('close')">
+    <section class="tactical-sheet">
+      <header class="sheet-header">
+        <div>
+          <div class="sheet-kicker">CITYWALK · CHONGQING</div>
+          <h2 class="sheet-title">渝中半岛立体导览与系统控制</h2>
+        </div>
+        <button type="button" class="close-btn" @click="emit('close')">
+          返回街区 [Tab / Esc]
+        </button>
+      </header>
+
+      <div class="sheet-grid">
+        <div class="sheet-column">
+          <div class="section-label">核心地标巡礼 · 快捷键 1–5</div>
+          <ul class="landmark-list">
+            <li
+              v-for="(lm, idx) in snapshot.landmarks"
+              :key="lm.id"
+              class="landmark-row"
+            >
+              <div class="landmark-info">
+                <span class="row-index">0{{ idx + 1 }}</span>
+                <span class="row-name">{{ lm.label }}</span>
+              </div>
+              <div class="row-actions">
+                <button
+                  type="button"
+                  class="row-btn is-primary"
+                  @click="emit('jumpLandmark', idx)"
+                >
+                  前往
+                </button>
+                <button
+                  type="button"
+                  class="row-btn"
+                  @click="emit('routeLandmark', idx)"
+                >
+                  GPS 路线
+                </button>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <div class="sheet-column">
+          <div class="section-label">山城环境与载具体验</div>
+          <div class="control-list">
+            <button type="button" class="control-row" @click="emit('toggleLighting')">
+              <span class="ctrl-name">昼夜天光与万家灯火</span>
+              <span class="ctrl-val">
+                {{ snapshot.lightingPreset === 'dusk' ? '鎏金暮色' : '晴朗日光' }} · [L]
+              </span>
+            </button>
+
+            <button type="button" class="control-row" @click="emit('cycleTransit')">
+              <span class="ctrl-name">轨道穿楼与跨江乘车视角</span>
+              <span
+                class="ctrl-val"
+                :class="{ 'is-on': snapshot.mode === LocomotionMode.Transit }"
+              >
+                {{ snapshot.mode === LocomotionMode.Transit ? '乘行中 / 换乘' : '立即登车' }} · [T]
+              </span>
+            </button>
+
+            <button type="button" class="control-row" @click="emit('toggleHeadlights')">
+              <span class="ctrl-name">山城越野车双聚光远光灯</span>
+              <span class="ctrl-val" :class="{ 'is-on': snapshot.headlightsOn }">
+                {{ snapshot.headlightsOn ? '已开启' : '已关闭' }} · [H]
+              </span>
+            </button>
+
+            <button type="button" class="control-row" @click="emit('toggleRadarZoom')">
+              <span class="ctrl-name">左下角 3D 立体雷达视野</span>
+              <span class="ctrl-val">
+                {{ snapshot.radarZoomMode === 'peninsula' ? '半岛全景' : '3D 街区' }} · [M]
+              </span>
+            </button>
+
+            <button type="button" class="control-row" @click="emit('toggleTelemetry')">
+              <span class="ctrl-name">右上角性能遥测（FPS / 渲染后端）</span>
+              <span class="ctrl-val" :class="{ 'is-on': showTelemetry }">
+                {{ showTelemetry ? '显示' : '隐藏' }}
+              </span>
+            </button>
+          </div>
+
+          <div class="key-legend">
+            <span>WASD 移动/驾驶</span>
+            <span>Shift 冲刺</span>
+            <span>Space 跳跃/手刹</span>
+            <span>F 上下车</span>
+            <span>点击画面 锁定自由视角</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.tactical-backdrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(6, 10, 19, 0.62);
+  backdrop-filter: blur(12px);
+  z-index: 40;
+}
+
+.tactical-sheet {
+  width: min(820px, calc(100vw - 48px));
+  background: rgba(11, 17, 30, 0.92);
+  border: 1px solid rgba(248, 250, 252, 0.14);
+  border-radius: 12px;
+  padding: 26px 28px;
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65);
+}
+
+.sheet-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding-bottom: 18px;
+  border-bottom: 1px solid rgba(248, 250, 252, 0.1);
+}
+
+.sheet-kicker {
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.2em;
+  color: var(--cq-accent-amber);
+  margin-bottom: 4px;
+}
+
+.sheet-title {
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--cq-hud-text-primary);
+}
+
+.close-btn {
+  cursor: pointer;
+  font-family: var(--cq-font-mono);
+  font-size: 12px;
+  color: var(--cq-hud-text-secondary);
+  background: rgba(248, 250, 252, 0.06);
+  border: 1px solid rgba(248, 250, 252, 0.14);
+  border-radius: 6px;
+  padding: 6px 12px;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.close-btn:hover {
+  color: var(--cq-hud-text-primary);
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.sheet-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 28px;
+  margin-top: 20px;
+}
+
+.section-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--cq-hud-text-muted);
+  margin-bottom: 12px;
+}
+
+.landmark-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.landmark-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.035);
+  border: 1px solid rgba(248, 250, 252, 0.07);
+}
+
+.landmark-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.row-index {
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  color: var(--cq-accent-amber);
+}
+
+.row-name {
+  font-size: 13.5px;
+  color: var(--cq-hud-text-primary);
+}
+
+.row-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.row-btn {
+  cursor: pointer;
+  font-family: var(--cq-font-sans);
+  font-size: 11.5px;
+  color: var(--cq-hud-text-secondary);
+  background: rgba(248, 250, 252, 0.05);
+  border: 1px solid rgba(248, 250, 252, 0.12);
+  border-radius: 5px;
+  padding: 4px 10px;
+  transition: all 130ms ease;
+}
+
+.row-btn:hover {
+  color: var(--cq-hud-text-primary);
+  border-color: rgba(248, 250, 252, 0.35);
+}
+
+.row-btn.is-primary {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: var(--cq-accent-amber);
+}
+
+.row-btn.is-primary:hover {
+  background: rgba(245, 158, 11, 0.25);
+}
+
+.control-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.control-row {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.035);
+  border: 1px solid rgba(248, 250, 252, 0.07);
+  color: var(--cq-hud-text-primary);
+  font-family: var(--cq-font-sans);
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.control-row:hover {
+  background: rgba(248, 250, 252, 0.07);
+  border-color: rgba(248, 250, 252, 0.2);
+}
+
+.ctrl-name {
+  font-size: 13px;
+  color: var(--cq-hud-text-secondary);
+}
+
+.ctrl-val {
+  font-family: var(--cq-font-mono);
+  font-size: 12px;
+  color: var(--cq-hud-text-muted);
+}
+
+.ctrl-val.is-on {
+  color: var(--cq-accent-amber);
+}
+
+.key-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(248, 250, 252, 0.08);
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  color: var(--cq-hud-text-muted);
+}
+</style>

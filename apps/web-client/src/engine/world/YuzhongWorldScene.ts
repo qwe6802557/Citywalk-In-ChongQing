@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { WebGPURenderer } from 'three/webgpu';
 import type { AssetLoader, ParsedChunkAsset } from '@/engine/core/AssetLoader';
 import type {
   CharacterAnimState,
@@ -7,7 +8,11 @@ import type {
 import { HeroCharacterActor } from '@/engine/entities/character/HeroCharacterActor';
 import { HeroVehicleActor } from '@/engine/entities/vehicle/HeroVehicleActor';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
+import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
 import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
+import { ChongqingSkyBuilder } from '@/engine/world/atmosphere/ChongqingSkyBuilder';
+import { CityMaterialUpgrader } from '@/engine/world/materials/CityMaterialUpgrader';
+import { RoadMarkingsBuilder } from '@/engine/world/materials/RoadMarkingsBuilder';
 import type { LightingPreset } from '@/game/types';
 
 /** 地标巡礼观景点空间姿态契约 */
@@ -58,6 +63,9 @@ export class YuzhongWorldScene {
 
   private readonly heroCharacter = new HeroCharacterActor();
   private readonly heroVehicle = new HeroVehicleActor();
+  private readonly materialUpgrader = new CityMaterialUpgrader();
+  private readonly roadMarkings = new RoadMarkingsBuilder();
+  private skyBuilder: ChongqingSkyBuilder | null = null;
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
   private sunTarget!: THREE.Object3D;
@@ -67,8 +75,12 @@ export class YuzhongWorldScene {
   private meta!: YuzhongChunkMeta;
   private currentPreset: LightingPreset = 'dusk';
 
-  /** 加载渝中半岛区块元数据与 Meshopt 压缩后的 GLB 场景图 */
-  public async load(scene: THREE.Scene, assetLoader: AssetLoader): Promise<YuzhongChunkMeta> {
+  /** 加载渝中半岛区块元数据、PMREM 光学环境天空、Meshopt 区块 GLB 及程序化全城材质升级 */
+  public async load(
+    scene: THREE.Scene,
+    assetLoader: AssetLoader,
+    renderer: WebGPURenderer,
+  ): Promise<YuzhongChunkMeta> {
     const metaRes = await fetch('/chunks/yuzhong_0_0.meta.json');
     if (!metaRes.ok) {
       throw new Error(`加载渝中半岛区块元数据失败: HTTP ${metaRes.status}`);
@@ -76,8 +88,8 @@ export class YuzhongWorldScene {
     this.meta = (await metaRes.json()) as YuzhongChunkMeta;
     this.baseWaterY = this.meta.waterY;
 
+    this.skyBuilder = new ChongqingSkyBuilder(renderer);
     this.setupLighting(scene);
-    this.applyLightingPreset(scene, this.currentPreset);
 
     const [parsed] = await Promise.all([
       assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb'),
@@ -85,7 +97,10 @@ export class YuzhongWorldScene {
       this.heroVehicle.load(scene, assetLoader),
     ]);
     this.chunkAsset = parsed;
+    this.materialUpgrader.upgradeWorldRoot(parsed.visualRoot, this.currentPreset);
     scene.add(parsed.visualRoot);
+
+    this.applyLightingPreset(scene, this.currentPreset);
 
     for (const mesh of parsed.cameraOccluders) {
       if (mesh.name === 'Vis_Water_TwoRivers') {
@@ -142,15 +157,24 @@ export class YuzhongWorldScene {
     return this.heroCharacter.getAnimState();
   }
 
-  public dispose(): void {
-    this.heroCharacter.dispose();
+  /** 基于真实 OSM 三维路网样条合批构建全城双黄中线与白色虚线车道标线 */
+  public buildRoadMarkings(scene: THREE.Scene, roads: RadarRoadSegment[]): void {
+    this.roadMarkings.build(scene, roads);
   }
 
-  /** 更新两江微浪起伏，并令高分辨率太阳阴影视锥跟随主角移动以保障大地图近景阴影锐利 */
+  public dispose(): void {
+    this.heroCharacter.dispose();
+    this.materialUpgrader.dispose();
+    this.roadMarkings.dispose();
+    this.skyBuilder?.dispose();
+  }
+
+  /** 更新两江微浪起伏与波纹法线滚动，并令太阳阴影视锥跟随主角保持近景阴影锐利 */
   public updateAtmosphereAndShadowFocus(elapsedTime: number, focusPos: THREE.Vector3): void {
     if (this.waterNode) {
-      this.waterNode.position.y = Math.sin(elapsedTime * 0.85) * 0.09;
+      this.waterNode.position.y = Math.sin(elapsedTime * 0.85) * 0.07;
     }
+    this.materialUpgrader.update(elapsedTime);
 
     const snap = 8;
     const sx = Math.round(focusPos.x / snap) * snap;
@@ -171,25 +195,33 @@ export class YuzhongWorldScene {
     return this.meta.viewpoints;
   }
 
-  /** 在「山城晴朗日光」与「渝中鎏金暮色」间切换天空、江雾与主光色温，凸显洪崖洞暖光窗格与水晶连廊内透 */
+  /** 在「山城晴朗日光」与「渝中鎏金暮色」间联动切换全景天空穹顶、PMREM 反射、江雾与万家灯火 */
   public applyLightingPreset(scene: THREE.Scene, preset: LightingPreset): void {
     this.currentPreset = preset;
+
+    if (this.skyBuilder) {
+      const pair = this.skyBuilder.getPresetTextures(preset);
+      scene.background = pair.background;
+      scene.environment = pair.environment;
+      scene.environmentIntensity = preset === 'dusk' ? 0.72 : 0.92;
+    }
+
+    this.materialUpgrader.applyLightingPreset(preset);
+
     if (preset === 'dusk') {
-      scene.background = new THREE.Color('#1a2b46');
-      scene.fog = new THREE.FogExp2('#203352', 0.00078);
-      this.hemiLight.color.set('#5879a8');
-      this.hemiLight.groundColor.set('#272228');
-      this.hemiLight.intensity = 0.88;
-      this.sunLight.color.set('#ffb870');
-      this.sunLight.intensity = 1.65;
+      scene.fog = new THREE.FogExp2('#1b2640', 0.00068);
+      this.hemiLight.color.set('#5e7db0');
+      this.hemiLight.groundColor.set('#3a2d28');
+      this.hemiLight.intensity = 0.76;
+      this.sunLight.color.set('#ffa966');
+      this.sunLight.intensity = 1.48;
     } else {
-      scene.background = new THREE.Color('#b6d2e8');
-      scene.fog = new THREE.FogExp2('#c4dae9', 0.00072);
-      this.hemiLight.color.set('#eaf4ff');
-      this.hemiLight.groundColor.set('#536271');
-      this.hemiLight.intensity = 1.22;
-      this.sunLight.color.set('#fff5e4');
-      this.sunLight.intensity = 2.45;
+      scene.fog = new THREE.FogExp2('#c3d8e8', 0.00056);
+      this.hemiLight.color.set('#e2f0ff');
+      this.hemiLight.groundColor.set('#5a6774');
+      this.hemiLight.intensity = 0.85;
+      this.sunLight.color.set('#fff4df');
+      this.sunLight.intensity = 2.35;
     }
   }
 

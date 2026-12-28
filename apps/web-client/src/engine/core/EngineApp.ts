@@ -14,6 +14,7 @@ import { NavMeshManager } from '@/engine/navigation/NavMeshManager';
 import { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import { CityTrafficSystem } from '@/engine/traffic/CityTrafficSystem';
 import { TransitSystem } from '@/engine/traffic/TransitSystem';
+import { PostProcessPipeline } from '@/engine/world/atmosphere/PostProcessPipeline';
 import { ChunkStreamer } from '@/engine/world/ChunkStreamer';
 import { YuzhongWorldScene } from '@/engine/world/YuzhongWorldScene';
 import { InputController } from '@/game/InputController';
@@ -43,12 +44,14 @@ export class EngineApp {
   private readonly ecs: GameEcsRegistry = createGameEcsRegistry();
 
   private cameraController!: ThirdPersonCamera;
+  private postProcess!: PostProcessPipeline;
   private input!: InputController;
   private assetLoader!: AssetLoader;
 
   private mode: LocomotionMode = LocomotionMode.OnFoot;
   private activeTransitLineIndex = -1;
   private headlightsOn = true;
+  private menuOpen = false;
   private elevationDatum = 168.0;
   private running = false;
   private rafId = 0;
@@ -92,7 +95,7 @@ export class EngineApp {
     this.container.appendChild(this.renderer.domElement);
 
     this.assetLoader = new AssetLoader(this.renderer);
-    const meta = await this.worldScene.load(this.scene, this.assetLoader);
+    const meta = await this.worldScene.load(this.scene, this.assetLoader, this.renderer);
     this.elevationDatum = meta.elevationDatum;
 
     const charSpawn = new THREE.Vector3(meta.spawn.x, meta.spawn.y, meta.spawn.z);
@@ -109,13 +112,23 @@ export class EngineApp {
       this.transit.load(this.scene),
     ]);
 
-    this.traffic.initialize(this.scene, this.minimap.getRoads());
+    const roadSegments = this.minimap.getRoads();
+    this.worldScene.buildRoadMarkings(this.scene, roadSegments);
+    this.traffic.initialize(this.scene, roadSegments);
     this.worldScene.bindPhysics(this.physics);
     this.navMesh.buildFromWalkableMeshes(this.worldScene.roadColliderMeshes);
 
     this.cameraController = new ThirdPersonCamera(
       this.container.clientWidth / Math.max(1, this.container.clientHeight),
     );
+    this.postProcess = new PostProcessPipeline(
+      this.renderer,
+      this.scene,
+      this.cameraController.camera,
+    );
+    this.postProcess.applyLightingPreset(this.worldScene.getLightingPreset());
+    this.renderer.toneMappingExposure =
+      this.worldScene.getLightingPreset() === 'dusk' ? 1.06 : 1.04;
     this.input = new InputController(this.renderer.domElement);
     this.input.setCameraYaw(meta.spawn.yaw + Math.PI);
 
@@ -141,11 +154,12 @@ export class EngineApp {
     return this.assetLoader;
   }
 
-  /** 切换山城晴朗日光与渝中鎏金暮色时段，并自动联动车头大灯默认开闭 */
+  /** 切换山城晴朗日光与渝中鎏金暮色时段，并联动光学 Bloom 强度与车头大灯默认开闭 */
   public toggleLightingPreset(): void {
     const next = this.worldScene.getLightingPreset() === 'dusk' ? 'day' : 'dusk';
     this.worldScene.applyLightingPreset(this.scene, next);
-    this.renderer.toneMappingExposure = next === 'dusk' ? 1.18 : 1.08;
+    this.postProcess.applyLightingPreset(next);
+    this.renderer.toneMappingExposure = next === 'dusk' ? 1.06 : 1.04;
     this.headlightsOn = next === 'dusk';
   }
 
@@ -154,7 +168,17 @@ export class EngineApp {
     this.headlightsOn = !this.headlightsOn;
   }
 
-  /** 按索引瞬移主角与载具至精雕核心地标巡礼机位 */
+  /** 开关 [Tab] 山城战术导览与系统菜单 */
+  public setTacticalMenuOpen(open: boolean): void {
+    this.menuOpen = open;
+    this.input.setMenuOpen(open);
+  }
+
+  public toggleTacticalMenu(): void {
+    this.setTacticalMenuOpen(!this.menuOpen);
+  }
+
+  /** 按索引瞬移主角与载具至精雕核心地标巡礼机位（主角面朝地标，相机位于背后顺向构图） */
   public jumpToLandmark(index: number): void {
     const viewpoints = this.worldScene.getViewpoints();
     if (index < 0 || index >= viewpoints.length) {
@@ -163,18 +187,21 @@ export class EngineApp {
     const vp = viewpoints[index];
     this.activeTransitLineIndex = -1;
     this.mode = LocomotionMode.OnFoot;
+    this.setTacticalMenuOpen(false);
+    // vp.yaw 为相机偏航角，相机看向 (-sin(yaw), -cos(yaw))，故实体朝向取 vp.yaw + PI 即可面朝核心地标
+    const facingLandmarkYaw = vp.yaw + Math.PI;
     this.physics.teleportEntities(
       new THREE.Vector3(vp.x, vp.y, vp.z),
       new THREE.Vector3(vp.vehicleX, vp.vehicleY, vp.vehicleZ),
-      vp.yaw,
+      facingLandmarkYaw,
       false,
     );
     this.input.setCameraYaw(vp.yaw);
     const pitch =
       vp.id === 'liziba_pierce'
-        ? -0.24
+        ? -0.22
         : vp.id === 'raffles' || vp.id === 'hongyadong'
-          ? -0.16
+          ? -0.15
           : 0.08;
     this.input.setCameraPitch(pitch);
   }
@@ -250,6 +277,7 @@ export class EngineApp {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResizeBound);
     this.input.dispose();
+    this.postProcess?.dispose();
     this.worldScene.dispose();
     this.assetLoader.dispose();
     this.navMesh.dispose();
@@ -279,6 +307,9 @@ export class EngineApp {
     this.elapsedSeconds += frameDt;
 
     const cmd = this.input.sampleCommand();
+    if (this.input.consumeMenuToggle()) {
+      this.toggleTacticalMenu();
+    }
     if (this.input.consumeLightingToggle()) {
       this.toggleLightingPreset();
     }
@@ -418,7 +449,7 @@ export class EngineApp {
       occluders: isTransit ? [] : this.worldScene.occluders,
     });
 
-    this.renderer.render(this.scene, this.cameraController.camera);
+    this.postProcess.render();
 
     this.minimap.renderFrame({
       dt: frameDt,
@@ -472,6 +503,7 @@ export class EngineApp {
         transitRideLabel: rideView ? `${rideView.lineName} · ${rideView.statusText}` : '',
         characterAnimState: this.worldScene.getCharacterAnimState(),
         headlightsOn: this.headlightsOn,
+        menuOpen: this.menuOpen,
       });
     }
   }

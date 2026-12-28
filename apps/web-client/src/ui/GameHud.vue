@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { LocomotionMode } from '@chongqing/protocol';
 import type { HudSnapshot } from '@/game/types';
+import DistrictBanner from '@/ui/DistrictBanner.vue';
 import MinimapRadar from '@/ui/MinimapRadar.vue';
+import TacticalMenu from '@/ui/TacticalMenu.vue';
 
 const props = defineProps<{
   snapshot: HudSnapshot;
@@ -11,6 +13,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   toggleLighting: [];
   toggleHeadlights: [];
+  toggleMenu: [];
+  closeMenu: [];
   cycleTransit: [];
   jumpLandmark: [index: number];
   routeLandmark: [index: number];
@@ -20,119 +24,60 @@ const emit = defineEmits<{
   clearRadarWaypoint: [];
 }>();
 
-const lightingLabel = computed(() =>
-  props.snapshot.lightingPreset === 'dusk' ? '鎏金暮色 [L]' : '晴朗日光 [L]',
-);
-
-const headlightLabel = computed(() =>
-  props.snapshot.headlightsOn ? '远光开启 [H]' : '车灯关闭 [H]',
-);
-
-const motionBadgeLabel = computed(() => {
-  if (props.snapshot.mode === LocomotionMode.Driving) {
-    return '越野四驱 4WD';
-  }
-  if (props.snapshot.mode === LocomotionMode.Transit) {
-    return '轨道观景 RAIL';
-  }
-  const map: Record<HudSnapshot['characterAnimState'], string> = {
-    Idle: '待机 IDLE',
-    Walk: '漫步 WALK',
-    Run: '冲刺 RUN',
-    Jump: '腾跃 JUMP',
-  };
-  return map[props.snapshot.characterAnimState];
-});
+// 开发者性能遥测默认隐藏，保持纯净电影级游戏视野（可在 [Tab] 菜单中随时开启）
+const showTelemetry = ref<boolean>(false);
 
 const interactHint = computed(() => {
   if (props.snapshot.mode === LocomotionMode.Transit) {
-    return `${props.snapshot.transitRideLabel}（按 [T] 换乘下一线 / 按 [F] 下车返回街区）`;
+    return `${props.snapshot.transitRideLabel} · [T] 换乘 · [F] 下车`;
   }
   if (!props.snapshot.canToggleVehicle) {
     return '';
   }
   return props.snapshot.mode === LocomotionMode.Driving
-    ? '按 [F] 停车下车漫游'
-    : '按 [F] 进入山城越野车驾驶';
+    ? '[F] 下车漫游'
+    : '[F] 驾驶山城越野车';
 });
+
+const isSpeedActive = computed(
+  () =>
+    props.snapshot.mode !== LocomotionMode.OnFoot ||
+    props.snapshot.speedKmh >= 1.5,
+);
 </script>
 
 <template>
   <div class="hud-layer">
-    <header class="hud-topbar">
-      <div class="brand-chip">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <path d="M3 20h18M5 20V9l7-5 7 5v11M9 20v-5h6v5" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <span class="brand-title">CITYWALK · CHONGQING</span>
-        <span class="district-tag">{{ snapshot.districtName }}</span>
+    <header class="hud-top">
+      <div class="top-left-slot">
+        <DistrictBanner
+          :district-name="snapshot.districtName"
+          :elevation-meters="snapshot.elevationMeters"
+        />
       </div>
 
-      <div class="telemetry-bar">
-        <span class="badge-motion">{{ motionBadgeLabel }}</span>
+      <div class="top-right-cluster">
+        <span v-if="showTelemetry" class="quiet-telemetry">
+          {{ snapshot.backend }} · {{ snapshot.fps }} FPS
+        </span>
         <button
+          v-if="!snapshot.pointerLocked && !snapshot.menuOpen"
           type="button"
-          class="hud-action-btn"
-          :class="{ 'is-active-headlight': snapshot.headlightsOn }"
-          @click.stop="emit('toggleHeadlights')"
+          class="quiet-menu-trigger"
+          @click.stop="emit('toggleMenu')"
         >
-          {{ headlightLabel }}
+          导览 [Tab]
         </button>
-        <button
-          type="button"
-          class="hud-action-btn"
-          :class="{ 'is-active-transit': snapshot.mode === LocomotionMode.Transit }"
-          @click.stop="emit('cycleTransit')"
-        >
-          {{ snapshot.mode === LocomotionMode.Transit ? '换乘/下轨 [T]' : '乘轨穿楼 [T]' }}
-        </button>
-        <button type="button" class="hud-action-btn" @click.stop="emit('toggleLighting')">
-          {{ lightingLabel }}
-        </button>
-        <span class="badge-backend">{{ snapshot.backend }}</span>
-        <span class="metric-item">{{ snapshot.fps }} FPS</span>
-        <span class="metric-item">区块 {{ snapshot.activeChunks }}</span>
       </div>
     </header>
 
-    <nav v-if="snapshot.landmarks.length > 0" class="landmark-bar">
-      <div
-        v-for="(lm, idx) in snapshot.landmarks"
-        :key="lm.id"
-        class="landmark-group"
-      >
-        <button
-          type="button"
-          class="landmark-pill"
-          title="瞬移至该地标观景点"
-          @click.stop="emit('jumpLandmark', idx)"
-        >
-          <span class="landmark-key">{{ idx + 1 }}</span>
-          <span>{{ lm.label }}</span>
-        </button>
-        <button
-          type="button"
-          class="landmark-route-btn"
-          title="在左下角 3D 雷达中规划前往该地标的导航路线"
-          @click.stop="emit('routeLandmark', idx)"
-        >
-          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 2L4.5 20.3l.7.7L12 18l6.8 3 .7-.7z" stroke-linejoin="round" />
-          </svg>
-        </button>
-      </div>
-    </nav>
-
-    <div v-if="!snapshot.pointerLocked" class="pointer-banner">
-      <div class="pointer-title">点击画面进入重庆 8D 立体街区视角</div>
-      <div class="pointer-sub">WASD 移动 / 驾驶 · Shift 冲刺 · Space 跳跃 / 手刹 · F 上下车 · H 远光车灯 · T 乘轻轨 · 1-5 地标 · M 雷达 · L 昼夜</div>
+    <div class="hud-center-lower">
+      <transition name="fade">
+        <div v-if="interactHint && !snapshot.menuOpen" class="interact-chip">
+          {{ interactHint }}
+        </div>
+      </transition>
     </div>
-
-    <transition name="fade">
-      <div v-if="interactHint" class="interact-prompt">
-        {{ interactHint }}
-      </div>
-    </transition>
 
     <footer class="hud-bottom">
       <MinimapRadar
@@ -143,11 +88,51 @@ const interactHint = computed(() => {
         @clear-waypoint="emit('clearRadarWaypoint')"
       />
 
-      <div class="speed-card">
-        <div class="speed-value">{{ snapshot.speedKmh.toFixed(0) }}</div>
-        <div class="speed-unit">KM/H</div>
+      <div
+        v-if="!snapshot.pointerLocked && !snapshot.menuOpen"
+        class="whisper-hint"
+      >
+        点击画面自由环视 · 按 <kbd>Tab</kbd> 打开地标巡礼与昼夜控制
+      </div>
+
+      <div class="speed-cluster" :class="{ 'is-idle': !isSpeedActive }">
+        <div class="vehicle-indicators">
+          <span
+            v-if="snapshot.mode === LocomotionMode.Driving"
+            class="indicator-tag"
+            :class="{ 'is-lit': snapshot.headlightsOn }"
+            title="远光车灯 [H]"
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M13 6c3.5 0 6 2.5 6 6s-2.5 6-6 6h-2V6h2zM3 9h5M3 12h5M3 15h5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <span v-if="snapshot.mode === LocomotionMode.Driving" class="drive-tag">4WD</span>
+          <span v-else-if="snapshot.mode === LocomotionMode.Transit" class="drive-tag is-rail">RAIL</span>
+        </div>
+
+        <div class="speed-readout">
+          <span class="speed-num">{{ snapshot.speedKmh.toFixed(0) }}</span>
+          <span class="speed-unit">KM/H</span>
+        </div>
       </div>
     </footer>
+
+    <transition name="fade">
+      <TacticalMenu
+        v-if="snapshot.menuOpen"
+        :snapshot="snapshot"
+        :show-telemetry="showTelemetry"
+        @close="emit('closeMenu')"
+        @toggle-lighting="emit('toggleLighting')"
+        @toggle-headlights="emit('toggleHeadlights')"
+        @cycle-transit="emit('cycleTransit')"
+        @toggle-radar-zoom="emit('toggleRadarZoom')"
+        @toggle-telemetry="showTelemetry = !showTelemetry"
+        @jump-landmark="(idx) => emit('jumpLandmark', idx)"
+        @route-landmark="(idx) => emit('routeLandmark', idx)"
+      />
+    </transition>
   </div>
 </template>
 
@@ -159,243 +144,186 @@ const interactHint = computed(() => {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 20px 24px;
+  padding: 22px 26px;
   z-index: 10;
 }
 
-.hud-topbar {
+.hud-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
 }
 
-.brand-chip,
-.telemetry-bar,
-.speed-card,
-.pointer-banner,
-.interact-prompt {
-  background: var(--cq-hud-bg);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--cq-hud-border);
+.top-left-slot {
+  min-width: 1px;
+  min-height: 1px;
 }
 
-.brand-chip {
+.top-right-cluster {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 14px;
-  border-radius: 8px;
+  gap: 12px;
 }
 
-.icon-svg {
-  width: 18px;
-  height: 18px;
-  color: var(--cq-accent-amber);
-}
-
-.brand-title {
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-}
-
-.district-tag {
-  font-size: 12px;
-  color: var(--cq-hud-text-secondary);
-  padding-left: 10px;
-  border-left: 1px solid var(--cq-hud-border);
-}
-
-.telemetry-bar {
-  display: inline-flex;
-  align-items: center;
-  gap: 14px;
-  padding: 8px 14px;
-  border-radius: 8px;
-  font-family: var(--cq-font-mono);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.badge-backend {
-  padding: 2px 8px;
-  border-radius: 4px;
-  background: var(--cq-accent-emerald-soft);
-  color: var(--cq-accent-emerald);
-  font-weight: 600;
-}
-
-.badge-motion {
-  padding: 2px 8px;
-  border-radius: 4px;
-  background: rgba(248, 250, 252, 0.09);
-  color: var(--cq-hud-text-primary);
-  font-weight: 600;
-  letter-spacing: 0.03em;
-}
-
-.hud-action-btn,
-.landmark-pill {
-  pointer-events: auto;
-  cursor: pointer;
-  font-family: var(--cq-font-sans);
-  font-size: 12px;
-  color: var(--cq-hud-text-primary);
-  background: rgba(248, 250, 252, 0.08);
-  border: 1px solid var(--cq-hud-border);
-  border-radius: 5px;
-  padding: 3px 10px;
-  transition: background-color 140ms ease, border-color 140ms ease;
-}
-
-.hud-action-btn:hover,
-.landmark-pill:hover {
-  background: var(--cq-accent-amber-soft);
-  border-color: rgba(245, 158, 11, 0.5);
-  color: var(--cq-accent-amber);
-}
-
-.hud-action-btn.is-active-transit {
-  background: var(--cq-accent-emerald-soft);
-  border-color: rgba(16, 185, 129, 0.55);
-  color: var(--cq-accent-emerald);
-}
-
-.hud-action-btn.is-active-headlight {
-  background: var(--cq-accent-amber-soft);
-  border-color: rgba(245, 158, 11, 0.55);
-  color: var(--cq-accent-amber);
-}
-
-.landmark-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-  margin-bottom: auto;
-}
-
-.landmark-group {
-  display: inline-flex;
-  align-items: stretch;
-}
-
-.landmark-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  background: var(--cq-hud-bg);
-  backdrop-filter: blur(12px);
-  padding: 6px 11px;
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-}
-
-.landmark-route-btn {
-  pointer-events: auto;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 8px;
-  background: var(--cq-hud-bg);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--cq-hud-border);
-  border-left: none;
-  border-radius: 0 5px 5px 0;
-  color: #38bdf8;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.landmark-route-btn:hover {
-  background: rgba(56, 189, 248, 0.18);
-  color: #7dd3fc;
-}
-
-.landmark-key {
+.quiet-telemetry {
   font-family: var(--cq-font-mono);
   font-size: 11px;
-  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+  color: rgba(226, 232, 240, 0.65);
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.8);
+}
+
+.quiet-menu-trigger {
+  pointer-events: auto;
+  cursor: pointer;
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: rgba(241, 245, 249, 0.78);
+  background: rgba(10, 15, 28, 0.42);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(248, 250, 252, 0.14);
+  border-radius: 5px;
+  padding: 5px 10px;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+
+.quiet-menu-trigger:hover {
   color: var(--cq-accent-amber);
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(10, 15, 28, 0.72);
 }
 
-.metric-item {
-  color: var(--cq-hud-text-secondary);
-}
-
-.pointer-banner {
-  align-self: center;
-  padding: 16px 28px;
-  border-radius: 10px;
-  background: var(--cq-hud-bg-strong);
-  text-align: center;
-}
-
-.pointer-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--cq-hud-text-primary);
-  margin-bottom: 6px;
-}
-
-.pointer-sub {
-  font-size: 12px;
-  color: var(--cq-hud-text-muted);
-}
-
-.interact-prompt {
-  align-self: center;
+.hud-center-lower {
   margin-top: auto;
-  margin-bottom: 18px;
-  padding: 10px 20px;
-  border-radius: 8px;
-  border-color: rgba(245, 158, 11, 0.45);
-  background: var(--cq-hud-bg-strong);
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.interact-chip {
+  padding: 7px 16px;
+  border-radius: 6px;
+  background: rgba(9, 14, 24, 0.72);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  color: rgba(254, 243, 199, 0.96);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+}
+
+.whisper-hint {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: rgba(226, 232, 240, 0.76);
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.92);
+}
+
+.whisper-hint kbd {
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  margin: 0 2px;
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.6);
+  border: 1px solid rgba(248, 250, 252, 0.2);
   color: var(--cq-accent-amber);
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
 }
 
 .hud-bottom {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
+  gap: 16px;
 }
 
-.speed-card {
+.whisper-hint {
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  color: rgba(226, 232, 240, 0.72);
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.92);
+}
+
+.speed-cluster {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 4px 6px;
+  transition: opacity 260ms ease;
+  text-shadow: 0 2px 14px rgba(2, 6, 23, 0.9);
+}
+
+.speed-cluster.is-idle {
+  opacity: 0.42;
+}
+
+.vehicle-indicators {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.indicator-tag {
+  display: inline-flex;
+  align-items: center;
+  color: rgba(148, 163, 184, 0.55);
+}
+
+.indicator-tag.is-lit {
+  color: var(--cq-accent-amber);
+  filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.55));
+}
+
+.drive-tag {
+  font-family: var(--cq-font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: rgba(245, 158, 11, 0.9);
+}
+
+.drive-tag.is-rail {
+  color: var(--cq-accent-emerald);
+}
+
+.speed-readout {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  padding: 12px 20px;
-  border-radius: 10px;
+  gap: 6px;
   font-family: var(--cq-font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-.speed-value {
-  font-size: 34px;
-  font-weight: 700;
-  line-height: 1;
-  color: var(--cq-hud-text-primary);
+.speed-num {
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 0.95;
+  color: rgba(248, 250, 252, 0.96);
 }
 
 .speed-unit {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--cq-accent-amber);
+  letter-spacing: 0.1em;
+  color: rgba(245, 158, 11, 0.88);
 }
 
 .fade-enter-active,
 .fade-leave-active {
-  transition: opacity 160ms ease, transform 160ms ease;
+  transition: opacity 180ms ease;
 }
 
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
-  transform: translateY(6px);
 }
 </style>

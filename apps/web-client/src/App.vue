@@ -33,6 +33,7 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   transitRideLabel: '',
   characterAnimState: 'Idle',
   headlightsOn: true,
+  menuOpen: false,
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
@@ -45,6 +46,14 @@ function handleToggleLighting(): void {
 
 function handleToggleHeadlights(): void {
   engineInstance?.toggleHeadlights();
+}
+
+function handleToggleMenu(): void {
+  engineInstance?.toggleTacticalMenu();
+}
+
+function handleCloseMenu(): void {
+  engineInstance?.setTacticalMenuOpen(false);
 }
 
 function handleCycleTransit(): void {
@@ -116,6 +125,8 @@ onBeforeUnmount(() => {
       :snapshot="hudSnapshot"
       @toggle-lighting="handleToggleLighting"
       @toggle-headlights="handleToggleHeadlights"
+      @toggle-menu="handleToggleMenu"
+      @close-menu="handleCloseMenu"
       @cycle-transit="handleCycleTransit"
       @jump-landmark="handleJumpLandmark"
       @route-landmark="handleRouteLandmark"

@@ -10,8 +10,10 @@ export class InputController {
   private headlightToggleQueued = false;
   private radarZoomToggleQueued = false;
   private transitCycleQueued = false;
+  private menuToggleQueued = false;
   private landmarkIndexQueued = -1;
   private pointerLocked = false;
+  private menuOpen = false;
   private yaw = -0.55;
   private pitch = 0.24;
   private seq = 0;
@@ -32,8 +34,18 @@ export class InputController {
     this.targetElement = targetElement;
 
     this.onKeyDownBound = (event: KeyboardEvent) => {
-      if (event.code === 'Space') {
+      if (event.code === 'Space' || event.code === 'Tab') {
         event.preventDefault();
+      }
+      if (event.code === 'Tab' && !event.repeat) {
+        this.menuToggleQueued = true;
+        return;
+      }
+      if (this.menuOpen) {
+        if (event.code === 'Escape' && !event.repeat) {
+          this.menuToggleQueued = true;
+        }
+        return;
       }
       if (event.code === 'KeyF' && !event.repeat) {
         this.interactQueued = true;
@@ -83,7 +95,7 @@ export class InputController {
     };
 
     this.onClickBound = () => {
-      if (!this.pointerLocked) {
+      if (!this.pointerLocked && !this.menuOpen) {
         void this.targetElement.requestPointerLock();
       }
     };
@@ -104,6 +116,24 @@ export class InputController {
       InputController.MIN_PITCH,
       Math.min(InputController.MAX_PITCH, pitch),
     );
+  }
+
+  /** 设置战术导览菜单开关状态：打开时自动释放鼠标锁定并清空按住键位 */
+  public setMenuOpen(open: boolean): void {
+    this.menuOpen = open;
+    if (open) {
+      this.pressedKeys.clear();
+      if (document.pointerLockElement === this.targetElement) {
+        document.exitPointerLock();
+      }
+    }
+  }
+
+  /** 消费一次性 Tab 键山城战术菜单切换请求 */
+  public consumeMenuToggle(): boolean {
+    const triggered = this.menuToggleQueued;
+    this.menuToggleQueued = false;
+    return triggered;
   }
 
   /** 消费一次性光照时段切换按键请求 */
