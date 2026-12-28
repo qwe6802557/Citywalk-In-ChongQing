@@ -7,8 +7,17 @@ const props = defineProps<{
   snapshot: HudSnapshot;
 }>();
 
+const emit = defineEmits<{
+  toggleLighting: [];
+  jumpLandmark: [index: number];
+}>();
+
 const modeLabel = computed(() =>
   props.snapshot.mode === LocomotionMode.Driving ? '载具驾驶' : '街头漫游',
+);
+
+const lightingLabel = computed(() =>
+  props.snapshot.lightingPreset === 'dusk' ? '鎏金暮色 [L]' : '晴朗日光 [L]',
 );
 
 const interactHint = computed(() => {
@@ -33,15 +42,31 @@ const interactHint = computed(() => {
       </div>
 
       <div class="telemetry-bar">
+        <button type="button" class="hud-action-btn" @click.stop="emit('toggleLighting')">
+          {{ lightingLabel }}
+        </button>
         <span class="badge-backend">{{ snapshot.backend }}</span>
         <span class="metric-item">{{ snapshot.fps }} FPS</span>
         <span class="metric-item">区块 {{ snapshot.activeChunks }}</span>
       </div>
     </header>
 
+    <nav v-if="snapshot.landmarks.length > 0" class="landmark-bar">
+      <button
+        v-for="(lm, idx) in snapshot.landmarks"
+        :key="lm.id"
+        type="button"
+        class="landmark-pill"
+        @click.stop="emit('jumpLandmark', idx)"
+      >
+        <span class="landmark-key">{{ idx + 1 }}</span>
+        <span>{{ lm.label }}</span>
+      </button>
+    </nav>
+
     <div v-if="!snapshot.pointerLocked" class="pointer-banner">
       <div class="pointer-title">点击画面进入重庆 8D 立体街区视角</div>
-      <div class="pointer-sub">WASD 移动 / 驾驶 · Shift 冲刺 · Space 跳跃 / 手刹 · F 上下车切换 · ESC 释放鼠标</div>
+      <div class="pointer-sub">WASD 移动 / 驾驶 · F 上下车 · 1-4 地标巡礼 · L 昼夜暮色切换 · ESC 释放鼠标</div>
     </div>
 
     <transition name="fade">
@@ -145,6 +170,51 @@ const interactHint = computed(() => {
   background: var(--cq-accent-emerald-soft);
   color: var(--cq-accent-emerald);
   font-weight: 600;
+}
+
+.hud-action-btn,
+.landmark-pill {
+  pointer-events: auto;
+  cursor: pointer;
+  font-family: var(--cq-font-sans);
+  font-size: 12px;
+  color: var(--cq-hud-text-primary);
+  background: rgba(248, 250, 252, 0.08);
+  border: 1px solid var(--cq-hud-border);
+  border-radius: 5px;
+  padding: 3px 10px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.hud-action-btn:hover,
+.landmark-pill:hover {
+  background: var(--cq-accent-amber-soft);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: var(--cq-accent-amber);
+}
+
+.landmark-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  margin-bottom: auto;
+}
+
+.landmark-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--cq-hud-bg);
+  backdrop-filter: blur(12px);
+  padding: 6px 12px;
+}
+
+.landmark-key {
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--cq-accent-amber);
 }
 
 .metric-item {

@@ -1,6 +1,20 @@
 import * as THREE from 'three';
 import type { AssetLoader, ParsedChunkAsset } from '@/engine/core/AssetLoader';
 import type { PhysicsWorld, WheelVisualState } from '@/engine/physics/PhysicsWorld';
+import type { LightingPreset } from '@/game/types';
+
+/** 地标巡礼观景点空间姿态契约 */
+export interface LandmarkViewpoint {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  vehicleX: number;
+  vehicleY: number;
+  vehicleZ: number;
+}
 
 /** Blender 导出的渝中半岛区块地理基准与出生点元数据契约 */
 export interface YuzhongChunkMeta {
@@ -25,6 +39,7 @@ export interface YuzhongChunkMeta {
     z: number;
     radius: number;
   }>;
+  viewpoints: LandmarkViewpoint[];
 }
 
 /**
@@ -39,12 +54,14 @@ export class YuzhongWorldScene {
 
   private readonly wheelPivots: THREE.Group[] = [];
   private readonly wheelSpinMeshes: THREE.Mesh[] = [];
+  private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
   private sunTarget!: THREE.Object3D;
   private waterNode: THREE.Object3D | null = null;
   private baseWaterY = -3.0;
   private chunkAsset: ParsedChunkAsset | null = null;
   private meta!: YuzhongChunkMeta;
+  private currentPreset: LightingPreset = 'dusk';
 
   /** 加载渝中半岛区块元数据与 Meshopt 压缩后的 GLB 场景图 */
   public async load(scene: THREE.Scene, assetLoader: AssetLoader): Promise<YuzhongChunkMeta> {
@@ -55,10 +72,8 @@ export class YuzhongWorldScene {
     this.meta = (await metaRes.json()) as YuzhongChunkMeta;
     this.baseWaterY = this.meta.waterY;
 
-    scene.background = new THREE.Color('#b6d2e8');
-    scene.fog = new THREE.FogExp2('#c4dae9', 0.00072);
-
     this.setupLighting(scene);
+    this.applyLightingPreset(scene, this.currentPreset);
 
     const parsed = await assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb');
     this.chunkAsset = parsed;
@@ -154,10 +169,40 @@ export class YuzhongWorldScene {
     return this.baseWaterY;
   }
 
+  public getLightingPreset(): LightingPreset {
+    return this.currentPreset;
+  }
+
+  public getViewpoints(): LandmarkViewpoint[] {
+    return this.meta.viewpoints;
+  }
+
+  /** 在「山城晴朗日光」与「渝中鎏金暮色」间切换天空、江雾与主光色温，凸显洪崖洞暖光窗格与水晶连廊内透 */
+  public applyLightingPreset(scene: THREE.Scene, preset: LightingPreset): void {
+    this.currentPreset = preset;
+    if (preset === 'dusk') {
+      scene.background = new THREE.Color('#1a2b46');
+      scene.fog = new THREE.FogExp2('#203352', 0.00078);
+      this.hemiLight.color.set('#5879a8');
+      this.hemiLight.groundColor.set('#272228');
+      this.hemiLight.intensity = 0.88;
+      this.sunLight.color.set('#ffb870');
+      this.sunLight.intensity = 1.65;
+    } else {
+      scene.background = new THREE.Color('#b6d2e8');
+      scene.fog = new THREE.FogExp2('#c4dae9', 0.00072);
+      this.hemiLight.color.set('#eaf4ff');
+      this.hemiLight.groundColor.set('#536271');
+      this.hemiLight.intensity = 1.22;
+      this.sunLight.color.set('#fff5e4');
+      this.sunLight.intensity = 2.45;
+    }
+  }
+
   private setupLighting(scene: THREE.Scene): void {
-    const hemiLight = new THREE.HemisphereLight('#eaf4ff', '#536271', 1.22);
-    hemiLight.position.set(0, 320, 0);
-    scene.add(hemiLight);
+    this.hemiLight = new THREE.HemisphereLight('#eaf4ff', '#536271', 1.22);
+    this.hemiLight.position.set(0, 320, 0);
+    scene.add(this.hemiLight);
 
     this.sunTarget = new THREE.Object3D();
     scene.add(this.sunTarget);

@@ -470,6 +470,27 @@ def main() -> None:
                 "points": pts_3d,
             })
 
+    # 由 Blender 精细化地标雕刻模块接管的 OSM 建筑 ID（从通用粗模合批中剔除，杜绝面片重叠）
+    hero_building_ids = {
+        939578294,   # 洪崖洞民俗风貌区
+        589752618,   # 抗战胜利纪功碑暨人民解放纪念碑
+        1307164454,  # 重庆来福士广场阶梯裙楼
+        748910920,   # 来福士 T1 塔楼
+        661717190,   # 来福士 T2 塔楼（水晶连廊支撑塔）
+        661717191,   # 来福士 T3S 塔楼（水晶连廊支撑塔）
+        748910918,   # 来福士 T4S 塔楼（水晶连廊支撑塔）
+        748910919,   # 来福士 T5 塔楼（水晶连廊支撑塔）
+        748910921,   # 来福士 T6 塔楼
+        748910916,   # 来福士 T3N 350m 塔楼
+        748910917,   # 来福士 T4N 350m 塔楼
+        661717188,   # 来福士水晶连廊（OSM 未标悬空底高，必须剔除以防拉出实心巨墙）
+        412612156,   # 重庆国泰艺术中心（筷子楼）
+        1314075403,  # 重庆环球金融中心 WFC
+        1423606094,  # WFC 重叠底商子块
+    }
+
+    hero_footprints: dict[int, dict] = {}
+
     # 提取并分类真实建筑轮廓（基底自动向下延伸 5m 嵌入山体斜坡防止悬空）
     buildings_out = []
     for wid, w in ways.items():
@@ -484,16 +505,30 @@ def main() -> None:
         if len(pts) < 3:
             continue
 
+        area = polygon_signed_area(pts)
+        if area < 0:
+            pts = list(reversed(pts))
+
+        if wid in hero_building_ids:
+            ground_samples = [sample_dtm_grid(dtm, p[0], p[1]) for p in pts]
+            hero_footprints[wid] = {
+                "id": wid,
+                "name": tags.get("name", ""),
+                "height": parse_height_meters(tags),
+                "minGroundZ": round(min(ground_samples), 2),
+                "medGroundZ": round(sorted(ground_samples)[len(ground_samples) // 2], 2),
+                "maxGroundZ": round(max(ground_samples), 2),
+                "footprint": [[round(p[0], 2), round(p[1], 2)] for p in pts],
+            }
+            continue
+
         cx = sum(p[0] for p in pts) / len(pts)
         cy = sum(p[1] for p in pts) / len(pts)
         if abs(cx) > HALF_EXTENT - 15.0 or abs(cy) > HALF_EXTENT - 15.0:
             continue
 
-        area = polygon_signed_area(pts)
         if abs(area) < 28.0 or abs(area) > 55000.0:
             continue
-        if area < 0:
-            pts = list(reversed(pts))
 
         ground_samples = [sample_dtm_grid(dtm, p[0], p[1]) for p in pts]
         min_gz = min(ground_samples)
@@ -562,8 +597,10 @@ def main() -> None:
     ]
 
     def is_clear_of_buildings(px: float, py: float, margin: float = 4.6) -> bool:
-        for b in buildings_out:
-            fp = b["footprint"]
+        all_footprints = [b["footprint"] for b in buildings_out] + [
+            hf["footprint"] for hf in hero_footprints.values()
+        ]
+        for fp in all_footprints:
             if point_in_polygon(px, py, fp):
                 return False
             for k in range(len(fp)):
@@ -627,6 +664,7 @@ def main() -> None:
         "roads": roads_out,
         "monorails": monorails_out,
         "buildings": buildings_out,
+        "heroFootprints": {str(k): v for k, v in hero_footprints.items()},
     }
 
     out_path = cache_dir / "yuzhong_3d_spec.json"

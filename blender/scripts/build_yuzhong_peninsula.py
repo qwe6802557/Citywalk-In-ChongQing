@@ -8,6 +8,7 @@ Blender 5.1 渝中半岛真实高差底图与高质感风格化写实城市区�
 """
 
 import json
+import importlib.util
 import math
 from pathlib import Path
 import bmesh
@@ -37,7 +38,15 @@ def clear_previous_generated_scene() -> None:
     if bpy.context.active_object and bpy.context.active_object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
 
-    removable_prefixes = ("Vis_", "Col_", "Sun_Chongqing", "Cam_Yuzhong", "Cube", "Light", "Camera")
+    removable_prefixes = (
+        "Vis_",
+        "Col_",
+        "Sun_Chongqing",
+        "Cam_Yuzhong",
+        "Cube",
+        "Light",
+        "Camera",
+    )
     for obj in list(bpy.data.objects):
         if obj.name.startswith(removable_prefixes):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -262,95 +271,6 @@ def append_ribbon_to_bmesh(
                     continue
 
 
-def build_qiansimen_landmark_pylon(
-    roads: list[dict],
-    collection: bpy.types.Collection,
-    pylon_mat: bpy.types.Material,
-    cable_mat: bpy.types.Material,
-) -> None:
-    """在真实 OSM 千厮门大桥江心跨度中点构建标志性天梭形朱红主桥塔与扇形斜拉索"""
-    qsm_points = []
-    for rd in roads:
-        if rd["bridge"] and "千厮门" in rd.get("name", ""):
-            if len(rd["points"]) > len(qsm_points):
-                qsm_points = rd["points"]
-
-    if len(qsm_points) < 4:
-        return
-
-    mid_idx = len(qsm_points) // 2
-    mx, my, mz = qsm_points[mid_idx]
-    prev_pt = qsm_points[max(0, mid_idx - 2)]
-    next_pt = qsm_points[min(len(qsm_points) - 1, mid_idx + 2)]
-    yaw = math.atan2(next_pt[1] - prev_pt[1], next_pt[0] - prev_pt[0])
-
-    bm = bmesh.new()
-    # 江心承台与天梭形主塔柱
-    tower_base_z = -6.0
-    tower_top_z = mz + 68.0
-    bmesh.ops.create_cube(bm, size=1.0)
-    for v in bm.verts:
-        v.co.x *= 4.6
-        v.co.y *= 3.8
-        t = v.co.z + 0.5
-        v.co.z = tower_base_z + t * (tower_top_z - tower_base_z)
-        if t > 0.75:
-            shrink = 1.0 - (t - 0.75) * 2.4
-            v.co.x *= max(0.35, shrink)
-            v.co.y *= max(0.35, shrink)
-
-    rot_cos, rot_sin = math.cos(yaw), math.sin(yaw)
-    for v in bm.verts:
-        rx = v.co.x * rot_cos - v.co.y * rot_sin + mx
-        ry = v.co.x * rot_sin + v.co.y * rot_cos + my
-        v.co.x = rx
-        v.co.y = ry
-
-    pylon_mesh = bpy.data.meshes.new("Vis_Qiansimen_Pylon")
-    bm.to_mesh(pylon_mesh)
-    bm.free()
-    pylon_mesh.materials.append(pylon_mat)
-    pylon_obj = bpy.data.objects.new("Vis_Qiansimen_Pylon", pylon_mesh)
-    collection.objects.link(pylon_obj)
-
-    # 对称扇形斜拉钢索
-    bm_cables = bmesh.new()
-    anchor_top = Vector((mx, my, tower_top_z - 6.0))
-    step_stride = max(1, len(qsm_points) // 14)
-    for idx in range(2, len(qsm_points) - 2, step_stride):
-        if abs(idx - mid_idx) <= 1:
-            continue
-        px, py, pz = qsm_points[idx]
-        deck_pt = Vector((px, py, pz + 0.6))
-        diff = deck_pt - anchor_top
-        c_len = diff.length
-        if c_len < 10.0 or c_len > 360.0:
-            continue
-        d_norm = diff.normalized()
-        perp1 = d_norm.orthogonal().normalized() * 0.14
-        perp2 = d_norm.cross(perp1).normalized() * 0.14
-        v0 = bm_cables.verts.new(anchor_top + perp1)
-        v1 = bm_cables.verts.new(anchor_top - perp1)
-        v2 = bm_cables.verts.new(deck_pt - perp1)
-        v3 = bm_cables.verts.new(deck_pt + perp1)
-        v4 = bm_cables.verts.new(anchor_top + perp2)
-        v5 = bm_cables.verts.new(anchor_top - perp2)
-        v6 = bm_cables.verts.new(deck_pt - perp2)
-        v7 = bm_cables.verts.new(deck_pt + perp2)
-        try:
-            bm_cables.faces.new((v0, v1, v2, v3))
-            bm_cables.faces.new((v4, v5, v6, v7))
-        except ValueError:
-            continue
-
-    cable_mesh = bpy.data.meshes.new("Vis_Qiansimen_Cables")
-    bm_cables.to_mesh(cable_mesh)
-    bm_cables.free()
-    cable_mesh.materials.append(cable_mat)
-    cable_obj = bpy.data.objects.new("Vis_Qiansimen_Cables", cable_mesh)
-    collection.objects.link(cable_obj)
-
-
 def build_buildings_grouped(
     buildings: list[dict],
     vis_col: bpy.types.Collection,
@@ -409,6 +329,9 @@ def build_buildings_grouped(
     }
 
     for style_key, bm in style_bms.items():
+        if len(bm.faces) == 0:
+            bm.free()
+            continue
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
         obj_name = name_map[style_key]
         mesh = bpy.data.meshes.new(obj_name)
@@ -485,8 +408,6 @@ def build_and_export() -> dict:
     mat_road = make_pbr_material("Mat_Road_Asphalt", "#333942", roughness=0.84)
     mat_bridge = make_pbr_material("Mat_Bridge_Deck", "#2B313A", roughness=0.78)
     mat_steps = make_pbr_material("Mat_Mountain_Steps", "#8C939E", roughness=0.82)
-    mat_pylon = make_pbr_material("Mat_Qiansimen_Crimson", "#C84332", roughness=0.45, metallic=0.2)
-    mat_cable = make_pbr_material("Mat_Bridge_Cable", "#DCE4EE", roughness=0.32, metallic=0.65)
 
     bldg_mats = {
         "diaojiaolou": make_pbr_material("Mat_Bldg_Diaojiaolou", "#7A4E32", roughness=0.72),
@@ -571,8 +492,14 @@ def build_and_export() -> dict:
     o_col_rd.hide_viewport = True
     col_phys.objects.link(o_col_rd)
 
-    build_qiansimen_landmark_pylon(spec["roads"], col_roads, mat_pylon, mat_cable)
     bldg_count = build_buildings_grouped(spec["buildings"], col_bldg, col_phys, bldg_mats)
+
+    landmark_script_path = Path(__file__).resolve().parent / "sculpt_yuzhong_landmarks.py"
+    lm_spec = importlib.util.spec_from_file_location("sculpt_yuzhong_landmarks", str(landmark_script_path))
+    lm_mod = importlib.util.module_from_spec(lm_spec)
+    lm_spec.loader.exec_module(lm_mod)
+    landmark_stats = lm_mod.build_all_hero_landmarks(spec)
+
     setup_blender_lighting_and_camera(col_stage)
 
     bpy.context.view_layer.update()
@@ -628,12 +555,58 @@ def build_and_export() -> dict:
             "vehicleZ": round(-sp.get("vehicleNorth", sp["north"]), 2),
         },
         "districts": [
-            {"name": "渝中区 · 洪崖洞民俗风貌区 / 沧白路", "x": 0, "z": 0, "radius": 240},
-            {"name": "千厮门嘉陵江大桥", "x": 85, "z": -340, "radius": 280},
-            {"name": "渝中区 · 魁星楼立体街区", "x": -270, "z": 135, "radius": 230},
-            {"name": "渝中区 · 解放碑中央商务区", "x": 20, "z": 680, "radius": 340},
-            {"name": "渝中区 · 朝天门 / 来福士西翼", "x": 650, "z": -80, "radius": 320},
-            {"name": "江北区 · 江北嘴中央商务区", "x": 220, "z": -720, "radius": 340},
+            {"name": "渝中区 · 洪崖洞11层悬挑吊脚楼群", "x": -168, "z": -173, "radius": 250},
+            {"name": "千厮门嘉陵江大桥 · 天梭主塔", "x": -167, "z": -496, "radius": 300},
+            {"name": "解放碑步行街 · 人民解放纪念碑", "x": -353, "z": 377, "radius": 260},
+            {"name": "朝天门 · 重庆来福士横向水晶连廊", "x": 620, "z": -495, "radius": 360},
+            {"name": "国泰艺术中心 · 环球金融中心WFC", "x": -310, "z": 120, "radius": 250},
+            {"name": "江北区 · 江北嘴中央商务区", "x": -275, "z": -785, "radius": 340},
+        ],
+        "viewpoints": [
+            {
+                "id": "hongyadong",
+                "label": "洪崖洞吊脚楼",
+                "x": -175.12,
+                "y": 17.0,
+                "z": -220.03,
+                "yaw": -2.991,
+                "vehicleX": -180.01,
+                "vehicleY": 17.2,
+                "vehicleZ": -218.27
+            },
+            {
+                "id": "jiefangbei",
+                "label": "解放碑纪念碑",
+                "x": -339.29,
+                "y": 79.88,
+                "z": 394.51,
+                "yaw": 0.646,
+                "vehicleX": -334.25,
+                "vehicleY": 80.06,
+                "vehicleZ": 393.23
+            },
+            {
+                "id": "raffles",
+                "label": "来福士水晶连廊",
+                "x": 440.12,
+                "y": 37.98,
+                "z": -420.37,
+                "yaw": -1.119,
+                "vehicleX": 434.95,
+                "vehicleY": 37.54,
+                "vehicleZ": -419.85
+            },
+            {
+                "id": "qiansimen",
+                "label": "千厮门天梭塔",
+                "x": -99.29,
+                "y": 40.16,
+                "z": -310.32,
+                "yaw": 0.349,
+                "vehicleX": -97.39,
+                "vehicleY": 40.11,
+                "vehicleZ": -305.48
+            }
         ],
     }
     PUBLIC_META_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -646,6 +619,7 @@ def build_and_export() -> dict:
         "terrainVerts": len(vis_terrain.data.vertices),
         "buildingsBuilt": bldg_count,
         "roadsBuilt": len(spec["roads"]),
+        "landmarks": landmark_stats,
         "webSpawn": web_meta["spawn"],
     }
 

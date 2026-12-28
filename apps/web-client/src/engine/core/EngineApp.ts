@@ -123,6 +123,31 @@ export class EngineApp {
     return this.assetLoader;
   }
 
+  /** 切换山城晴朗日光与渝中鎏金暮色时段 */
+  public toggleLightingPreset(): void {
+    const next = this.worldScene.getLightingPreset() === 'dusk' ? 'day' : 'dusk';
+    this.worldScene.applyLightingPreset(this.scene, next);
+    this.renderer.toneMappingExposure = next === 'dusk' ? 1.18 : 1.08;
+  }
+
+  /** 按索引瞬移主角与载具至精雕核心地标巡礼机位 */
+  public jumpToLandmark(index: number): void {
+    const viewpoints = this.worldScene.getViewpoints();
+    if (index < 0 || index >= viewpoints.length) {
+      return;
+    }
+    const vp = viewpoints[index];
+    this.mode = LocomotionMode.OnFoot;
+    this.physics.teleportEntities(
+      new THREE.Vector3(vp.x, vp.y, vp.z),
+      new THREE.Vector3(vp.vehicleX, vp.vehicleY, vp.vehicleZ),
+      vp.yaw,
+      false,
+    );
+    this.input.setCameraYaw(vp.yaw);
+    this.input.setCameraPitch(vp.id === 'raffles' || vp.id === 'hongyadong' ? -0.16 : 0.08);
+  }
+
   public dispose(): void {
     this.running = false;
     cancelAnimationFrame(this.rafId);
@@ -156,6 +181,13 @@ export class EngineApp {
     this.elapsedSeconds += frameDt;
 
     const cmd = this.input.sampleCommand();
+    if (this.input.consumeLightingToggle()) {
+      this.toggleLightingPreset();
+    }
+    const jumpIdx = this.input.consumeLandmarkJumpIndex();
+    if (jumpIdx >= 0) {
+      this.jumpToLandmark(jumpIdx);
+    }
 
     this.physicsAccumulator += frameDt;
     let characterState = this.physics.updateCharacter(
@@ -246,6 +278,7 @@ export class EngineApp {
         backend: this.backendType,
         fps: Math.round(this.smoothedFps),
         mode: this.mode,
+        lightingPreset: this.worldScene.getLightingPreset(),
         elevationMeters: this.elevationDatum + activePosition.y,
         posX: activePosition.x,
         posZ: activePosition.z,
@@ -257,6 +290,10 @@ export class EngineApp {
         pointerLocked: this.input.isPointerLocked(),
         districtName,
         activeChunks: this.chunkStreamer.getActiveChunkCount(),
+        landmarks: this.worldScene.getViewpoints().map((vp) => ({
+          id: vp.id,
+          label: vp.label,
+        })),
       });
     }
   }

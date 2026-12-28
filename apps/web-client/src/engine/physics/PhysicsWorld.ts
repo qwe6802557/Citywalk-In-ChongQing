@@ -303,6 +303,30 @@ export class PhysicsWorld {
     this.characterCollider.setEnabled(true);
   }
 
+  /** 将主角与载具瞬移重置至指定地标道路观景点并清零残余惯性 */
+  public teleportEntities(
+    characterPos: THREE.Vector3,
+    vehiclePos: THREE.Vector3,
+    yaw: number,
+    isDriving: boolean,
+  ): void {
+    const zeroVec = { x: 0, y: 0, z: 0 };
+    this.characterYaw = yaw;
+    this.characterVerticalVelocity = 0;
+    this.currentSteering = 0;
+
+    const charTarget = { x: characterPos.x, y: characterPos.y, z: characterPos.z };
+    this.characterBody.setTranslation(charTarget, true);
+    this.characterBody.setNextKinematicTranslation(charTarget);
+    this.characterCollider.setEnabled(!isDriving);
+
+    const vehQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+    this.chassisBody.setTranslation({ x: vehiclePos.x, y: vehiclePos.y, z: vehiclePos.z }, true);
+    this.chassisBody.setRotation({ x: vehQuat.x, y: vehQuat.y, z: vehQuat.z, w: vehQuat.w }, true);
+    this.chassisBody.setLinvel(zeroVec, true);
+    this.chassisBody.setAngvel(zeroVec, true);
+  }
+
   public step(dt: number): void {
     this.world.timestep = dt;
     this.world.step();

@@ -13,18 +13,28 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   backend: 'WebGPU',
   fps: 60,
   mode: LocomotionMode.OnFoot,
+  lightingPreset: 'dusk',
   elevationMeters: 242.6,
   posX: 54,
   posZ: -25,
   speedKmh: 0,
   canToggleVehicle: true,
   pointerLocked: false,
-  districtName: '渝中区 · 洪崖洞民俗风貌区 / 沧白路',
+  districtName: '渝中区 · 洪崖洞11层悬挑吊脚楼群',
   activeChunks: 9,
+  landmarks: [],
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
 let engineInstance: EngineApp | null = null;
+
+function handleToggleLighting(): void {
+  engineInstance?.toggleLightingPreset();
+}
+
+function handleJumpLandmark(index: number): void {
+  engineInstance?.jumpToLandmark(index);
+}
 
 onMounted(async () => {
   if (!viewportRef.value) {
@@ -57,7 +67,12 @@ onBeforeUnmount(() => {
       <div class="boot-loading-title">正在流式载入重庆渝中半岛真实高差三维底图...</div>
       <div class="boot-loading-sub">Meshopt 几何解码 · Rapier3D 立体路网碰撞构建 · WebGPU 管线预热</div>
     </div>
-    <GameHud v-else :snapshot="hudSnapshot" />
+    <GameHud
+      v-else
+      :snapshot="hudSnapshot"
+      @toggle-lighting="handleToggleLighting"
+      @jump-landmark="handleJumpLandmark"
+    />
     <div v-if="bootError" class="boot-error-banner">
       引擎初始化异常：{{ bootError }}
     </div>

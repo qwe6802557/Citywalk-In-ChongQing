@@ -63,10 +63,24 @@ export class AssetLoader {
         colliderMeshes.push(node);
         return;
       }
-      node.castShadow = true;
+
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      let hasTranslucentGlass = false;
+      for (const mat of mats) {
+        if (mat && (mat.transparent || mat.opacity < 0.99)) {
+          hasTranslucentGlass = true;
+          mat.transparent = true;
+          mat.depthWrite = false;
+          mat.side = THREE.DoubleSide;
+        }
+      }
+
+      node.castShadow = !hasTranslucentGlass;
       node.receiveShadow = true;
       node.geometry.computeBoundsTree();
-      cameraOccluders.push(node);
+      if (!hasTranslucentGlass) {
+        cameraOccluders.push(node);
+      }
     });
 
     visualRoot.add(gltf.scene);

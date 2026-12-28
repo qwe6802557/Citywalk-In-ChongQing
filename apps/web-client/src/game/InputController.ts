@@ -6,6 +6,8 @@ import type { PlayerInputCommand } from '@chongqing/protocol';
 export class InputController {
   private readonly pressedKeys = new Set<string>();
   private interactQueued = false;
+  private lightingToggleQueued = false;
+  private landmarkIndexQueued = -1;
   private pointerLocked = false;
   private yaw = -0.55;
   private pitch = 0.24;
@@ -32,6 +34,15 @@ export class InputController {
       }
       if (event.code === 'KeyF' && !event.repeat) {
         this.interactQueued = true;
+      }
+      if (event.code === 'KeyL' && !event.repeat) {
+        this.lightingToggleQueued = true;
+      }
+      if (!event.repeat && event.code.startsWith('Digit')) {
+        const idx = Number(event.code.slice(5)) - 1;
+        if (idx >= 0 && idx <= 3) {
+          this.landmarkIndexQueued = idx;
+        }
       }
       this.pressedKeys.add(event.code);
     };
@@ -74,6 +85,27 @@ export class InputController {
 
   public setCameraYaw(yaw: number): void {
     this.yaw = yaw;
+  }
+
+  public setCameraPitch(pitch: number): void {
+    this.pitch = Math.max(
+      InputController.MIN_PITCH,
+      Math.min(InputController.MAX_PITCH, pitch),
+    );
+  }
+
+  /** 消费一次性光照时段切换按键请求 */
+  public consumeLightingToggle(): boolean {
+    const triggered = this.lightingToggleQueued;
+    this.lightingToggleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性数字键 1-4 地标巡礼跳转请求 */
+  public consumeLandmarkJumpIndex(): number {
+    const idx = this.landmarkIndexQueued;
+    this.landmarkIndexQueued = -1;
+    return idx;
   }
 
   public getCameraYaw(): number {

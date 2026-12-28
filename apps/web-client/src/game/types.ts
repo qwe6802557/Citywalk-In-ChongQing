@@ -3,6 +3,15 @@ import type { LocomotionMode } from '@chongqing/protocol';
 /** 渲染器实际激活的图形后端类型 */
 export type GraphicsBackend = 'WebGPU' | 'WebGL2';
 
+/** 山城大气光照时段预设（晴朗日光 / 渝中鎏金暮色） */
+export type LightingPreset = 'day' | 'dusk';
+
+/** 核心地标快捷巡礼锚点摘要 */
+export interface LandmarkShortcut {
+  id: string;
+  label: string;
+}
+
 /** 引擎定频向 Vue HUD 投递的只读遥测与游戏状态快照 */
 export interface HudSnapshot {
   /** 当前图形渲染后端 */
@@ -11,6 +20,8 @@ export interface HudSnapshot {
   fps: number;
   /** 当前操控运动模式 */
   mode: LocomotionMode;
+  /** 当前大气光照时段 */
+  lightingPreset: LightingPreset;
   /** 当前实体在山城坐标系下的海拔高程（米） */
   elevationMeters: number;
   /** 平面坐标 X（米） */
@@ -27,4 +38,6 @@ export interface HudSnapshot {
   districtName: string;
   /** 当前已驻留空间区块数量 */
   activeChunks: number;
+  /** 可一键巡礼跳转的精雕核心地标列表 */
+  landmarks: LandmarkShortcut[];
 }
