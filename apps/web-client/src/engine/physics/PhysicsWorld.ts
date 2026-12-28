@@ -1,0 +1,369 @@
+import RAPIER from '@dimforge/rapier3d-compat';
+import * as THREE from 'three';
+import type { PlayerInputCommand } from '@chongqing/protocol';
+
+/** 单个车轮同步至渲染层的世界空间姿态参数 */
+export interface WheelVisualState {
+  connection: THREE.Vector3;
+  suspensionLength: number;
+  steering: number;
+  rotation: number;
+  radius: number;
+}
+
+/**
+ * 封装 Rapier3D SIMD 物理世界、重庆陡坡/梯坎角色控制器与四轮射线悬挂载具控制器
+ */
+export class PhysicsWorld {
+  public world!: RAPIER.World;
+  private characterController!: RAPIER.KinematicCharacterController;
+  private characterBody!: RAPIER.RigidBody;
+  private characterCollider!: RAPIER.Collider;
+
+  private vehicleController!: RAPIER.DynamicRayCastVehicleController;
+  private chassisBody!: RAPIER.RigidBody;
+  private chassisCollider!: RAPIER.Collider;
+
+  private characterVerticalVelocity = 0;
+  private characterYaw = 0;
+  private currentSteering = 0;
+  private wheelRotationAngles = [0, 0, 0, 0];
+
+  private static readonly GRAVITY_Y = -18.5;
+  private static readonly CAPSULE_HALF_HEIGHT = 0.55;
+  private static readonly CAPSULE_RADIUS = 0.35;
+
+  public async initialize(): Promise<void> {
+    await RAPIER.init();
+    this.world = new RAPIER.World({ x: 0, y: PhysicsWorld.GRAVITY_Y, z: 0 });
+
+    this.initCharacter(new THREE.Vector3(-8, 2.2, 16));
+    this.initVehicle(new THREE.Vector3(0, 1.8, 10));
+  }
+
+  /** 将静态盒体注册为环境刚体碰撞器 */
+  public addStaticBox(
+    halfExtents: THREE.Vector3,
+    position: THREE.Vector3,
+    rotationEuler?: THREE.Euler,
+  ): RAPIER.Collider {
+    const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(
+      position.x,
+      position.y,
+      position.z,
+    );
+    if (rotationEuler) {
+      const quat = new THREE.Quaternion().setFromEuler(rotationEuler);
+      bodyDesc.setRotation({ x: quat.x, y: quat.y, z: quat.z, w: quat.w });
+    }
+    const body = this.world.createRigidBody(bodyDesc);
+    const colDesc = RAPIER.ColliderDesc.cuboid(
+      halfExtents.x,
+      halfExtents.y,
+      halfExtents.z,
+    ).setFriction(0.9);
+    return this.world.createCollider(colDesc, body);
+  }
+
+  /** 从 Three.js 网格提取世界空间顶点与索引并构建精确三维三角网格碰撞器（适配立体匝道与桥面） */
+  public addStaticTrimeshFromMesh(mesh: THREE.Mesh): RAPIER.Collider {
+    mesh.updateMatrixWorld(true);
+    const geom = mesh.geometry;
+    const posAttr = geom.getAttribute('position');
+    const vertices = new Float32Array(posAttr.count * 3);
+    const tempVec = new THREE.Vector3();
+
+    for (let i = 0; i < posAttr.count; i += 1) {
+      tempVec.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+      vertices[i * 3] = tempVec.x;
+      vertices[i * 3 + 1] = tempVec.y;
+      vertices[i * 3 + 2] = tempVec.z;
+    }
+
+    let indices: Uint32Array;
+    if (geom.index) {
+      indices = new Uint32Array(geom.index.array);
+    } else {
+      indices = new Uint32Array(posAttr.count);
+      for (let i = 0; i < posAttr.count; i += 1) {
+        indices[i] = i;
+      }
+    }
+
+    const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+    const colDesc = RAPIER.ColliderDesc.trimesh(vertices, indices).setFriction(0.95);
+    return this.world.createCollider(colDesc, body);
+  }
+
+  /** 推进步行角色运动控制（支持重庆陡坡攀爬、石阶自动跨步与下坡贴地吸附） */
+  public updateCharacter(dt: number, cmd: PlayerInputCommand, active: boolean): {
+    position: THREE.Vector3;
+    yaw: number;
+    speedKmh: number;
+  } {
+    if (!active) {
+      const tr = this.characterBody.translation();
+      return {
+        position: new THREE.Vector3(tr.x, tr.y, tr.z),
+        yaw: this.characterYaw,
+        speedKmh: 0,
+      };
+    }
+
+    const moveSpeed = cmd.sprint ? 8.4 : 4.8;
+    const sinYaw = Math.sin(cmd.cameraYaw);
+    const cosYaw = Math.cos(cmd.cameraYaw);
+
+    const moveX = (-sinYaw * cmd.forward + cosYaw * cmd.right);
+    const moveZ = (-cosYaw * cmd.forward - sinYaw * cmd.right);
+    const moveLen = Math.hypot(moveX, moveZ);
+
+    let vx = 0;
+    let vz = 0;
+    if (moveLen > 0.001) {
+      vx = (moveX / moveLen) * moveSpeed;
+      vz = (moveZ / moveLen) * moveSpeed;
+      const targetYaw = Math.atan2(vx, vz);
+      const yawDiff = Math.atan2(
+        Math.sin(targetYaw - this.characterYaw),
+        Math.cos(targetYaw - this.characterYaw),
+      );
+      this.characterYaw += yawDiff * Math.min(1, 14 * dt);
+    }
+
+    const isGrounded = this.characterController.computedGrounded();
+    if (isGrounded) {
+      this.characterVerticalVelocity = cmd.jumpOrHandbrake ? 7.6 : -0.5;
+    } else {
+      this.characterVerticalVelocity += PhysicsWorld.GRAVITY_Y * dt;
+    }
+
+    const desiredDelta = {
+      x: vx * dt,
+      y: this.characterVerticalVelocity * dt,
+      z: vz * dt,
+    };
+
+    this.characterController.computeColliderMovement(
+      this.characterCollider,
+      desiredDelta,
+    );
+
+    const applied = this.characterController.computedMovement();
+    const currentPos = this.characterBody.translation();
+    const nextPos = {
+      x: currentPos.x + applied.x,
+      y: currentPos.y + applied.y,
+      z: currentPos.z + applied.z,
+    };
+    this.characterBody.setNextKinematicTranslation(nextPos);
+
+    const horizontalSpeedMs = dt > 0 ? Math.hypot(applied.x, applied.z) / dt : 0;
+
+    return {
+      position: new THREE.Vector3(nextPos.x, nextPos.y, nextPos.z),
+      yaw: this.characterYaw,
+      speedKmh: horizontalSpeedMs * 3.6,
+    };
+  }
+
+  /** 推进四轮射线悬挂载具物理控制（覆盖坡道扭矩、转向阻尼与后轮手刹漂移） */
+  public updateVehicle(dt: number, cmd: PlayerInputCommand, occupied: boolean): {
+    position: THREE.Vector3;
+    quaternion: THREE.Quaternion;
+    yaw: number;
+    speedKmh: number;
+    wheels: WheelVisualState[];
+  } {
+    const forwardSpeed = this.vehicleController.currentVehicleSpeed();
+
+    if (occupied) {
+      const maxSteer = 0.52 / (1 + Math.abs(forwardSpeed) * 0.035);
+      const targetSteer = -cmd.right * maxSteer;
+      this.currentSteering = THREE.MathUtils.lerp(
+        this.currentSteering,
+        targetSteer,
+        1 - Math.exp(-12 * dt),
+      );
+
+      let engineForce = 0;
+      let frontBrake = 0;
+      let rearBrake = 0;
+
+      if (cmd.forward > 0) {
+        if (forwardSpeed < -1.2) {
+          frontBrake = 38;
+          rearBrake = 26;
+        } else {
+          engineForce = cmd.sprint ? 5600 : 4200;
+        }
+      } else if (cmd.forward < 0) {
+        if (forwardSpeed > 1.2) {
+          frontBrake = 42;
+          rearBrake = 30;
+        } else {
+          engineForce = -2600;
+        }
+      } else {
+        frontBrake = 2.5;
+        rearBrake = 2.5;
+      }
+
+      if (cmd.jumpOrHandbrake) {
+        rearBrake = 75;
+        this.vehicleController.setWheelFrictionSlip(2, 1.35);
+        this.vehicleController.setWheelFrictionSlip(3, 1.35);
+      } else {
+        this.vehicleController.setWheelFrictionSlip(2, 2.8);
+        this.vehicleController.setWheelFrictionSlip(3, 2.8);
+      }
+
+      this.vehicleController.setWheelSteering(0, this.currentSteering);
+      this.vehicleController.setWheelSteering(1, this.currentSteering);
+
+      for (let i = 0; i < 4; i += 1) {
+        this.vehicleController.setWheelEngineForce(i, engineForce);
+      }
+      this.vehicleController.setWheelBrake(0, frontBrake);
+      this.vehicleController.setWheelBrake(1, frontBrake);
+      this.vehicleController.setWheelBrake(2, rearBrake);
+      this.vehicleController.setWheelBrake(3, rearBrake);
+    } else {
+      for (let i = 0; i < 4; i += 1) {
+        this.vehicleController.setWheelEngineForce(i, 0);
+        this.vehicleController.setWheelBrake(i, 24);
+      }
+    }
+
+    this.vehicleController.updateVehicle(
+      dt,
+      undefined,
+      undefined,
+      (collider) => collider.handle !== this.chassisCollider.handle && collider.handle !== this.characterCollider.handle,
+    );
+
+    const tr = this.chassisBody.translation();
+    const rot = this.chassisBody.rotation();
+    const linvel = this.chassisBody.linvel();
+    const quat = new THREE.Quaternion(rot.x, rot.y, rot.z, rot.w);
+    const euler = new THREE.Euler().setFromQuaternion(quat, 'YXZ');
+    const totalSpeedKmh = Math.hypot(linvel.x, linvel.z) * 3.6;
+
+    const wheels: WheelVisualState[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const conn = this.vehicleController.wheelChassisConnectionPointCs(i);
+      const radius = this.vehicleController.wheelRadius(i) ?? 0.4;
+      const suspLen = this.vehicleController.wheelSuspensionLength(i) ?? 0.35;
+      const steering = this.vehicleController.wheelSteering(i) ?? 0;
+      this.wheelRotationAngles[i] += (forwardSpeed / radius) * dt;
+
+      wheels.push({
+        connection: new THREE.Vector3(conn?.x ?? 0, conn?.y ?? 0, conn?.z ?? 0),
+        suspensionLength: suspLen,
+        steering,
+        rotation: this.wheelRotationAngles[i],
+        radius,
+      });
+    }
+
+    return {
+      position: new THREE.Vector3(tr.x, tr.y, tr.z),
+      quaternion: quat,
+      yaw: euler.y + Math.PI,
+      speedKmh: totalSpeedKmh,
+      wheels,
+    };
+  }
+
+  /** 上车时挂起角色胶囊碰撞并置于车身位置，下车时在左侧车门安全空位恢复角色 */
+  public setDrivingMode(enteringVehicle: boolean): void {
+    if (enteringVehicle) {
+      this.characterCollider.setEnabled(false);
+      return;
+    }
+
+    const vPos = this.chassisBody.translation();
+    const vRot = this.chassisBody.rotation();
+    const quat = new THREE.Quaternion(vRot.x, vRot.y, vRot.z, vRot.w);
+    const exitOffset = new THREE.Vector3(-2.1, 0.7, 0).applyQuaternion(quat);
+
+    const dropPos = {
+      x: vPos.x + exitOffset.x,
+      y: vPos.y + exitOffset.y,
+      z: vPos.z + exitOffset.z,
+    };
+    this.characterBody.setTranslation(dropPos, true);
+    this.characterBody.setNextKinematicTranslation(dropPos);
+    this.characterVerticalVelocity = 0;
+    this.characterCollider.setEnabled(true);
+  }
+
+  public step(dt: number): void {
+    this.world.timestep = dt;
+    this.world.step();
+  }
+
+  public dispose(): void {
+    this.characterController.free();
+    this.vehicleController.free();
+    this.world.free();
+  }
+
+  private initCharacter(spawnPos: THREE.Vector3): void {
+    const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(
+      spawnPos.x,
+      spawnPos.y,
+      spawnPos.z,
+    );
+    this.characterBody = this.world.createRigidBody(bodyDesc);
+    const colDesc = RAPIER.ColliderDesc.capsule(
+      PhysicsWorld.CAPSULE_HALF_HEIGHT,
+      PhysicsWorld.CAPSULE_RADIUS,
+    );
+    this.characterCollider = this.world.createCollider(colDesc, this.characterBody);
+
+    this.characterController = this.world.createCharacterController(0.06);
+    this.characterController.enableAutostep(0.42, 0.24, true);
+    this.characterController.enableSnapToGround(0.35);
+    this.characterController.setMaxSlopeClimbAngle((50 * Math.PI) / 180);
+    this.characterController.setMinSlopeSlideAngle((54 * Math.PI) / 180);
+    this.characterController.setApplyImpulsesToDynamicBodies(true);
+  }
+
+  private initVehicle(spawnPos: THREE.Vector3): void {
+    const chassisDesc = RAPIER.RigidBodyDesc.dynamic()
+      .setTranslation(spawnPos.x, spawnPos.y, spawnPos.z)
+      .setLinearDamping(0.18)
+      .setAngularDamping(0.45);
+
+    this.chassisBody = this.world.createRigidBody(chassisDesc);
+
+    const colliderDesc = RAPIER.ColliderDesc.cuboid(0.98, 0.44, 2.15)
+      .setTranslation(0, 0.22, 0)
+      .setMass(1380)
+      .setFriction(0.6);
+    this.chassisCollider = this.world.createCollider(colliderDesc, this.chassisBody);
+
+    this.vehicleController = this.world.createVehicleController(this.chassisBody);
+
+    const wheelPositions = [
+      { x: -0.92, y: -0.05, z: 1.42 },
+      { x: 0.92, y: -0.05, z: 1.42 },
+      { x: -0.92, y: -0.05, z: -1.38 },
+      { x: 0.92, y: -0.05, z: -1.38 },
+    ];
+    const suspensionDir = { x: 0, y: -1, z: 0 };
+    const axleDir = { x: 1, y: 0, z: 0 };
+
+    wheelPositions.forEach((pos, index) => {
+      this.vehicleController.addWheel(pos, suspensionDir, axleDir, 0.36, 0.42);
+      this.vehicleController.setWheelSuspensionStiffness(index, 36);
+      this.vehicleController.setWheelSuspensionCompression(index, 4.2);
+      this.vehicleController.setWheelSuspensionRelaxation(index, 4.8);
+      this.vehicleController.setWheelMaxSuspensionTravel(index, 0.26);
+      this.vehicleController.setWheelMaxSuspensionForce(index, 18000);
+      this.vehicleController.setWheelFrictionSlip(index, 2.8);
+      this.vehicleController.setWheelSideFrictionStiffness(index, 1.9);
+    });
+  }
+}

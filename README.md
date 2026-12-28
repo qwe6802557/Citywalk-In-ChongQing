@@ -1,0 +1,78 @@
+# Citywalk-In-ChongQing
+
+面向 WebGPU 网页端先行、具备 GTA 级第三人称角色漫游与物理驾驶体验的 **中国重庆市（8D 立体山城）高质感风格化写实开放世界游戏**。
+
+## 架构定位与核心技术栈
+
+项目采用 **Loopback 本地仿真 / 远端权威同步解耦架构**，确保网页端单机先行阶段即具备流畅的立体山城物理交互，并可零渲染层重构无缝接入 Rust 权威游戏服务端：
+
+| 层级 | 技术栈选型 | 核心职责 |
+| :--- | :--- | :--- |
+| 三维渲染内核 | **Three.js**（`WebGPURenderer` + TSL 着色器，兼容回退 WebGL2） | 风格化写实山城光照、两江水体、高度江雾、`BatchedMesh` / `InstancedMesh` 大规模建筑合批 |
+| 物理仿真引擎 | **`@dimforge/rapier3d-compat`**（Rust SIMD WebAssembly） | 立体坡道/跨江大桥网格碰撞、山城梯坎角色攀爬控制、四轮悬挂物理车辆与手刹漂移 |
+| 空间加速与寻路 | **`three-mesh-bvh`** + **`@recast-navigation/*`** | 微秒级第三人称弹簧臂相机防穿模射线检测、多层重叠高架三维立体 NavMesh 寻路 |
+| 实体数据驱动 | **`bitecs`** + 纯 TypeScript 引擎内核 | 步行 ⇄ 载具驾驶无缝切换状态机，与 Vue 响应式代理彻底物理隔离，保障 60/120 FPS |
+| 资产压缩流水线 | **Blender 5.1** + **`@gltf-transform/*`** + **`meshoptimizer`** + **KTX2** | `Vis_*` 视觉模型与 `Col_*` 低面碰撞体分离导出、256m 区块切分、Meshopt 快速流式解码 |
+| 界面与共享协议 | **Vue 3.5** + **Vite 8** + **TypeScript** + **`flatbuffers`** | 高质感战术山城 HUD（海拔高程、车速、渲染后端遥测）、前后端紧凑二进制状态快照协议 |
+| 权威游戏服务端 | **Rust**（Phase 4：`tokio` + `axum` + `bevy_ecs` + `rapier3d` + `wtransport`） | 零 GC 停顿 30Hz 同构物理权威裁决、WebTransport (QUIC) 无队头阻塞同步与三维空间 AOI |
+
+## 仓库目录结构
+
+```text
+Citywalk-In-ChongQing/
+├── apps/
+│   └── web-client/                 # Web 游戏客户端（Vite 8 + TS + Vue 3.5 + Three.js WebGPU）
+│       └── src/
+│           ├── engine/             # 纯 TS 3D 引擎内核（渲染、Rapier 物理、BVH 相机、区块流式、寻路、ECS）
+│           ├── game/               # 输入采集、步行/驾驶状态切换与本地仿真回环控制器
+│           ├── ui/                 # Vue 3 HUD 战术覆盖层（只读定频快照驱动）
+│           └── styles/             # 风格化写实山城 UI 设计令牌
+├── packages/
+│   └── protocol/                   # 前后端共享紧凑二进制同步协议（@chongqing/protocol）
+├── tools/
+│   └── asset-pipeline/             # GLB 区块去重焊接与 Meshopt 几何压缩 CLI
+├── blender/
+│   └── scripts/                    # Blender 5.1 区块导出与三维车道样条提取 Python 脚本
+└── server/                         # Rust 同构物理权威游戏服务端规约（Phase 4）
+```
+
+## 快速启动
+
+### 环境要求
+
+- Node.js `>= 22.0.0`
+- npm `>= 10.0.0`
+- 推荐使用支持 **WebGPU** 的现代浏览器（Chrome / Edge `121+`；不支持时自动回退至 WebGL2）
+
+### 本地开发与验证
+
+```bash
+# 安装全仓依赖
+npm install
+
+# 启动本地 WebGPU 游戏开发服务器（默认 http://localhost:5180）
+npm run dev
+
+# TypeScript 严格类型检查（含零未使用变量门禁）
+npm run typecheck
+
+# ESLint 代码静态检查（零警告门禁）
+npm run lint
+
+# 生产构建
+npm run build
+
+# 优化压缩 Blender 导出的城市区块 GLB
+npm run asset:optimize -- ./raw_chunk.glb ./apps/web-client/public/chunks/yuzhong_0_0.glb
+```
+
+## 默认操控键位（M1 山城立体灰盒示范场）
+
+- **点击画面**：锁定鼠标指针开启自由环视第三人称相机（`ESC` 释放鼠标）
+- **步行漫游模式**：`W / A / S / D` 移动，`Shift` 冲刺，空白键 `Space` 跳跃（自动适应山城斜坡与梯坎台阶）
+- **切换驾驶 / 下车**：靠近停靠在江畔引桥的载具（4.5 米内 HUD 提示亮起）按 **`F`** 键无缝上车驾驶；停车或行驶中按 **`F`** 下车
+- **载具驾驶模式**：`W / S` 油门与倒车制动，`A / D` 转向，空白键 `Space` 后轮手刹甩尾
+
+## License
+
+MIT

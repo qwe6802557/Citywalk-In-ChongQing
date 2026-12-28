@@ -1,0 +1,38 @@
+:root {
+  --cq-font-sans: 'Plus Jakarta Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --cq-font-mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
+
+  --cq-hud-bg: rgba(15, 23, 42, 0.74);
+  --cq-hud-bg-strong: rgba(15, 23, 42, 0.88);
+  --cq-hud-border: rgba(248, 250, 252, 0.14);
+  --cq-hud-text-primary: #f8fafc;
+  --cq-hud-text-secondary: #cbd5e1;
+  --cq-hud-text-muted: #94a3b8;
+
+  --cq-accent-amber: #f59e0b;
+  --cq-accent-amber-soft: rgba(245, 158, 11, 0.18);
+  --cq-accent-emerald: #10b981;
+  --cq-accent-emerald-soft: rgba(16, 185, 129, 0.18);
+  --cq-accent-crimson: #ef4444;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: #0f172a;
+  color: var(--cq-hud-text-primary);
+  font-family: var(--cq-font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}

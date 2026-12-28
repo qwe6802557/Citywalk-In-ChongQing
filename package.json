@@ -1,0 +1,33 @@
+{
+  "name": "citywalk-in-chongqing",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WebGPU-first stylized-realism 3D open-world exploration and driving game set in Chongqing",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "tools/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace @chongqing/web-client run dev",
+    "build": "npm --workspace @chongqing/web-client run build",
+    "preview": "npm --workspace @chongqing/web-client run preview",
+    "typecheck": "npm --workspace @chongqing/web-client run typecheck",
+    "lint": "eslint apps packages tools --max-warnings=0",
+    "asset:optimize": "npm --workspace @chongqing/asset-pipeline run optimize --"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.10.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-vue": "^10.14.0",
+    "globals": "^17.15.1",
+    "typescript": ">=5.9.3 <6.1.0",
+    "typescript-eslint": "^8.77.0",
+    "vue-eslint-parser": "^10.5.1"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

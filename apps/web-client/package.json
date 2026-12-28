@@ -1,0 +1,30 @@
+{
+  "name": "@chongqing/web-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@chongqing/protocol": "*",
+    "@dimforge/rapier3d-compat": "^0.21.0",
+    "@recast-navigation/core": "^0.44.0",
+    "@recast-navigation/generators": "^0.44.0",
+    "@recast-navigation/three": "^0.44.0",
+    "bitecs": "^0.4.0",
+    "meshoptimizer": "^1.3.0",
+    "three": "^0.188.0",
+    "three-mesh-bvh": "^0.10.1",
+    "vue": "^3.5.48"
+  },
+  "devDependencies": {
+    "@types/three": "^0.188.0",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "vite": "^8.4.6",
+    "vue-tsc": "^3.4.5"
+  }
+}
