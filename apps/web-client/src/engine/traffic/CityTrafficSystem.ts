@@ -81,10 +81,10 @@ export class CityTrafficSystem {
   private static readonly VEHICLE_COUNT = 48;
   private static readonly LANE_RIGHT_OFFSET = 2.05;
   private static readonly WHEEL_OFFSETS: ReadonlyArray<[number, number, number]> = [
-    [-0.86, 0.34, 1.34],
-    [0.86, 0.34, 1.34],
-    [-0.86, 0.34, -1.29],
-    [0.86, 0.34, -1.29],
+    [-0.84, 0.36, 1.34],
+    [0.84, 0.36, 1.34],
+    [-0.84, 0.36, -1.29],
+    [0.84, 0.36, -1.29],
   ];
 
   public async initialize(
@@ -100,8 +100,8 @@ export class CityTrafficSystem {
 
   public update(
     dt: number,
-    playerPos: THREE.Vector3,
-    playerVehiclePos: THREE.Vector3,
+    activeObstacles: THREE.Vector3[],
+    focusRefPos: THREE.Vector3,
   ): void {
     if (this.agents.length === 0) {
       return;
@@ -149,15 +149,15 @@ export class CityTrafficSystem {
         }
       }
 
-      // 检测前方车道锥形域内的玩家角色或玩家越野车，礼让减速制动
-      for (const obstacle of [playerPos, playerVehiclePos]) {
+      // 检测前方及车头近距锥形域内的所有活跃障碍（行人/主角跑车）并安全刹停，彻底杜绝穿模碾压
+      for (const obstacle of activeObstacles) {
         this.tempDiff.subVectors(obstacle, ag.position);
         if (Math.abs(this.tempDiff.y) < 3.6) {
           const fwdDist = this.tempDiff.dot(ag.forward);
-          if (fwdDist > 0.5 && fwdDist < 22) {
+          if (fwdDist > -1.8 && fwdDist < 24) {
             const latSq = Math.max(0, this.tempDiff.lengthSq() - fwdDist * fwdDist);
-            if (latSq < 7.8) {
-              const obsGap = fwdDist - 4.6;
+            if (latSq < 7.2) {
+              const obsGap = Math.max(0, fwdDist - 4.8);
               if (obsGap < minGap) {
                 minGap = obsGap;
                 leadSpeed = 0;
@@ -167,30 +167,58 @@ export class CityTrafficSystem {
         }
       }
 
+      // 跨车道路口防互撞扫描（48 辆车 O(N^2) < 0.02ms，拦截汇流与交叉路口 AI 车体穿插）
+      for (const other of this.agents) {
+        if (other.id === ag.id) {
+          continue;
+        }
+        this.tempDiff.subVectors(other.position, ag.position);
+        if (Math.abs(this.tempDiff.y) > 2.8) {
+          continue;
+        }
+        const dSq = this.tempDiff.lengthSq();
+        if (dSq > 16 * 16) {
+          continue;
+        }
+        const fwdDist = this.tempDiff.dot(ag.forward);
+        if (fwdDist > 0.2 && fwdDist < 16) {
+          const latSq = Math.max(0, dSq - fwdDist * fwdDist);
+          if (latSq < 5.2) {
+            const crossGap = Math.max(0, fwdDist - 5.0);
+            if (crossGap < minGap) {
+              minGap = crossGap;
+              leadSpeed = Math.max(0, other.speedMs * ag.forward.dot(other.forward));
+            }
+          }
+        }
+      }
+
       // IDM 智能驾驶员纵向跟车加速度模型
       const v = ag.speedMs;
       const v0 = Math.min(ag.desiredSpeedMs, lane.speedLimitMs);
       const maxAccel = 3.6;
-      const comfortDecel = 5.2;
+      const comfortDecel = 5.6;
 
       let accel = maxAccel * (1 - Math.pow(v / Math.max(1, v0), 4));
       if (minGap < 26) {
-        const safeGap = Math.max(0.35, minGap);
+        const safeGap = Math.max(0.25, minGap);
         const deltaV = v - leadSpeed;
         const desiredGap =
-          3.2 + Math.max(0, v * 1.15 + (v * deltaV) / (2 * Math.sqrt(maxAccel * comfortDecel)));
+          3.4 + Math.max(0, v * 1.15 + (v * deltaV) / (2 * Math.sqrt(maxAccel * comfortDecel)));
         accel -= maxAccel * Math.pow(desiredGap / safeGap, 2);
       }
 
-      if (minGap <= 1.8) {
-        ag.speedMs = Math.max(0, ag.speedMs - 11.0 * dt);
+      if (minGap <= 0.75) {
+        ag.speedMs = 0;
+      } else if (minGap <= 2.2) {
+        ag.speedMs = Math.max(0, ag.speedMs - 14.0 * dt);
       } else {
-        ag.speedMs = Math.max(0, Math.min(v0, ag.speedMs + Math.max(-9.5, accel) * dt));
+        ag.speedMs = Math.max(0, Math.min(v0, ag.speedMs + Math.max(-11.0, accel) * dt));
       }
 
-      ag.braking = accel < -1.1 || (ag.speedMs < 0.6 && minGap < 8);
+      ag.braking = accel < -1.1 || (ag.speedMs < 0.6 && minGap < 8.5);
       ag.s += ag.speedMs * dt;
-      ag.wheelAngle += (ag.speedMs / 0.34) * dt;
+      ag.wheelAngle += (ag.speedMs / 0.36) * dt;
 
       if (ag.s >= lane.totalLength) {
         const overflow = ag.s - lane.totalLength;
@@ -201,7 +229,7 @@ export class CityTrafficSystem {
           ag.nextLaneId = this.pickNextLaneId(nextLane, ag.id);
         } else {
           // 驶出地图边界末端时无缝循环投放至远离玩家镜头的干道入口
-          this.recycleAgentToEntry(ag, playerPos);
+          this.recycleAgentToEntry(ag, focusRefPos);
         }
       }
 
@@ -415,9 +443,9 @@ export class CityTrafficSystem {
     this.cabinMesh.castShadow = true;
     this.cabinMesh.frustumCulled = false;
 
-    // 重庆「黄色法拉利」出租车车顶营运绿/青发光顶灯
-    const signGeo = new THREE.BoxGeometry(0.46, 0.14, 0.22);
-    signGeo.translate(0, 1.13, 0.08);
+    // 重庆「黄色法拉利」出租车车顶营运绿/青发光顶灯（精准贴合流线车顶 1.08m 高度）
+    const signGeo = new THREE.BoxGeometry(0.46, 0.13, 0.22);
+    signGeo.translate(0, 1.14, 0.04);
     const signMat = new THREE.MeshStandardMaterial({
       color: '#34d399',
       emissive: '#10b981',

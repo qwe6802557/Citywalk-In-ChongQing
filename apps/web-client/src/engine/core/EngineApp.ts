@@ -63,6 +63,21 @@ export class EngineApp {
   private smoothedFps = 60;
   private latestOutboundPacket: Uint8Array = new Uint8Array(0);
 
+  // 固定物理帧（60Hz）与高刷渲染帧（90/120/144Hz）间的双缓冲插值状态，消除高刷屏步行与相机微卡顿
+  private readonly prevCharPos = new THREE.Vector3();
+  private readonly currCharPos = new THREE.Vector3();
+  private prevCharYaw = 0;
+  private currCharYaw = 0;
+  private readonly renderCharPos = new THREE.Vector3();
+
+  private readonly prevVehPos = new THREE.Vector3();
+  private readonly currVehPos = new THREE.Vector3();
+  private readonly prevVehQuat = new THREE.Quaternion();
+  private readonly currVehQuat = new THREE.Quaternion();
+  private readonly renderVehPos = new THREE.Vector3();
+  private readonly renderVehQuat = new THREE.Quaternion();
+  private interpolationPrimed = false;
+
   /** 物理仿真固定步长（60Hz），确保上下坡悬挂与跨步计算在不同刷新率屏幕下表现一致 */
   private static readonly FIXED_PHYSICS_DT = 1 / 60;
   /** 允许按 F 键触发开关车门的最大交互距离（米） */
@@ -196,6 +211,7 @@ export class EngineApp {
       facingLandmarkYaw,
       false,
     );
+    this.interpolationPrimed = false;
     this.input.setCameraYaw(vp.yaw);
     const pitch =
       vp.id === 'liziba_pierce'
@@ -327,7 +343,7 @@ export class EngineApp {
       this.jumpToLandmark(jumpIdx);
     }
 
-    // 推进双线轨道列车与山城 AI 车流，并唤醒玩家周围 55m 内的 AI 车辆物理刚体槽位
+    // 推进双线轨道列车与山城 AI 车流，并唤醒玩家周围 65m 内 16 槽位 AI 车辆物理刚体
     this.transit.update(frameDt);
 
     this.physicsAccumulator += frameDt;
@@ -342,11 +358,28 @@ export class EngineApp {
       this.mode === LocomotionMode.Driving,
     );
 
-    this.traffic.update(frameDt, characterState.position, vehicleState.position);
+    if (!this.interpolationPrimed) {
+      this.prevCharPos.copy(characterState.position);
+      this.currCharPos.copy(characterState.position);
+      this.prevCharYaw = characterState.yaw;
+      this.currCharYaw = characterState.yaw;
+      this.prevVehPos.copy(vehicleState.position);
+      this.currVehPos.copy(vehicleState.position);
+      this.prevVehQuat.copy(vehicleState.quaternion);
+      this.currVehQuat.copy(vehicleState.quaternion);
+      this.interpolationPrimed = true;
+    }
+
     const focusForLod =
       this.mode === LocomotionMode.Driving ? vehicleState.position : characterState.position;
+    // 驾驶时主角碰撞体已停用，仅投递载具位置避免原地残留「幽灵障碍」引发 AI 堵车
+    const activeTrafficObstacles =
+      this.mode === LocomotionMode.OnFoot
+        ? [characterState.position, vehicleState.position]
+        : [vehicleState.position];
+    this.traffic.update(frameDt, activeTrafficObstacles, focusForLod);
     this.physics.syncTrafficColliderPool(
-      this.traffic.collectNearbyColliders(focusForLod, 55, 12),
+      this.traffic.collectNearbyColliders(focusForLod, 65, 16),
     );
 
     const distToVehicle = characterState.position.distanceTo(vehicleState.position);
@@ -359,14 +392,21 @@ export class EngineApp {
       if (this.mode === LocomotionMode.Transit) {
         this.activeTransitLineIndex = -1;
         this.mode = LocomotionMode.OnFoot;
+        this.interpolationPrimed = false;
       } else if (canToggleVehicle) {
         const entering = this.mode === LocomotionMode.OnFoot;
         this.mode = entering ? LocomotionMode.Driving : LocomotionMode.OnFoot;
         this.physics.setDrivingMode(entering);
+        this.interpolationPrimed = false;
       }
     }
 
     while (this.physicsAccumulator >= EngineApp.FIXED_PHYSICS_DT) {
+      this.prevCharPos.copy(this.currCharPos);
+      this.prevCharYaw = this.currCharYaw;
+      this.prevVehPos.copy(this.currVehPos);
+      this.prevVehQuat.copy(this.currVehQuat);
+
       characterState = this.physics.updateCharacter(
         EngineApp.FIXED_PHYSICS_DT,
         cmd,
@@ -378,8 +418,40 @@ export class EngineApp {
         this.mode === LocomotionMode.Driving,
       );
       this.physics.step(EngineApp.FIXED_PHYSICS_DT);
+
+      this.currCharPos.copy(characterState.position);
+      this.currCharYaw = characterState.yaw;
+      this.currVehPos.copy(vehicleState.position);
+      this.currVehQuat.copy(vehicleState.quaternion);
       this.physicsAccumulator -= EngineApp.FIXED_PHYSICS_DT;
     }
+
+    if (!this.interpolationPrimed) {
+      this.prevCharPos.copy(characterState.position);
+      this.currCharPos.copy(characterState.position);
+      this.prevCharYaw = characterState.yaw;
+      this.currCharYaw = characterState.yaw;
+      this.prevVehPos.copy(vehicleState.position);
+      this.currVehPos.copy(vehicleState.position);
+      this.prevVehQuat.copy(vehicleState.quaternion);
+      this.currVehQuat.copy(vehicleState.quaternion);
+      this.interpolationPrimed = true;
+    }
+
+    const alpha = THREE.MathUtils.clamp(
+      this.physicsAccumulator / EngineApp.FIXED_PHYSICS_DT,
+      0,
+      1,
+    );
+    this.renderCharPos.lerpVectors(this.prevCharPos, this.currCharPos, alpha);
+    const charYawDelta = Math.atan2(
+      Math.sin(this.currCharYaw - this.prevCharYaw),
+      Math.cos(this.currCharYaw - this.prevCharYaw),
+    );
+    const renderCharYaw = this.prevCharYaw + charYawDelta * alpha;
+
+    this.renderVehPos.lerpVectors(this.prevVehPos, this.currVehPos, alpha);
+    this.renderVehQuat.slerpQuaternions(this.prevVehQuat, this.currVehQuat, alpha);
 
     const isDriving = this.mode === LocomotionMode.Driving;
     const isTransit = this.mode === LocomotionMode.Transit;
@@ -388,13 +460,13 @@ export class EngineApp {
     const activePosition = rideView
       ? rideView.position
       : isDriving
-        ? vehicleState.position
-        : characterState.position;
+        ? this.renderVehPos
+        : this.renderCharPos;
     const activeYaw = rideView
       ? Math.atan2(rideView.forward.x, rideView.forward.z)
       : isDriving
         ? vehicleState.yaw
-        : characterState.yaw;
+        : renderCharYaw;
     const activeSpeedKmh = rideView
       ? rideView.speedKmh
       : isDriving
@@ -402,10 +474,10 @@ export class EngineApp {
         : characterState.speedKmh;
 
     this.recordEcsAndProtocol(
-      characterState.position,
-      characterState.yaw,
+      this.renderCharPos,
+      renderCharYaw,
       characterState.speedKmh,
-      vehicleState.position,
+      this.renderVehPos,
       vehicleState.yaw,
       vehicleState.speedKmh,
       activePosition,
@@ -417,8 +489,8 @@ export class EngineApp {
 
     this.worldScene.syncCharacter({
       dt: frameDt,
-      position: characterState.position,
-      yaw: characterState.yaw,
+      position: this.renderCharPos,
+      yaw: renderCharYaw,
       speedKmh: characterState.speedKmh,
       isGrounded: characterState.isGrounded,
       isJumpingUp: characterState.isJumpingUp,
@@ -427,8 +499,8 @@ export class EngineApp {
     });
     this.worldScene.syncVehicle({
       dt: frameDt,
-      position: vehicleState.position,
-      quaternion: vehicleState.quaternion,
+      position: this.renderVehPos,
+      quaternion: this.renderVehQuat,
       wheels: vehicleState.wheels,
       speedKmh: vehicleState.speedKmh,
       forwardSpeedMs: vehicleState.forwardSpeedMs,

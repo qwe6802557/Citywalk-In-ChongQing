@@ -10,9 +10,10 @@ export class CharacterAnimator {
   private readonly actions = new Map<CharacterAnimState, THREE.AnimationAction>();
   private currentState: CharacterAnimState = 'Idle';
   private airborneTimer = 0;
+  private smoothedSpeedKmh = 0;
 
-  /** 下楼梯坎时抑制单帧悬空误触发跳跃动画的去抖阈值（秒） */
-  private static readonly AIRBORNE_DEBOUNCE_SEC = 0.085;
+  /** 重庆梯坎下坡时抑制短暂悬空误触发跳跃动画的去抖阈值（秒） */
+  private static readonly AIRBORNE_DEBOUNCE_SEC = 0.15;
 
   constructor(modelRoot: THREE.Object3D, clips: THREE.AnimationClip[]) {
     this.mixer = new THREE.AnimationMixer(modelRoot);
@@ -39,7 +40,7 @@ export class CharacterAnimator {
     }
   }
 
-  /** 根据水平移速、冲刺标记与离地状态推进骨骼混合器 */
+  /** 根据平滑水平移速、冲刺标记与离地状态推进骨骼混合器 */
   public update(
     dt: number,
     speedKmh: number,
@@ -53,8 +54,15 @@ export class CharacterAnimator {
       this.airborneTimer += dt;
     }
 
-    const nextState = this.resolveTargetState(
+    // 对移速做低通滤波，避免越过路缘石或地形接缝时的瞬态降速打断步态
+    this.smoothedSpeedKmh = THREE.MathUtils.lerp(
+      this.smoothedSpeedKmh,
       speedKmh,
+      1 - Math.exp(-14 * Math.max(0.001, dt)),
+    );
+
+    const nextState = this.resolveTargetState(
+      this.smoothedSpeedKmh,
       isGrounded,
       isJumpingUp,
       sprinting,
@@ -67,11 +75,11 @@ export class CharacterAnimator {
     if (activeAction) {
       if (this.currentState === 'Walk') {
         activeAction.setEffectiveTimeScale(
-          THREE.MathUtils.clamp(speedKmh / 16.5, 0.72, 1.32),
+          THREE.MathUtils.clamp(this.smoothedSpeedKmh / 10.8, 0.78, 1.38),
         );
       } else if (this.currentState === 'Run') {
         activeAction.setEffectiveTimeScale(
-          THREE.MathUtils.clamp(speedKmh / 28.5, 0.85, 1.28),
+          THREE.MathUtils.clamp(this.smoothedSpeedKmh / 21.5, 0.85, 1.35),
         );
       } else {
         activeAction.setEffectiveTimeScale(1.0);
@@ -102,10 +110,24 @@ export class CharacterAnimator {
     ) {
       return 'Jump';
     }
-    if (speedKmh < 1.1) {
+
+    // 施密特滞回区间：防止起步、停步或切换冲刺临界速度附近产生状态震荡
+    if (this.currentState === 'Idle') {
+      if (speedKmh < 1.15) {
+        return 'Idle';
+      }
+      return sprinting && speedKmh > 7.5 ? 'Run' : 'Walk';
+    }
+
+    if (speedKmh < 0.45) {
       return 'Idle';
     }
-    if (speedKmh > 21.0 || (sprinting && speedKmh > 9.0)) {
+
+    if (this.currentState === 'Run') {
+      return !sprinting && speedKmh < 14.0 ? 'Walk' : 'Run';
+    }
+
+    if (speedKmh > 16.8 || (sprinting && speedKmh > 7.5)) {
       return 'Run';
     }
     return 'Walk';
@@ -118,14 +140,22 @@ export class CharacterAnimator {
       return;
     }
 
-    const fadeDuration = nextState === 'Jump' ? 0.12 : 0.2;
-    nextAction.reset();
+    const isWalkRunSwap =
+      (this.currentState === 'Walk' && nextState === 'Run') ||
+      (this.currentState === 'Run' && nextState === 'Walk');
+    const fadeDuration = nextState === 'Jump' ? 0.12 : isWalkRunSwap ? 0.24 : 0.2;
+
     nextAction.enabled = true;
     nextAction.setEffectiveTimeScale(1.0);
     nextAction.setEffectiveWeight(1.0);
 
+    if (!isWalkRunSwap) {
+      nextAction.reset();
+    }
+
     if (prevAction && prevAction !== nextAction) {
-      nextAction.crossFadeFrom(prevAction, fadeDuration, false);
+      // Walk 与 Run 互切开启相位时间拉伸对齐（warp=true），避免切换冲刺时双腿相位瞬移打架
+      nextAction.crossFadeFrom(prevAction, fadeDuration, isWalkRunSwap);
     }
     nextAction.play();
     this.currentState = nextState;

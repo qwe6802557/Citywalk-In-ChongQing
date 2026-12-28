@@ -52,6 +52,8 @@ export class PhysicsWorld {
 
   private characterVerticalVelocity = 0;
   private characterYaw = 0;
+  private charVelX = 0;
+  private charVelZ = 0;
   private lastCharacterSpeedKmh = 0;
   private lastCharacterGrounded = true;
   private currentSteering = 0;
@@ -61,7 +63,7 @@ export class PhysicsWorld {
   private static readonly GRAVITY_Y = -18.5;
   private static readonly CAPSULE_HALF_HEIGHT = 0.55;
   private static readonly CAPSULE_RADIUS = 0.35;
-  private static readonly TRAFFIC_POOL_SIZE = 12;
+  private static readonly TRAFFIC_POOL_SIZE = 16;
 
   public async initialize(
     characterSpawn: THREE.Vector3,
@@ -72,6 +74,7 @@ export class PhysicsWorld {
     this.world = new RAPIER.World({ x: 0, y: PhysicsWorld.GRAVITY_Y, z: 0 });
     this.characterYaw = initialYaw;
 
+    this.initWorldBoundaryColliders();
     this.initCharacter(characterSpawn);
     this.initVehicle(vehicleSpawn, initialYaw);
     this.initTrafficColliderPool();
@@ -148,7 +151,7 @@ export class PhysicsWorld {
       };
     }
 
-    const moveSpeed = cmd.sprint ? 8.4 : 4.8;
+    const targetSpeed = cmd.sprint ? 7.4 : 3.6;
     const sinYaw = Math.sin(cmd.cameraYaw);
     const cosYaw = Math.cos(cmd.cameraYaw);
 
@@ -156,30 +159,44 @@ export class PhysicsWorld {
     const moveZ = -cosYaw * cmd.forward - sinYaw * cmd.right;
     const moveLen = Math.hypot(moveX, moveZ);
 
-    let vx = 0;
-    let vz = 0;
+    let targetVx = 0;
+    let targetVz = 0;
     if (moveLen > 0.001) {
-      vx = (moveX / moveLen) * moveSpeed;
-      vz = (moveZ / moveLen) * moveSpeed;
-      const targetYaw = Math.atan2(vx, vz);
+      targetVx = (moveX / moveLen) * targetSpeed;
+      targetVz = (moveZ / moveLen) * targetSpeed;
+    }
+
+    // 平滑起停加减速惯性，消除轻点方向键时的生硬跳变
+    const accelRate = moveLen > 0.001 ? 16 : 22;
+    const velAlpha = 1 - Math.exp(-accelRate * dt);
+    this.charVelX = THREE.MathUtils.lerp(this.charVelX, targetVx, velAlpha);
+    this.charVelZ = THREE.MathUtils.lerp(this.charVelZ, targetVz, velAlpha);
+
+    const planarVel = Math.hypot(this.charVelX, this.charVelZ);
+    if (planarVel < 0.04 && moveLen <= 0.001) {
+      this.charVelX = 0;
+      this.charVelZ = 0;
+    } else if (planarVel > 0.12) {
+      const targetYaw = Math.atan2(this.charVelX, this.charVelZ);
       const yawDiff = Math.atan2(
         Math.sin(targetYaw - this.characterYaw),
         Math.cos(targetYaw - this.characterYaw),
       );
-      this.characterYaw += yawDiff * Math.min(1, 14 * dt);
+      this.characterYaw += yawDiff * (1 - Math.exp(-12 * dt));
     }
 
     const wasGrounded = this.characterController.computedGrounded();
     if (wasGrounded) {
-      this.characterVerticalVelocity = cmd.jumpOrHandbrake ? 7.6 : -0.5;
+      // 重庆陡坡下坡需足够向下的贴地吸附速度，避免高速下坡时离地闪烁触发微抖动
+      this.characterVerticalVelocity = cmd.jumpOrHandbrake ? 7.8 : -3.5;
     } else {
       this.characterVerticalVelocity += PhysicsWorld.GRAVITY_Y * dt;
     }
 
     const desiredDelta = {
-      x: vx * dt,
+      x: this.charVelX * dt,
       y: this.characterVerticalVelocity * dt,
-      z: vz * dt,
+      z: this.charVelZ * dt,
     };
 
     this.characterController.computeColliderMovement(
@@ -197,8 +214,13 @@ export class PhysicsWorld {
     };
     this.characterBody.setNextKinematicTranslation(nextPos);
 
-    const horizontalSpeedMs = Math.hypot(applied.x, applied.z) / dt;
-    this.lastCharacterSpeedKmh = horizontalSpeedMs * 3.6;
+    const appliedSpeedMs = Math.hypot(applied.x, applied.z) / dt;
+    // 若撞墙被阻挡则及时清零对应残余期望速度，防止松键后继续蹭墙滑动
+    if (appliedSpeedMs < planarVel * 0.25 && moveLen > 0.001) {
+      this.charVelX *= 0.5;
+      this.charVelZ *= 0.5;
+    }
+    this.lastCharacterSpeedKmh = appliedSpeedMs * 3.6;
     this.lastCharacterGrounded = nowGrounded;
 
     return {
@@ -206,7 +228,7 @@ export class PhysicsWorld {
       yaw: this.characterYaw,
       speedKmh: this.lastCharacterSpeedKmh,
       isGrounded: nowGrounded,
-      isJumpingUp: this.characterVerticalVelocity > 1.0,
+      isJumpingUp: this.characterVerticalVelocity > 1.2,
     };
   }
 
@@ -335,6 +357,8 @@ export class PhysicsWorld {
 
   /** 上车时挂起角色胶囊碰撞并置于车身位置，下车时在左侧车门安全空位恢复角色 */
   public setDrivingMode(enteringVehicle: boolean): void {
+    this.charVelX = 0;
+    this.charVelZ = 0;
     this.lastCharacterSpeedKmh = 0;
     this.lastVehicleBraking = false;
     if (enteringVehicle) {
@@ -345,7 +369,7 @@ export class PhysicsWorld {
     const vPos = this.chassisBody.translation();
     const vRot = this.chassisBody.rotation();
     const quat = new THREE.Quaternion(vRot.x, vRot.y, vRot.z, vRot.w);
-    const exitOffset = new THREE.Vector3(-2.1, 0.7, 0).applyQuaternion(quat);
+    const exitOffset = new THREE.Vector3(2.25, 0.72, 0).applyQuaternion(quat);
 
     const dropPos = {
       x: vPos.x + exitOffset.x,
@@ -367,6 +391,8 @@ export class PhysicsWorld {
   ): void {
     const zeroVec = { x: 0, y: 0, z: 0 };
     this.characterYaw = yaw;
+    this.charVelX = 0;
+    this.charVelZ = 0;
     this.characterVerticalVelocity = 0;
     this.lastCharacterSpeedKmh = 0;
     this.lastCharacterGrounded = true;
@@ -421,6 +447,18 @@ export class PhysicsWorld {
     this.world.free();
   }
 
+  private initWorldBoundaryColliders(): void {
+    // 渝中半岛 ±888m 空气围墙与两江河床托底，防止车辆或角色高速冲出地形边缘或坠入虚空
+    const half = 888;
+    const wallHeight = 260;
+    const wallThickness = 6;
+    this.addStaticBox(new THREE.Vector3(half + 20, wallHeight, wallThickness), new THREE.Vector3(0, 120, -half));
+    this.addStaticBox(new THREE.Vector3(half + 20, wallHeight, wallThickness), new THREE.Vector3(0, 120, half));
+    this.addStaticBox(new THREE.Vector3(wallThickness, wallHeight, half + 20), new THREE.Vector3(-half, 120, 0));
+    this.addStaticBox(new THREE.Vector3(wallThickness, wallHeight, half + 20), new THREE.Vector3(half, 120, 0));
+    this.addStaticBox(new THREE.Vector3(half + 30, 2.0, half + 30), new THREE.Vector3(0, -5.6, 0));
+  }
+
   private initCharacter(spawnPos: THREE.Vector3): void {
     const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(
       spawnPos.x,
@@ -434,11 +472,11 @@ export class PhysicsWorld {
     );
     this.characterCollider = this.world.createCollider(colDesc, this.characterBody);
 
-    this.characterController = this.world.createCharacterController(0.06);
-    this.characterController.enableAutostep(0.42, 0.24, true);
-    this.characterController.enableSnapToGround(0.35);
-    this.characterController.setMaxSlopeClimbAngle((50 * Math.PI) / 180);
-    this.characterController.setMinSlopeSlideAngle((54 * Math.PI) / 180);
+    this.characterController = this.world.createCharacterController(0.05);
+    this.characterController.enableAutostep(0.45, 0.22, true);
+    this.characterController.enableSnapToGround(0.55);
+    this.characterController.setMaxSlopeClimbAngle((52 * Math.PI) / 180);
+    this.characterController.setMinSlopeSlideAngle((56 * Math.PI) / 180);
     this.characterController.setApplyImpulsesToDynamicBodies(true);
   }
 
@@ -451,12 +489,14 @@ export class PhysicsWorld {
       .setTranslation(spawnPos.x, spawnPos.y, spawnPos.z)
       .setRotation({ x: initQuat.x, y: initQuat.y, z: initQuat.z, w: initQuat.w })
       .setLinearDamping(0.18)
-      .setAngularDamping(0.45);
+      .setAngularDamping(0.48)
+      .setCcdEnabled(true);
 
     this.chassisBody = this.world.createRigidBody(chassisDesc);
 
-    const colliderDesc = RAPIER.ColliderDesc.cuboid(0.98, 0.44, 2.15)
-      .setTranslation(0, 0.22, 0)
+    // 精准包裹 Khronos 流线跑车前鼻 (+2.38m) 与车尾 (-2.10m)，配合 CCD 防止高速穿模撞进墙体或 AI 车辆
+    const colliderDesc = RAPIER.ColliderDesc.cuboid(1.04, 0.42, 2.24)
+      .setTranslation(0, 0.02, 0.14)
       .setMass(1380)
       .setFriction(0.6);
     this.chassisCollider = this.world.createCollider(colliderDesc, this.chassisBody);
@@ -488,7 +528,7 @@ export class PhysicsWorld {
     for (let i = 0; i < PhysicsWorld.TRAFFIC_POOL_SIZE; i += 1) {
       const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(0, -500, 0);
       const body = this.world.createRigidBody(bodyDesc);
-      const colDesc = RAPIER.ColliderDesc.cuboid(0.93, 0.56, 2.06).setFriction(0.5);
+      const colDesc = RAPIER.ColliderDesc.cuboid(0.95, 0.56, 2.08).setFriction(0.5);
       const collider = this.world.createCollider(colDesc, body);
       collider.setEnabled(false);
 
