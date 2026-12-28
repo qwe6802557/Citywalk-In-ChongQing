@@ -53,6 +53,9 @@ npm install
 # 启动本地 WebGPU 游戏开发服务器（默认 http://localhost:5180）
 npm run dev
 
+# Windows 一键启动并自动拉起 Chrome WebGPU 观察视窗（同桌面「重庆3D城市一键启动」快捷方式）
+.\start-dev.ps1
+
 # TypeScript 严格类型检查（含零未使用变量门禁）
 npm run typecheck
 
