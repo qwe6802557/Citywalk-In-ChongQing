@@ -27,16 +27,30 @@ export class VehicleLightingRig {
     this.headSpotLeft = this.createHeadSpotLight(chassisGroup, 0.69);
     this.headSpotRight = this.createHeadSpotLight(chassisGroup, -0.69);
 
-    // 江雾暮色体积感车灯半透明光束锥
-    const coneLength = 6.8;
-    const coneGeo = new THREE.ConeGeometry(1.18, coneLength, 18, 1, true);
+    // 江雾暮色体积感车灯半透明光束锥：沿光束轴向做顶点色二次方衰减，在 AdditiveBlending 下自然融于夜雾无硬边
+    const coneLength = 8.4;
+    const coneGeo = new THREE.ConeGeometry(1.38, coneLength, 20, 8, true);
     coneGeo.translate(0, -coneLength * 0.5, 0);
     coneGeo.rotateX(-Math.PI / 2);
 
+    const posAttr = coneGeo.getAttribute('position');
+    const colors = new Float32Array(posAttr.count * 3);
+    for (let i = 0; i < posAttr.count; i += 1) {
+      const z = posAttr.getZ(i);
+      const t = THREE.MathUtils.clamp(z / coneLength, 0, 1);
+      // 紧贴灯罩处平滑起晕、末端呈二次方衰减归零
+      const fade = Math.pow(1 - t, 2.2) * Math.min(1, t * 7.5 + 0.18);
+      colors[i * 3] = fade;
+      colors[i * 3 + 1] = fade * 0.96;
+      colors[i * 3 + 2] = fade * 0.84;
+    }
+    coneGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
     const coneMat = new THREE.MeshBasicMaterial({
-      color: '#fff4d6',
+      color: '#ffffff',
+      vertexColors: true,
       transparent: true,
-      opacity: 0.068,
+      opacity: 0.12,
       depthWrite: false,
       side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending,
@@ -44,8 +58,8 @@ export class VehicleLightingRig {
 
     for (const sideX of [0.69, -0.69]) {
       const cone = new THREE.Mesh(coneGeo, coneMat);
-      cone.position.set(sideX, 0.28, 2.2);
-      cone.rotation.x = 0.045;
+      cone.position.set(sideX, 0.28, 2.22);
+      cone.rotation.x = 0.055;
       cone.renderOrder = 4;
       chassisGroup.add(cone);
       this.beamCones.push(cone);

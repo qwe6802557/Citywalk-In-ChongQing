@@ -1,9 +1,12 @@
 import { init as initRecast, NavMeshQuery, type NavMesh } from '@recast-navigation/core';
-import { threeToSoloNavMesh } from '@recast-navigation/three';
+import {
+  generateTiledNavMesh,
+  mergePositionsAndIndices,
+} from '@recast-navigation/generators';
 import * as THREE from 'three';
 
 /**
- * 面向重庆多层重叠道路、高架匝道与石阶步道的 Recast WASM 三维立体寻路管理器
+ * 面向重庆多层重叠道路、高架匝道与石阶步道的 Recast WASM 分块三维立体寻路管理器
  */
 export class NavMeshManager {
   private initialized = false;
@@ -18,7 +21,7 @@ export class NavMeshManager {
     this.initialized = true;
   }
 
-  /** 从可通行静态网格列表烘焙支持垂直分层的三维导航网格 */
+  /** 提取经 Meshopt 反量化后的世界空间三角网格并分块烘焙大尺度三维导航网格 */
   public buildFromWalkableMeshes(meshes: THREE.Mesh[]): boolean {
     if (!this.initialized || meshes.length === 0) {
       return false;
@@ -26,13 +29,50 @@ export class NavMeshManager {
 
     this.disposeNavMesh();
 
-    const result = threeToSoloNavMesh(meshes, {
-      cs: 0.35,
-      ch: 0.2,
-      walkableSlopeAngle: 48,
-      walkableHeight: 10,
+    const parts: Array<{ positions: Float32Array; indices: Uint32Array }> = [];
+    const tempVec = new THREE.Vector3();
+
+    for (const mesh of meshes) {
+      const posAttr = mesh.geometry.getAttribute('position');
+      if (!posAttr || posAttr.itemSize !== 3) {
+        continue;
+      }
+
+      mesh.updateMatrixWorld(true);
+      const positions = new Float32Array(posAttr.count * 3);
+      // 通过 fromBufferAttribute 触发归一化 Int16 反量化，避免直接读取原始整型数组造成坐标放大 32767 倍
+      for (let i = 0; i < posAttr.count; i += 1) {
+        tempVec.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+        positions[i * 3] = tempVec.x;
+        positions[i * 3 + 1] = tempVec.y;
+        positions[i * 3 + 2] = tempVec.z;
+      }
+
+      let indices: Uint32Array;
+      if (mesh.geometry.index) {
+        indices = new Uint32Array(mesh.geometry.index.array);
+      } else {
+        indices = new Uint32Array(posAttr.count);
+        for (let i = 0; i < posAttr.count; i += 1) {
+          indices[i] = i;
+        }
+      }
+      parts.push({ positions, indices });
+    }
+
+    if (parts.length === 0) {
+      return false;
+    }
+
+    const [mergedPositions, mergedIndices] = mergePositionsAndIndices(parts);
+    const result = generateTiledNavMesh(mergedPositions, mergedIndices, {
+      cs: 1.5,
+      ch: 0.4,
+      tileSize: 64,
+      walkableSlopeAngle: 50,
+      walkableHeight: 5,
       walkableClimb: 2,
-      walkableRadius: 2,
+      walkableRadius: 1,
     });
 
     if (!result.success || !result.navMesh) {

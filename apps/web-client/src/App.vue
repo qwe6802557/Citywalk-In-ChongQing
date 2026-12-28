@@ -89,6 +89,7 @@ onMounted(async () => {
       engineInstance.attachMinimapCanvas(pendingMinimapCanvas);
     }
   } catch (err) {
+    console.error('[Citywalk] 引擎初始化异常:', err);
     bootError.value = err instanceof Error ? err.message : String(err);
   } finally {
     isBooting.value = false;
