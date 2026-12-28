@@ -12,6 +12,8 @@ import {
 import { MinimapRenderer } from '@/engine/minimap/MinimapRenderer';
 import { NavMeshManager } from '@/engine/navigation/NavMeshManager';
 import { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
+import { CityTrafficSystem } from '@/engine/traffic/CityTrafficSystem';
+import { TransitSystem } from '@/engine/traffic/TransitSystem';
 import { ChunkStreamer } from '@/engine/world/ChunkStreamer';
 import { YuzhongWorldScene } from '@/engine/world/YuzhongWorldScene';
 import { InputController } from '@/game/InputController';
@@ -34,6 +36,8 @@ export class EngineApp {
   private readonly physics = new PhysicsWorld();
   private readonly navMesh = new NavMeshManager();
   private readonly minimap = new MinimapRenderer();
+  private readonly transit = new TransitSystem();
+  private readonly traffic = new CityTrafficSystem();
   private readonly chunkStreamer = new ChunkStreamer(256, 1);
   private readonly worldScene = new YuzhongWorldScene();
   private readonly ecs: GameEcsRegistry = createGameEcsRegistry();
@@ -43,6 +47,7 @@ export class EngineApp {
   private assetLoader!: AssetLoader;
 
   private mode: LocomotionMode = LocomotionMode.OnFoot;
+  private activeTransitLineIndex = -1;
   private elevationDatum = 168.0;
   private running = false;
   private rafId = 0;
@@ -100,8 +105,10 @@ export class EngineApp {
       this.physics.initialize(charSpawn, vehSpawn, meta.spawn.yaw),
       this.navMesh.initialize(),
       this.minimap.loadPack(),
+      this.transit.load(this.scene),
     ]);
 
+    this.traffic.initialize(this.scene, this.minimap.getRoads());
     this.worldScene.bindPhysics(this.physics);
     this.navMesh.buildFromWalkableMeshes(this.worldScene.roadColliderMeshes);
 
@@ -147,6 +154,7 @@ export class EngineApp {
       return;
     }
     const vp = viewpoints[index];
+    this.activeTransitLineIndex = -1;
     this.mode = LocomotionMode.OnFoot;
     this.physics.teleportEntities(
       new THREE.Vector3(vp.x, vp.y, vp.z),
@@ -155,7 +163,40 @@ export class EngineApp {
       false,
     );
     this.input.setCameraYaw(vp.yaw);
-    this.input.setCameraPitch(vp.id === 'raffles' || vp.id === 'hongyadong' ? -0.16 : 0.08);
+    const pitch =
+      vp.id === 'liziba_pierce'
+        ? -0.24
+        : vp.id === 'raffles' || vp.id === 'hongyadong'
+          ? -0.16
+          : 0.08;
+    this.input.setCameraPitch(pitch);
+  }
+
+  /** 循环切换重庆轨道交通乘车观景模式（漫游 -> 2号线穿楼单轨 -> 6号线千厮门跨江线 -> 漫游） */
+  public cycleTransitRide(): void {
+    const lineCount = this.transit.getLineCount();
+    if (lineCount === 0) {
+      return;
+    }
+    if (this.mode !== LocomotionMode.Transit) {
+      if (this.mode === LocomotionMode.Driving) {
+        this.physics.setDrivingMode(false);
+      }
+      this.activeTransitLineIndex = 0;
+      this.mode = LocomotionMode.Transit;
+    } else if (this.activeTransitLineIndex + 1 < lineCount) {
+      this.activeTransitLineIndex += 1;
+    } else {
+      this.activeTransitLineIndex = -1;
+      this.mode = LocomotionMode.OnFoot;
+      return;
+    }
+
+    const view = this.transit.getRideView(this.activeTransitLineIndex);
+    if (view) {
+      this.input.setCameraYaw(Math.atan2(-view.forward.x, -view.forward.z) + 0.35);
+      this.input.setCameraPitch(0.14);
+    }
   }
 
   /** 绑定或解绑左下角 GTA 立体小地图 Canvas 元素，由渲染主循环 60/120 FPS 直接驱动 */
@@ -236,10 +277,16 @@ export class EngineApp {
     if (this.input.consumeRadarZoomToggle()) {
       this.toggleRadarZoom();
     }
+    if (this.input.consumeTransitCycle()) {
+      this.cycleTransitRide();
+    }
     const jumpIdx = this.input.consumeLandmarkJumpIndex();
     if (jumpIdx >= 0) {
       this.jumpToLandmark(jumpIdx);
     }
+
+    // 推进双线轨道列车与山城 AI 车流，并唤醒玩家周围 55m 内的 AI 车辆物理刚体槽位
+    this.transit.update(frameDt);
 
     this.physicsAccumulator += frameDt;
     let characterState = this.physics.updateCharacter(
@@ -253,15 +300,28 @@ export class EngineApp {
       this.mode === LocomotionMode.Driving,
     );
 
+    this.traffic.update(frameDt, characterState.position, vehicleState.position);
+    const focusForLod =
+      this.mode === LocomotionMode.Driving ? vehicleState.position : characterState.position;
+    this.physics.syncTrafficColliderPool(
+      this.traffic.collectNearbyColliders(focusForLod, 55, 12),
+    );
+
     const distToVehicle = characterState.position.distanceTo(vehicleState.position);
     const canToggleVehicle =
       this.mode === LocomotionMode.Driving ||
-      distToVehicle <= EngineApp.VEHICLE_INTERACT_RADIUS;
+      (this.mode === LocomotionMode.OnFoot &&
+        distToVehicle <= EngineApp.VEHICLE_INTERACT_RADIUS);
 
-    if (cmd.interactPressed && canToggleVehicle) {
-      const entering = this.mode === LocomotionMode.OnFoot;
-      this.mode = entering ? LocomotionMode.Driving : LocomotionMode.OnFoot;
-      this.physics.setDrivingMode(entering);
+    if (cmd.interactPressed) {
+      if (this.mode === LocomotionMode.Transit) {
+        this.activeTransitLineIndex = -1;
+        this.mode = LocomotionMode.OnFoot;
+      } else if (canToggleVehicle) {
+        const entering = this.mode === LocomotionMode.OnFoot;
+        this.mode = entering ? LocomotionMode.Driving : LocomotionMode.OnFoot;
+        this.physics.setDrivingMode(entering);
+      }
     }
 
     while (this.physicsAccumulator >= EngineApp.FIXED_PHYSICS_DT) {
@@ -280,9 +340,24 @@ export class EngineApp {
     }
 
     const isDriving = this.mode === LocomotionMode.Driving;
-    const activePosition = isDriving ? vehicleState.position : characterState.position;
-    const activeYaw = isDriving ? vehicleState.yaw : characterState.yaw;
-    const activeSpeedKmh = isDriving ? vehicleState.speedKmh : characterState.speedKmh;
+    const isTransit = this.mode === LocomotionMode.Transit;
+    const rideView = isTransit ? this.transit.getRideView(this.activeTransitLineIndex) : null;
+
+    const activePosition = rideView
+      ? rideView.position
+      : isDriving
+        ? vehicleState.position
+        : characterState.position;
+    const activeYaw = rideView
+      ? Math.atan2(rideView.forward.x, rideView.forward.z)
+      : isDriving
+        ? vehicleState.yaw
+        : characterState.yaw;
+    const activeSpeedKmh = rideView
+      ? rideView.speedKmh
+      : isDriving
+        ? vehicleState.speedKmh
+        : characterState.speedKmh;
 
     this.recordEcsAndProtocol(
       characterState.position,
@@ -298,7 +373,11 @@ export class EngineApp {
 
     this.chunkStreamer.updateFocusPosition(activePosition.x, activePosition.z);
 
-    this.worldScene.syncCharacter(characterState.position, characterState.yaw, !isDriving);
+    this.worldScene.syncCharacter(
+      characterState.position,
+      characterState.yaw,
+      this.mode === LocomotionMode.OnFoot,
+    );
     this.worldScene.syncVehicle(
       vehicleState.position,
       vehicleState.quaternion,
@@ -311,9 +390,9 @@ export class EngineApp {
       targetPosition: activePosition,
       yaw: this.input.getCameraYaw(),
       pitch: this.input.getCameraPitch(),
-      isDriving,
+      isDriving: isDriving || isTransit,
       speedKmh: activeSpeedKmh,
-      occluders: this.worldScene.occluders,
+      occluders: isTransit ? [] : this.worldScene.occluders,
     });
 
     this.renderer.render(this.scene, this.cameraController.camera);
@@ -327,12 +406,14 @@ export class EngineApp {
       playerYaw: activeYaw,
       cameraYaw: this.input.getCameraYaw(),
       speedKmh: activeSpeedKmh,
-      isDriving,
+      isDriving: isDriving || isTransit,
       vehicleX: vehicleState.position.x,
       vehicleY: vehicleState.position.y,
       vehicleZ: vehicleState.position.z,
       vehicleYaw: vehicleState.yaw,
       landmarks: this.worldScene.getViewpoints(),
+      trains: this.transit.getRadarTrains(),
+      trafficDots: this.traffic.collectRadarDots(activePosition, 260),
     });
 
     this.hudEmitAccumulator += frameDt;
@@ -365,6 +446,7 @@ export class EngineApp {
         })),
         radarZoomMode: this.minimap.getZoomMode(),
         radarNav: this.minimap.getNavSummary(),
+        transitRideLabel: rideView ? `${rideView.lineName} · ${rideView.statusText}` : '',
       });
     }
   }

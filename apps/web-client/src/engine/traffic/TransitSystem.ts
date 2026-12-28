@@ -1,0 +1,437 @@
+import * as THREE from 'three';
+
+export interface TransitLineSpec {
+  id: string;
+  name: string;
+  kind: 'monorail' | 'metro';
+  color: string;
+  carCount: number;
+  carLength: number;
+  carSpacing: number;
+  cruiseSpeedMs: number;
+  stationStopCoord: [number, number, number] | null;
+  dwellSeconds: number;
+  pts: Array<[number, number, number]>;
+}
+
+interface TransitPackFile {
+  lines: TransitLineSpec[];
+}
+
+/** 供 3D 小地图雷达实时绘制列车编组动向的紧凑快照 */
+export interface RadarTrainSnapshot {
+  id: string;
+  color: string;
+  carriages: Array<{ x: number; y: number; z: number; yaw: number }>;
+}
+
+/** 供 [T] 键轨道观景跟拍相机消费的列车姿态快照 */
+export interface TransitRideView {
+  lineId: string;
+  lineName: string;
+  statusText: string;
+  position: THREE.Vector3;
+  forward: THREE.Vector3;
+  speedKmh: number;
+}
+
+/**
+ * 等弧长参数化三维折线/样条轨迹，确保多节铰接车厢在山城坡道与弯道上间距恒定、零脱轨漂移
+ */
+class ArcLengthTrack3D {
+  public readonly totalLength: number;
+  private readonly points: THREE.Vector3[] = [];
+  private readonly cumLengths: number[] = [0];
+
+  constructor(rawPts: Array<[number, number, number]>) {
+    const curvePts = rawPts.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+    const curve = new THREE.CatmullRomCurve3(curvePts, false, 'catmullrom', 0.25);
+    const sampleCount = Math.max(64, rawPts.length * 4);
+    const sampled = curve.getPoints(sampleCount);
+
+    let acc = 0;
+    for (let i = 0; i < sampled.length; i += 1) {
+      this.points.push(sampled[i]);
+      if (i > 0) {
+        acc += sampled[i].distanceTo(sampled[i - 1]);
+        this.cumLengths.push(acc);
+      }
+    }
+    this.totalLength = acc;
+  }
+
+  /** 查找空间点在轨道上的最近弧长位置 s */
+  public projectCoordToArcLength(coord: [number, number, number]): number {
+    const target = new THREE.Vector3(coord[0], coord[1], coord[2]);
+    let bestS = this.totalLength * 0.5;
+    let bestDist = Infinity;
+    for (let i = 0; i < this.points.length; i += 1) {
+      const d = this.points[i].distanceToSquared(target);
+      if (d < bestDist) {
+        bestDist = d;
+        bestS = this.cumLengths[i];
+      }
+    }
+    return bestS;
+  }
+
+  /** 按精确弧长 s 采样三维轨道点坐标与切向单位向量 */
+  public sampleAt(s: number, outPos: THREE.Vector3, outTangent: THREE.Vector3): void {
+    const clampedS = Math.max(0, Math.min(this.totalLength, s));
+    let low = 0;
+    let high = this.cumLengths.length - 1;
+    while (low < high - 1) {
+      const mid = (low + high) >> 1;
+      if (this.cumLengths[mid] <= clampedS) {
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+
+    const s0 = this.cumLengths[low];
+    const s1 = this.cumLengths[high];
+    const segLen = Math.max(1e-5, s1 - s0);
+    const t = (clampedS - s0) / segLen;
+
+    const p0 = this.points[low];
+    const p1 = this.points[high];
+    outPos.lerpVectors(p0, p1, t);
+    outTangent.subVectors(p1, p0).normalize();
+  }
+}
+
+interface ActiveTrainInstance {
+  spec: TransitLineSpec;
+  track: ArcLengthTrack3D;
+  carMeshes: THREE.Group[];
+  centerS: number;
+  direction: 1 | -1;
+  currentSpeedMs: number;
+  dwellTimer: number;
+  stationArcS: number | null;
+  hasStoppedThisPass: boolean;
+  minCenterS: number;
+  maxCenterS: number;
+}
+
+/**
+ * 重庆立体轨道交通动态列车仿真与渲染系统
+ * 同时驱动：
+ * - 轨道交通 2 号线（4 节跨座式单轨列车：沿嘉陵江高架梁行驶并在 15 层大楼 6F-8F 穿楼站厅内减速停站上下客）
+ * - 轨道交通 6 号线（6 节跨江地铁列车：穿行于千厮门嘉陵江大桥下层 Warren 钢桁架箱梁内部）
+ */
+export class TransitSystem {
+  private readonly trains: ActiveTrainInstance[] = [];
+  private readonly tempPos = new THREE.Vector3();
+  private readonly tempTan = new THREE.Vector3();
+  private readonly tempBogieFront = new THREE.Vector3();
+  private readonly tempBogieRear = new THREE.Vector3();
+  private readonly tempChord = new THREE.Vector3();
+  private readonly tempMatrix = new THREE.Matrix4();
+  private readonly upAxis = new THREE.Vector3(0, 1, 0);
+
+  public async load(scene: THREE.Scene, url = '/chunks/yuzhong_0_0.transit.json'): Promise<void> {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`加载重庆轨道交通样条数据失败: HTTP ${res.status}`);
+    }
+    const pack = (await res.json()) as TransitPackFile;
+
+    for (const spec of pack.lines) {
+      if (spec.pts.length < 2) {
+        continue;
+      }
+      const track = new ArcLengthTrack3D(spec.pts);
+      const halfTrainSpan = ((spec.carCount - 1) * spec.carSpacing) * 0.5 + spec.carLength * 0.5 + 2.0;
+      const minCenterS = Math.min(track.totalLength * 0.45, halfTrainSpan);
+      const maxCenterS = Math.max(minCenterS + 10, track.totalLength - halfTrainSpan);
+
+      const stationArcS = spec.stationStopCoord
+        ? track.projectCoordToArcLength(spec.stationStopCoord)
+        : null;
+
+      const carMeshes: THREE.Group[] = [];
+      for (let c = 0; c < spec.carCount; c += 1) {
+        const isEndCab = c === 0 || c === spec.carCount - 1;
+        const carGroup = this.buildCarriageMesh(spec, isEndCab, c === 0);
+        scene.add(carGroup);
+        carMeshes.push(carGroup);
+      }
+
+      // 2 号线初始从西侧崖壁向穿楼站厅驶近，以便玩家开局前往观景台即可目睹穿楼进站全过程
+      const initialS =
+        stationArcS !== null
+          ? Math.max(minCenterS + 15, stationArcS - 135)
+          : (minCenterS + maxCenterS) * 0.5;
+
+      const instance: ActiveTrainInstance = {
+        spec,
+        track,
+        carMeshes,
+        centerS: initialS,
+        direction: 1,
+        currentSpeedMs: spec.cruiseSpeedMs * 0.85,
+        dwellTimer: 0,
+        stationArcS,
+        hasStoppedThisPass: false,
+        minCenterS,
+        maxCenterS,
+      };
+
+      this.trains.push(instance);
+      this.syncTrainCarriageTransforms(instance);
+    }
+  }
+
+  public update(dt: number): void {
+    for (const tr of this.trains) {
+      if (tr.dwellTimer > 0) {
+        tr.dwellTimer = Math.max(0, tr.dwellTimer - dt);
+        tr.currentSpeedMs = 0;
+        continue;
+      }
+
+      const vmax = tr.spec.cruiseSpeedMs;
+      const accel = 3.2;
+      const decel = 3.6;
+
+      const distToEnd =
+        tr.direction === 1
+          ? tr.maxCenterS - tr.centerS
+          : tr.centerS - tr.minCenterS;
+
+      let targetSpeed = vmax;
+
+      // 接近两端山体隧道终点时平顺减速折返
+      const endBrakeLimit = Math.sqrt(Math.max(0, 2 * decel * Math.max(0, distToEnd)));
+      targetSpeed = Math.min(targetSpeed, endBrakeLimit);
+
+      // 2 号线接近 6F-8F 穿楼站厅中心时精准制动停靠站台
+      if (tr.stationArcS !== null && !tr.hasStoppedThisPass) {
+        const signedDistToStation = (tr.stationArcS - tr.centerS) * tr.direction;
+        if (signedDistToStation > -1.5 && signedDistToStation < 95) {
+          if (signedDistToStation <= 0.65) {
+            tr.centerS = tr.stationArcS;
+            tr.currentSpeedMs = 0;
+            tr.dwellTimer = tr.spec.dwellSeconds;
+            tr.hasStoppedThisPass = true;
+            this.syncTrainCarriageTransforms(tr);
+            continue;
+          }
+          const stationBrakeLimit = Math.max(1.4, Math.sqrt(2 * decel * signedDistToStation));
+          targetSpeed = Math.min(targetSpeed, stationBrakeLimit);
+        }
+      }
+
+      if (tr.currentSpeedMs < targetSpeed) {
+        tr.currentSpeedMs = Math.min(targetSpeed, tr.currentSpeedMs + accel * dt);
+      } else {
+        tr.currentSpeedMs = Math.max(targetSpeed, tr.currentSpeedMs - decel * dt);
+      }
+
+      tr.centerS += tr.direction * tr.currentSpeedMs * dt;
+
+      if (tr.direction === 1 && tr.centerS >= tr.maxCenterS - 0.3) {
+        tr.centerS = tr.maxCenterS;
+        tr.direction = -1;
+        tr.currentSpeedMs = 0;
+        tr.dwellTimer = 1.8;
+        tr.hasStoppedThisPass = false;
+      } else if (tr.direction === -1 && tr.centerS <= tr.minCenterS + 0.3) {
+        tr.centerS = tr.minCenterS;
+        tr.direction = 1;
+        tr.currentSpeedMs = 0;
+        tr.dwellTimer = 1.8;
+        tr.hasStoppedThisPass = false;
+      }
+
+      this.syncTrainCarriageTransforms(tr);
+    }
+  }
+
+  public getLineCount(): number {
+    return this.trains.length;
+  }
+
+  /** 获取指定轨道列车的实时观景跟拍锚点与车厢行驶状态 */
+  public getRideView(lineIndex: number): TransitRideView | null {
+    if (lineIndex < 0 || lineIndex >= this.trains.length) {
+      return null;
+    }
+    const tr = this.trains[lineIndex];
+    const leadIndex = tr.direction === 1 ? tr.carMeshes.length - 1 : 0;
+    const leadMesh = tr.carMeshes[leadIndex];
+
+    const forward = new THREE.Vector3(0, 0, tr.direction).applyQuaternion(leadMesh.quaternion).normalize();
+    const statusText =
+      tr.dwellTimer > 0 && tr.stationArcS !== null && Math.abs(tr.centerS - tr.stationArcS) < 2
+        ? '穿楼站厅停靠上下客中'
+        : tr.dwellTimer > 0
+          ? '隧道折返待发中'
+          : '区间全速运行中';
+
+    return {
+      lineId: tr.spec.id,
+      lineName: tr.spec.name,
+      statusText,
+      position: leadMesh.position.clone().add(new THREE.Vector3(0, 1.8, 0)),
+      forward,
+      speedKmh: tr.currentSpeedMs * 3.6,
+    };
+  }
+
+  /** 导出所有在线列车各节车厢位置供左下角 GTA 3D 雷达实时绘制编组光标 */
+  public getRadarTrains(): RadarTrainSnapshot[] {
+    return this.trains.map((tr) => ({
+      id: tr.spec.id,
+      color: tr.spec.color,
+      carriages: tr.carMeshes.map((m) => {
+        const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(m.quaternion);
+        return {
+          x: m.position.x,
+          y: m.position.y,
+          z: m.position.z,
+          yaw: Math.atan2(fwd.x, fwd.z),
+        };
+      }),
+    }));
+  }
+
+  /** 利用前后转向架跨距双点采样精确解算每节车厢在三维弯道与坡道上的六自由度姿态 */
+  private syncTrainCarriageTransforms(tr: ActiveTrainInstance): void {
+    const count = tr.carMeshes.length;
+    const spacing = tr.spec.carSpacing;
+    const bogieHalfBase = tr.spec.carLength * 0.34;
+    const halfSpan = ((count - 1) * spacing) * 0.5;
+
+    for (let i = 0; i < count; i += 1) {
+      const carS = tr.centerS - halfSpan + i * spacing;
+      tr.track.sampleAt(carS - bogieHalfBase, this.tempBogieRear, this.tempTan);
+      tr.track.sampleAt(carS + bogieHalfBase, this.tempBogieFront, this.tempTan);
+
+      this.tempPos.addVectors(this.tempBogieRear, this.tempBogieFront).multiplyScalar(0.5);
+      this.tempChord.subVectors(this.tempBogieFront, this.tempBogieRear).normalize();
+
+      const carObj = tr.carMeshes[i];
+      carObj.position.copy(this.tempPos);
+
+      this.tempMatrix.lookAt(
+        this.tempBogieRear,
+        this.tempBogieFront,
+        this.upAxis,
+      );
+      // lookAt 默认令局部 -Z 朝向目标，旋转 180° 使车厢局部 +Z 与轨道正向严格一致
+      carObj.quaternion.setFromRotationMatrix(this.tempMatrix);
+      carObj.rotateY(Math.PI);
+    }
+  }
+
+  private buildCarriageMesh(
+    spec: TransitLineSpec,
+    isEndCab: boolean,
+    isTailEnd: boolean,
+  ): THREE.Group {
+    const group = new THREE.Group();
+    const isMonorail = spec.kind === 'monorail';
+    const len = spec.carLength;
+    const width = isMonorail ? 2.92 : 3.02;
+    const bodyH = isMonorail ? 2.65 : 2.95;
+    const bodyCenterY = isMonorail ? 1.52 : 1.65;
+
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: isMonorail ? '#e5ecf2' : '#f8fafc',
+      roughness: 0.26,
+      metalness: 0.38,
+    });
+    const stripeMat = new THREE.MeshStandardMaterial({
+      color: spec.color,
+      roughness: 0.32,
+      metalness: 0.22,
+    });
+    const darkSkirtMat = new THREE.MeshStandardMaterial({
+      color: '#1e293b',
+      roughness: 0.65,
+      metalness: 0.35,
+    });
+    const windowGlowMat = new THREE.MeshStandardMaterial({
+      color: '#fff1c2',
+      emissive: '#ffc966',
+      emissiveIntensity: 1.85,
+      roughness: 0.2,
+    });
+    const headLightMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      emissive: isTailEnd ? '#ef4444' : '#e0f2fe',
+      emissiveIntensity: 2.6,
+      roughness: 0.15,
+    });
+
+    // 车厢主壳体
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(width, bodyH, len), bodyMat);
+    hull.position.y = bodyCenterY;
+    hull.castShadow = true;
+    hull.receiveShadow = true;
+    group.add(hull);
+
+    // 线路标志性彩色腰线与车顶空调流线罩
+    const waist = new THREE.Mesh(new THREE.BoxGeometry(width + 0.05, 0.42, len + 0.02), stripeMat);
+    waist.position.y = bodyCenterY - 0.38;
+    group.add(waist);
+
+    const roofPod = new THREE.Mesh(new THREE.BoxGeometry(width * 0.68, 0.26, len * 0.76), stripeMat);
+    roofPod.position.y = bodyCenterY + bodyH * 0.5 + 0.13;
+    group.add(roofPod);
+
+    // 车厢两侧暖光乘客车窗阵列
+    const winCount = 5;
+    const winSpan = (len - 2.2) / winCount;
+    for (let w = 0; w < winCount; w += 1) {
+      const wz = -((len - 2.2) * 0.5) + (w + 0.5) * winSpan;
+      const winBand = new THREE.Mesh(
+        new THREE.BoxGeometry(width + 0.06, 0.92, winSpan * 0.74),
+        windowGlowMat,
+      );
+      winBand.position.set(0, bodyCenterY + 0.36, wz);
+      group.add(winBand);
+    }
+
+    // 2 号线跨座式单轨专属：抱轨转向架左右下垂裙板（精确包裹 0.88m 宽混凝土轨道梁两侧）
+    if (isMonorail) {
+      for (const side of [-1, 1]) {
+        const skirt = new THREE.Mesh(
+          new THREE.BoxGeometry(0.46, 1.18, len * 0.94),
+          darkSkirtMat,
+        );
+        skirt.position.set(side * 0.98, -0.22, 0);
+        group.add(skirt);
+      }
+    } else {
+      const bogieUnder = new THREE.Mesh(
+        new THREE.BoxGeometry(width * 0.82, 0.36, len * 0.88),
+        darkSkirtMat,
+      );
+      bogieUnder.position.y = 0.18;
+      group.add(bogieUnder);
+    }
+
+    // 首尾驾驶室风挡与端面车灯
+    if (isEndCab) {
+      const noseSign = isTailEnd ? -1 : 1;
+      const windshield = new THREE.Mesh(
+        new THREE.BoxGeometry(width * 0.84, 0.95, 0.14),
+        darkSkirtMat,
+      );
+      windshield.position.set(0, bodyCenterY + 0.42, noseSign * (len * 0.5 + 0.03));
+      group.add(windshield);
+
+      for (const lx of [-0.88, 0.88]) {
+        const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.2, 0.12), headLightMat);
+        lamp.position.set(lx, bodyCenterY - 0.55, noseSign * (len * 0.5 + 0.04));
+        group.add(lamp);
+      }
+    }
+
+    return group;
+  }
+}

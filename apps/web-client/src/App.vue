@@ -30,6 +30,7 @@ const hudSnapshot = shallowRef<HudSnapshot>({
     distanceMeters: 0,
     deltaElevationMeters: 0,
   },
+  transitRideLabel: '',
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
@@ -38,6 +39,10 @@ let pendingMinimapCanvas: HTMLCanvasElement | null = null;
 
 function handleToggleLighting(): void {
   engineInstance?.toggleLightingPreset();
+}
+
+function handleCycleTransit(): void {
+  engineInstance?.cycleTransitRide();
 }
 
 function handleJumpLandmark(index: number): void {
@@ -103,6 +108,7 @@ onBeforeUnmount(() => {
       v-else
       :snapshot="hudSnapshot"
       @toggle-lighting="handleToggleLighting"
+      @cycle-transit="handleCycleTransit"
       @jump-landmark="handleJumpLandmark"
       @route-landmark="handleRouteLandmark"
       @minimap-canvas-ready="handleMinimapCanvasReady"

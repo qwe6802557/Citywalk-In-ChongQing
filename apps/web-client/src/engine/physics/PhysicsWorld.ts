@@ -1,6 +1,7 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import type { PlayerInputCommand } from '@chongqing/protocol';
+import type { TrafficColliderPose } from '@/engine/traffic/CityTrafficSystem';
 
 /** 单个车轮同步至渲染层的世界空间姿态参数 */
 export interface WheelVisualState {
@@ -24,6 +25,10 @@ export class PhysicsWorld {
   private chassisBody!: RAPIER.RigidBody;
   private chassisCollider!: RAPIER.Collider;
 
+  private readonly trafficBodies: RAPIER.RigidBody[] = [];
+  private readonly trafficColliders: RAPIER.Collider[] = [];
+  private readonly trafficColliderHandles = new Set<number>();
+
   private characterVerticalVelocity = 0;
   private characterYaw = 0;
   private currentSteering = 0;
@@ -32,6 +37,7 @@ export class PhysicsWorld {
   private static readonly GRAVITY_Y = -18.5;
   private static readonly CAPSULE_HALF_HEIGHT = 0.55;
   private static readonly CAPSULE_RADIUS = 0.35;
+  private static readonly TRAFFIC_POOL_SIZE = 12;
 
   public async initialize(
     characterSpawn: THREE.Vector3,
@@ -44,6 +50,7 @@ export class PhysicsWorld {
 
     this.initCharacter(characterSpawn);
     this.initVehicle(vehicleSpawn, initialYaw);
+    this.initTrafficColliderPool();
   }
 
   /** 将静态盒体注册为环境刚体碰撞器 */
@@ -244,7 +251,10 @@ export class PhysicsWorld {
       dt,
       undefined,
       undefined,
-      (collider) => collider.handle !== this.chassisCollider.handle && collider.handle !== this.characterCollider.handle,
+      (collider) =>
+        collider.handle !== this.chassisCollider.handle &&
+        collider.handle !== this.characterCollider.handle &&
+        !this.trafficColliderHandles.has(collider.handle),
     );
 
     const tr = this.chassisBody.translation();
@@ -328,6 +338,31 @@ export class PhysicsWorld {
     this.chassisBody.setAngvel(zeroVec, true);
   }
 
+  /**
+   * 物理分级唤醒（Physics LOD）：仅将玩家周边最近的 AI 车辆绑定至预分配的运动学刚体槽位，
+   * 实现零动态内存分配的真实撞车与行人阻挡物理反馈，远处 AI 车辆保持 0 物理开销
+   */
+  public syncTrafficColliderPool(poses: TrafficColliderPose[]): void {
+    for (let i = 0; i < PhysicsWorld.TRAFFIC_POOL_SIZE; i += 1) {
+      const body = this.trafficBodies[i];
+      const col = this.trafficColliders[i];
+      if (i < poses.length) {
+        const p = poses[i];
+        if (!col.isEnabled()) {
+          col.setEnabled(true);
+          body.setTranslation({ x: p.x, y: p.y, z: p.z }, false);
+          body.setRotation({ x: p.qx, y: p.qy, z: p.qz, w: p.qw }, false);
+        } else {
+          body.setNextKinematicTranslation({ x: p.x, y: p.y, z: p.z });
+          body.setNextKinematicRotation({ x: p.qx, y: p.qy, z: p.qz, w: p.qw });
+        }
+      } else if (col.isEnabled()) {
+        col.setEnabled(false);
+        body.setTranslation({ x: 0, y: -500, z: 0 }, false);
+      }
+    }
+  }
+
   public step(dt: number): void {
     this.world.timestep = dt;
     this.world.step();
@@ -400,5 +435,19 @@ export class PhysicsWorld {
       this.vehicleController.setWheelFrictionSlip(index, 2.8);
       this.vehicleController.setWheelSideFrictionStiffness(index, 1.9);
     });
+  }
+
+  private initTrafficColliderPool(): void {
+    for (let i = 0; i < PhysicsWorld.TRAFFIC_POOL_SIZE; i += 1) {
+      const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(0, -500, 0);
+      const body = this.world.createRigidBody(bodyDesc);
+      const colDesc = RAPIER.ColliderDesc.cuboid(0.93, 0.56, 2.06).setFriction(0.5);
+      const collider = this.world.createCollider(colDesc, body);
+      collider.setEnabled(false);
+
+      this.trafficBodies.push(body);
+      this.trafficColliders.push(collider);
+      this.trafficColliderHandles.add(collider.handle);
+    }
   }
 }

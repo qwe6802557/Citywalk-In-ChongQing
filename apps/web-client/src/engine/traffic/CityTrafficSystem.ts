@@ -1,0 +1,601 @@
+import * as THREE from 'three';
+import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+
+interface DirectedLane {
+  id: number;
+  points: THREE.Vector3[];
+  cumLengths: number[];
+  totalLength: number;
+  speedLimitMs: number;
+  nextLanes: number[];
+}
+
+interface AiVehicleAgent {
+  id: number;
+  isTaxi: boolean;
+  laneId: number;
+  nextLaneId: number;
+  s: number;
+  speedMs: number;
+  desiredSpeedMs: number;
+  wheelAngle: number;
+  braking: boolean;
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+  forward: THREE.Vector3;
+}
+
+/** 投递给 Rapier3D 物理分级唤醒池的近距 AI 车辆刚体姿态契约 */
+export interface TrafficColliderPose {
+  x: number;
+  y: number;
+  z: number;
+  qx: number;
+  qy: number;
+  qz: number;
+  qw: number;
+}
+
+/** 投递给 3D 小地图雷达的近距动态车流光点契约 */
+export interface RadarTrafficDot {
+  x: number;
+  y: number;
+  z: number;
+  isTaxi: boolean;
+}
+
+/**
+ * 山城立体路网 AI 车流仿真与 InstancedMesh 高性能合批渲染系统
+ * - 严格锁定于真实 OSM 三维主次干道与跨江大桥几何表面（靠右车道偏移 + 坡度实时俯仰对齐，零悬空脱轨）
+ * - 60% 重庆标志性「黄色法拉利」出租车（带发光营运顶灯）+ 40% 现代都市轿车/SUV
+ * - 内置 IDM 纵向跟车防追尾与玩家动态避让制动，配合 5 次 Draw Call 合批渲染 48 辆四轮旋转动态车流
+ */
+export class CityTrafficSystem {
+  private readonly lanes: DirectedLane[] = [];
+  private readonly entryLaneIds: number[] = [];
+  private readonly agents: AiVehicleAgent[] = [];
+
+  private hullMesh!: THREE.InstancedMesh;
+  private cabinMesh!: THREE.InstancedMesh;
+  private taxiSignMesh!: THREE.InstancedMesh;
+  private wheelMesh!: THREE.InstancedMesh;
+  private headLightMesh!: THREE.InstancedMesh;
+  private tailLightMesh!: THREE.InstancedMesh;
+
+  private readonly dummyMatrix = new THREE.Matrix4();
+  private readonly dummyPos = new THREE.Vector3();
+  private readonly dummyScale = new THREE.Vector3(1, 1, 1);
+  private readonly zeroScale = new THREE.Vector3(0, 0, 0);
+  private readonly wheelSpinQuat = new THREE.Quaternion();
+  private readonly wheelWorldQuat = new THREE.Quaternion();
+  private readonly lookMat = new THREE.Matrix4();
+  private readonly targetQuat = new THREE.Quaternion();
+  private readonly upVec = new THREE.Vector3(0, 1, 0);
+  private readonly tempA = new THREE.Vector3();
+  private readonly tempB = new THREE.Vector3();
+  private readonly tempDiff = new THREE.Vector3();
+  private readonly colorBrakeOn = new THREE.Color('#ff2a2a');
+  private readonly colorBrakeDim = new THREE.Color('#7f1d1d');
+
+  private static readonly VEHICLE_COUNT = 48;
+  private static readonly LANE_RIGHT_OFFSET = 2.05;
+  private static readonly WHEEL_OFFSETS: ReadonlyArray<[number, number, number]> = [
+    [-0.86, 0.34, 1.28],
+    [0.86, 0.34, 1.28],
+    [-0.86, 0.34, -1.26],
+    [0.86, 0.34, -1.26],
+  ];
+
+  public initialize(scene: THREE.Scene, roads: RadarRoadSegment[]): void {
+    this.buildDirectedLaneGraph(roads);
+    this.createInstancedBatches(scene);
+    this.spawnVehicles();
+    this.updateInstancedBuffers();
+  }
+
+  public update(
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerVehiclePos: THREE.Vector3,
+  ): void {
+    if (this.agents.length === 0) {
+      return;
+    }
+
+    // 按当前所在车道分组排序，实现 O(1) 前车车距检测
+    const laneOccupancy = new Map<number, AiVehicleAgent[]>();
+    for (const ag of this.agents) {
+      const list = laneOccupancy.get(ag.laneId);
+      if (list) {
+        list.push(ag);
+      } else {
+        laneOccupancy.set(ag.laneId, [ag]);
+      }
+    }
+    for (const list of laneOccupancy.values()) {
+      list.sort((a, b) => a.s - b.s);
+    }
+
+    const orientLerp = 1 - Math.exp(-11 * dt);
+
+    for (const ag of this.agents) {
+      const lane = this.lanes[ag.laneId];
+      const sameLaneList = laneOccupancy.get(ag.laneId) ?? [];
+      const myIdx = sameLaneList.indexOf(ag);
+
+      let minGap = Infinity;
+      let leadSpeed = ag.desiredSpeedMs;
+
+      // 检测同车道前车净距
+      if (myIdx >= 0 && myIdx < sameLaneList.length - 1) {
+        const ahead = sameLaneList[myIdx + 1];
+        minGap = ahead.s - ag.s - 4.8;
+        leadSpeed = ahead.speedMs;
+      } else if (ag.nextLaneId >= 0) {
+        // 接近路口末端时提前探测下一连接车道尾部车辆，防止路口重叠
+        const remainOnCurrent = lane.totalLength - ag.s;
+        if (remainOnCurrent < 20) {
+          const nextList = laneOccupancy.get(ag.nextLaneId);
+          if (nextList && nextList.length > 0) {
+            const firstNext = nextList[0];
+            minGap = remainOnCurrent + firstNext.s - 4.8;
+            leadSpeed = firstNext.speedMs;
+          }
+        }
+      }
+
+      // 检测前方车道锥形域内的玩家角色或玩家越野车，礼让减速制动
+      for (const obstacle of [playerPos, playerVehiclePos]) {
+        this.tempDiff.subVectors(obstacle, ag.position);
+        if (Math.abs(this.tempDiff.y) < 3.6) {
+          const fwdDist = this.tempDiff.dot(ag.forward);
+          if (fwdDist > 0.5 && fwdDist < 22) {
+            const latSq = Math.max(0, this.tempDiff.lengthSq() - fwdDist * fwdDist);
+            if (latSq < 7.8) {
+              const obsGap = fwdDist - 4.6;
+              if (obsGap < minGap) {
+                minGap = obsGap;
+                leadSpeed = 0;
+              }
+            }
+          }
+        }
+      }
+
+      // IDM 智能驾驶员纵向跟车加速度模型
+      const v = ag.speedMs;
+      const v0 = Math.min(ag.desiredSpeedMs, lane.speedLimitMs);
+      const maxAccel = 3.6;
+      const comfortDecel = 5.2;
+
+      let accel = maxAccel * (1 - Math.pow(v / Math.max(1, v0), 4));
+      if (minGap < 26) {
+        const safeGap = Math.max(0.35, minGap);
+        const deltaV = v - leadSpeed;
+        const desiredGap =
+          3.2 + Math.max(0, v * 1.15 + (v * deltaV) / (2 * Math.sqrt(maxAccel * comfortDecel)));
+        accel -= maxAccel * Math.pow(desiredGap / safeGap, 2);
+      }
+
+      if (minGap <= 1.8) {
+        ag.speedMs = Math.max(0, ag.speedMs - 11.0 * dt);
+      } else {
+        ag.speedMs = Math.max(0, Math.min(v0, ag.speedMs + Math.max(-9.5, accel) * dt));
+      }
+
+      ag.braking = accel < -1.1 || (ag.speedMs < 0.6 && minGap < 8);
+      ag.s += ag.speedMs * dt;
+      ag.wheelAngle += (ag.speedMs / 0.34) * dt;
+
+      if (ag.s >= lane.totalLength) {
+        const overflow = ag.s - lane.totalLength;
+        if (ag.nextLaneId >= 0) {
+          ag.laneId = ag.nextLaneId;
+          const nextLane = this.lanes[ag.laneId];
+          ag.s = Math.min(nextLane.totalLength * 0.5, overflow);
+          ag.nextLaneId = this.pickNextLaneId(nextLane, ag.id);
+        } else {
+          // 驶出地图边界末端时无缝循环投放至远离玩家镜头的干道入口
+          this.recycleAgentToEntry(ag, playerPos);
+        }
+      }
+
+      this.sampleLanePose(this.lanes[ag.laneId], ag.s, this.tempA, this.tempB);
+      ag.position.copy(this.tempA);
+      ag.forward.copy(this.tempB);
+
+      this.lookMat.lookAt(
+        this.tempA,
+        this.tempDiff.copy(this.tempA).sub(this.tempB),
+        this.upVec,
+      );
+      this.targetQuat.setFromRotationMatrix(this.lookMat);
+      ag.quaternion.slerp(this.targetQuat, orientLerp);
+    }
+
+    this.updateInstancedBuffers();
+  }
+
+  /** 筛选玩家周边半径内最近的 AI 车辆，供 Rapier3D 物理分级唤醒池绑定实体碰撞体 */
+  public collectNearbyColliders(
+    focusPos: THREE.Vector3,
+    activationRadiusMeters: number,
+    maxCount: number,
+  ): TrafficColliderPose[] {
+    const rSq = activationRadiusMeters * activationRadiusMeters;
+    const candidates: Array<{ distSq: number; agent: AiVehicleAgent }> = [];
+
+    for (const ag of this.agents) {
+      const dSq = ag.position.distanceToSquared(focusPos);
+      if (dSq <= rSq) {
+        candidates.push({ distSq: dSq, agent: ag });
+      }
+    }
+
+    candidates.sort((a, b) => a.distSq - b.distSq);
+    const limit = Math.min(maxCount, candidates.length);
+    const out: TrafficColliderPose[] = [];
+
+    for (let i = 0; i < limit; i += 1) {
+      const ag = candidates[i].agent;
+      out.push({
+        x: ag.position.x,
+        y: ag.position.y + 0.58,
+        z: ag.position.z,
+        qx: ag.quaternion.x,
+        qy: ag.quaternion.y,
+        qz: ag.quaternion.z,
+        qw: ag.quaternion.w,
+      });
+    }
+    return out;
+  }
+
+  /** 收集玩家周边车流点位供左下角 GTA 3D 雷达实时呈现道路车流态势 */
+  public collectRadarDots(focusPos: THREE.Vector3, radiusMeters = 240): RadarTrafficDot[] {
+    const rSq = radiusMeters * radiusMeters;
+    const dots: RadarTrafficDot[] = [];
+    for (const ag of this.agents) {
+      if (ag.position.distanceToSquared(focusPos) <= rSq) {
+        dots.push({
+          x: ag.position.x,
+          y: ag.position.y,
+          z: ag.position.z,
+          isTaxi: ag.isTaxi,
+        });
+      }
+    }
+    return dots;
+  }
+
+  private buildDirectedLaneGraph(roads: RadarRoadSegment[]): void {
+    const drivableRoads = roads.filter((r) => r.tier === 0 || r.tier === 1);
+
+    interface RawChain {
+      pts: THREE.Vector3[];
+      speedLimitMs: number;
+    }
+    const rawChains: RawChain[] = [];
+
+    for (const rd of drivableRoads) {
+      if (rd.pts.length < 2) {
+        continue;
+      }
+      const speedMs = rd.bridge ? 17.5 : rd.tier === 0 ? 15.2 : 12.4;
+      const basePts = rd.pts.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+
+      // 千厮门大桥与立交匝道为单向分幅桥面，地面双向干道按靠右行驶规则自动偏移 ±2.05m 生成上下行双车道
+      if (rd.bridge && rd.name.includes('千厮门')) {
+        rawChains.push({ pts: basePts, speedLimitMs: speedMs });
+      } else {
+        rawChains.push({
+          pts: this.offsetPolylineRight(basePts, CityTrafficSystem.LANE_RIGHT_OFFSET),
+          speedLimitMs: speedMs,
+        });
+        const revPts = [...basePts].reverse();
+        rawChains.push({
+          pts: this.offsetPolylineRight(revPts, CityTrafficSystem.LANE_RIGHT_OFFSET),
+          speedLimitMs: speedMs,
+        });
+      }
+    }
+
+    for (const ch of rawChains) {
+      const cum: number[] = [0];
+      let acc = 0;
+      for (let i = 1; i < ch.pts.length; i += 1) {
+        acc += ch.pts[i].distanceTo(ch.pts[i - 1]);
+        cum.push(acc);
+      }
+      if (acc < 22) {
+        continue;
+      }
+      this.lanes.push({
+        id: this.lanes.length,
+        points: ch.pts,
+        cumLengths: cum,
+        totalLength: acc,
+        speedLimitMs: ch.speedLimitMs,
+        nextLanes: [],
+      });
+    }
+
+    // 连接三维空间相邻且转向角顺畅（避免 180° 原地掉头折返）的上下游车道
+    for (const laneA of this.lanes) {
+      const endPt = laneA.points[laneA.points.length - 1];
+      const prevPt = laneA.points[laneA.points.length - 2];
+      const dirA = new THREE.Vector3().subVectors(endPt, prevPt).normalize();
+
+      for (const laneB of this.lanes) {
+        if (laneA.id === laneB.id) {
+          continue;
+        }
+        const startPt = laneB.points[0];
+        const planarDist = Math.hypot(endPt.x - startPt.x, endPt.z - startPt.z);
+        const vertDist = Math.abs(endPt.y - startPt.y);
+        if (planarDist <= 9.5 && vertDist <= 3.8) {
+          const dirB = new THREE.Vector3().subVectors(laneB.points[1], startPt).normalize();
+          if (dirA.dot(dirB) > -0.35) {
+            laneA.nextLanes.push(laneB.id);
+          }
+        }
+      }
+
+      if (laneA.totalLength >= 65 && laneA.nextLanes.length > 0) {
+        this.entryLaneIds.push(laneA.id);
+      }
+    }
+
+    if (this.entryLaneIds.length === 0) {
+      for (const l of this.lanes) {
+        this.entryLaneIds.push(l.id);
+      }
+    }
+  }
+
+  private offsetPolylineRight(pts: THREE.Vector3[], rightMeters: number): THREE.Vector3[] {
+    const out: THREE.Vector3[] = [];
+    for (let i = 0; i < pts.length; i += 1) {
+      const curr = pts[i];
+      const prev = pts[Math.max(0, i - 1)];
+      const next = pts[Math.min(pts.length - 1, i + 1)];
+      const dx = next.x - prev.x;
+      const dz = next.z - prev.z;
+      const len = Math.hypot(dx, dz) || 1;
+      // Three.js (X=东, Z=南) 下前进方向 (dx, dz) 的右侧法向量为 (-dz/len, dx/len)
+      const rx = -dz / len;
+      const rz = dx / len;
+      out.push(new THREE.Vector3(curr.x + rx * rightMeters, curr.y + 0.04, curr.z + rz * rightMeters));
+    }
+    return out;
+  }
+
+  private createInstancedBatches(scene: THREE.Scene): void {
+    const n = CityTrafficSystem.VEHICLE_COUNT;
+
+    const hullGeo = new THREE.BoxGeometry(1.86, 0.56, 4.12);
+    hullGeo.translate(0, 0.48, 0);
+    const hullMat = new THREE.MeshStandardMaterial({
+      roughness: 0.28,
+      metalness: 0.48,
+    });
+    this.hullMesh = new THREE.InstancedMesh(hullGeo, hullMat, n);
+    this.hullMesh.castShadow = true;
+    this.hullMesh.receiveShadow = true;
+    this.hullMesh.frustumCulled = false;
+
+    const cabinGeo = new THREE.BoxGeometry(1.56, 0.48, 2.02);
+    cabinGeo.translate(0, 0.96, -0.14);
+    const cabinMat = new THREE.MeshStandardMaterial({
+      color: '#111827',
+      roughness: 0.16,
+      metalness: 0.82,
+    });
+    this.cabinMesh = new THREE.InstancedMesh(cabinGeo, cabinMat, n);
+    this.cabinMesh.castShadow = true;
+    this.cabinMesh.frustumCulled = false;
+
+    // 重庆「黄色法拉利」出租车车顶营运绿/青发光顶灯
+    const signGeo = new THREE.BoxGeometry(0.58, 0.18, 0.26);
+    signGeo.translate(0, 1.28, 0.12);
+    const signMat = new THREE.MeshStandardMaterial({
+      color: '#34d399',
+      emissive: '#10b981',
+      emissiveIntensity: 2.2,
+      roughness: 0.25,
+    });
+    this.taxiSignMesh = new THREE.InstancedMesh(signGeo, signMat, n);
+    this.taxiSignMesh.frustumCulled = false;
+
+    const headGeo = new THREE.BoxGeometry(1.54, 0.12, 0.08);
+    headGeo.translate(0, 0.54, 2.06);
+    const headMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      emissive: '#fef3c7',
+      emissiveIntensity: 2.4,
+      roughness: 0.15,
+    });
+    this.headLightMesh = new THREE.InstancedMesh(headGeo, headMat, n);
+    this.headLightMesh.frustumCulled = false;
+
+    const tailGeo = new THREE.BoxGeometry(1.62, 0.12, 0.08);
+    tailGeo.translate(0, 0.56, -2.06);
+    const tailMat = new THREE.MeshStandardMaterial({
+      color: '#ef4444',
+      emissive: '#dc2626',
+      emissiveIntensity: 2.1,
+      roughness: 0.2,
+    });
+    this.tailLightMesh = new THREE.InstancedMesh(tailGeo, tailMat, n);
+    this.tailLightMesh.frustumCulled = false;
+
+    const wheelGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 14);
+    wheelGeo.rotateZ(Math.PI / 2);
+    const wheelMat = new THREE.MeshStandardMaterial({
+      color: '#18181b',
+      roughness: 0.86,
+    });
+    this.wheelMesh = new THREE.InstancedMesh(wheelGeo, wheelMat, n * 4);
+    this.wheelMesh.frustumCulled = false;
+
+    scene.add(
+      this.hullMesh,
+      this.cabinMesh,
+      this.taxiSignMesh,
+      this.headLightMesh,
+      this.tailLightMesh,
+      this.wheelMesh,
+    );
+  }
+
+  private spawnVehicles(): void {
+    if (this.lanes.length === 0) {
+      return;
+    }
+    const civilianPalette = ['#f1f5f9', '#94a3b8', '#2563eb', '#dc2626', '#cbd5e1', '#334155'];
+    const paintColor = new THREE.Color();
+
+    for (let i = 0; i < CityTrafficSystem.VEHICLE_COUNT; i += 1) {
+      const isTaxi = i % 5 < 3;
+      const laneId = this.entryLaneIds[(i * 7) % this.entryLaneIds.length];
+      const lane = this.lanes[laneId];
+      const frac = ((i * 0.37) % 0.82) + 0.08;
+      const s = lane.totalLength * frac;
+
+      const pos = new THREE.Vector3();
+      const fwd = new THREE.Vector3();
+      this.sampleLanePose(lane, s, pos, fwd);
+
+      this.lookMat.lookAt(pos, this.tempDiff.copy(pos).sub(fwd), this.upVec);
+      const quat = new THREE.Quaternion().setFromRotationMatrix(this.lookMat);
+
+      const agent: AiVehicleAgent = {
+        id: i,
+        isTaxi,
+        laneId,
+        nextLaneId: this.pickNextLaneId(lane, i),
+        s,
+        speedMs: lane.speedLimitMs * 0.72,
+        desiredSpeedMs: isTaxi ? 15.8 + (i % 4) * 0.9 : 12.8 + (i % 5) * 0.8,
+        wheelAngle: 0,
+        braking: false,
+        position: pos,
+        quaternion: quat,
+        forward: fwd,
+      };
+      this.agents.push(agent);
+
+      if (isTaxi) {
+        paintColor.set('#facc15');
+      } else {
+        paintColor.set(civilianPalette[i % civilianPalette.length]);
+      }
+      this.hullMesh.setColorAt(i, paintColor);
+      this.tailLightMesh.setColorAt(i, this.colorBrakeDim);
+    }
+
+    if (this.hullMesh.instanceColor) {
+      this.hullMesh.instanceColor.needsUpdate = true;
+    }
+    if (this.tailLightMesh.instanceColor) {
+      this.tailLightMesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  private recycleAgentToEntry(ag: AiVehicleAgent, playerPos: THREE.Vector3): void {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candId = this.entryLaneIds[(ag.id * 11 + attempt * 5 + Math.floor(ag.wheelAngle)) % this.entryLaneIds.length];
+      const candLane = this.lanes[candId];
+      const startPt = candLane.points[0];
+      if (startPt.distanceToSquared(playerPos) > 85 * 85) {
+        ag.laneId = candId;
+        ag.s = 2.0;
+        ag.nextLaneId = this.pickNextLaneId(candLane, ag.id + attempt);
+        return;
+      }
+    }
+    ag.laneId = this.entryLaneIds[ag.id % this.entryLaneIds.length];
+    ag.s = 2.0;
+    ag.nextLaneId = this.pickNextLaneId(this.lanes[ag.laneId], ag.id);
+  }
+
+  private pickNextLaneId(lane: DirectedLane, seed: number): number {
+    if (lane.nextLanes.length === 0) {
+      return -1;
+    }
+    const idx = Math.abs(Math.floor(seed)) % lane.nextLanes.length;
+    return lane.nextLanes[idx];
+  }
+
+  private sampleLanePose(
+    lane: DirectedLane,
+    s: number,
+    outPos: THREE.Vector3,
+    outForward: THREE.Vector3,
+  ): void {
+    const clamped = Math.max(0, Math.min(lane.totalLength, s));
+    let low = 0;
+    let high = lane.cumLengths.length - 1;
+    while (low < high - 1) {
+      const mid = (low + high) >> 1;
+      if (lane.cumLengths[mid] <= clamped) {
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+
+    const s0 = lane.cumLengths[low];
+    const s1 = lane.cumLengths[high];
+    const t = (clamped - s0) / Math.max(1e-4, s1 - s0);
+    const p0 = lane.points[low];
+    const p1 = lane.points[high];
+    outPos.lerpVectors(p0, p1, t);
+    outForward.subVectors(p1, p0).normalize();
+  }
+
+  private updateInstancedBuffers(): void {
+    const xAxis = new THREE.Vector3(1, 0, 0);
+
+    for (let i = 0; i < this.agents.length; i += 1) {
+      const ag = this.agents[i];
+      this.dummyMatrix.compose(ag.position, ag.quaternion, this.dummyScale);
+      this.hullMesh.setMatrixAt(i, this.dummyMatrix);
+      this.cabinMesh.setMatrixAt(i, this.dummyMatrix);
+      this.headLightMesh.setMatrixAt(i, this.dummyMatrix);
+      this.tailLightMesh.setMatrixAt(i, this.dummyMatrix);
+
+      if (ag.isTaxi) {
+        this.taxiSignMesh.setMatrixAt(i, this.dummyMatrix);
+      } else {
+        this.dummyMatrix.compose(ag.position, ag.quaternion, this.zeroScale);
+        this.taxiSignMesh.setMatrixAt(i, this.dummyMatrix);
+      }
+
+      this.tailLightMesh.setColorAt(
+        i,
+        ag.braking ? this.colorBrakeOn : this.colorBrakeDim,
+      );
+
+      this.wheelSpinQuat.setFromAxisAngle(xAxis, ag.wheelAngle);
+      this.wheelWorldQuat.multiplyQuaternions(ag.quaternion, this.wheelSpinQuat);
+
+      for (let w = 0; w < 4; w += 1) {
+        const [wx, wy, wz] = CityTrafficSystem.WHEEL_OFFSETS[w];
+        this.dummyPos.set(wx, wy, wz).applyQuaternion(ag.quaternion).add(ag.position);
+        this.dummyMatrix.compose(this.dummyPos, this.wheelWorldQuat, this.dummyScale);
+        this.wheelMesh.setMatrixAt(i * 4 + w, this.dummyMatrix);
+      }
+    }
+
+    this.hullMesh.instanceMatrix.needsUpdate = true;
+    this.cabinMesh.instanceMatrix.needsUpdate = true;
+    this.taxiSignMesh.instanceMatrix.needsUpdate = true;
+    this.headLightMesh.instanceMatrix.needsUpdate = true;
+    this.tailLightMesh.instanceMatrix.needsUpdate = true;
+    this.wheelMesh.instanceMatrix.needsUpdate = true;
+    if (this.tailLightMesh.instanceColor) {
+      this.tailLightMesh.instanceColor.needsUpdate = true;
+    }
+  }
+}

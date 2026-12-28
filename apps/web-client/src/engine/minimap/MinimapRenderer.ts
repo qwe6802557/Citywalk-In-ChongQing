@@ -69,6 +69,11 @@ export class MinimapRenderer {
     return this.zoomMode;
   }
 
+  /** 共享已加载的三维分级路网数据，供城市 AI 车流系统直接构建有向车道拓扑 */
+  public getRoads(): RadarRoadSegment[] {
+    return this.pack ? this.pack.roads : [];
+  }
+
   public toggleZoomMode(): RadarZoomMode {
     this.zoomMode = this.zoomMode === 'street' ? 'peninsula' : 'street';
     return this.zoomMode;
@@ -266,6 +271,9 @@ export class MinimapRenderer {
     // 上层高架与千厮门跨江大桥（先投射桥底阴影至基准面，再绘制真三维视差抬升桥面）
     this.drawElevatedBridgeShadows(ctx, upperRoads, project3D, scale);
     this.drawRoadBatch(ctx, upperRoads, project3D, 'upper', scale);
+
+    // 轨道交通 2 号线穿楼单轨与 6 号线跨江轨道线及实时运行列车编组、AI 车流光点
+    this.drawTransitTracksAndLiveTraffic(ctx, state, project3D);
 
     // GTA 式三维分层战术 GPS 导航路径线
     if (this.navTarget && this.navPath.length >= 2) {
@@ -665,6 +673,75 @@ export class MinimapRenderer {
     }
 
     ctx.restore();
+  }
+
+  private drawTransitTracksAndLiveTraffic(
+    ctx: CanvasRenderingContext2D,
+    state: RadarFrameState,
+    project3D: (wx: number, wy: number, wz: number, lift?: boolean) => ProjectedPt,
+  ): void {
+    if (this.pack?.transitLines) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.6;
+      for (const tl of this.pack.transitLines) {
+        ctx.strokeStyle = tl.color;
+        ctx.globalAlpha = 0.68;
+        ctx.beginPath();
+        for (let i = 0; i < tl.pts.length; i += 1) {
+          const p = project3D(tl.pts[i][0], tl.pts[i][1], tl.pts[i][2], true);
+          if (i === 0) {
+            ctx.moveTo(p.sx, p.sy);
+          } else {
+            ctx.lineTo(p.sx, p.sy);
+          }
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 绘制周边动态行驶中的重庆「黄色法拉利」出租车与社会车辆光点
+    if (state.trafficDots.length > 0) {
+      ctx.save();
+      for (const dot of state.trafficDots) {
+        const p = project3D(dot.x, dot.y, dot.z, true);
+        if (p.sx < -6 || p.sx > this.cssWidth + 6 || p.sy < -6 || p.sy > this.cssHeight + 6) {
+          continue;
+        }
+        ctx.fillStyle = dot.isTaxi ? '#facc15' : '#94a3b8';
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, dot.isTaxi ? 2.1 : 1.7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 绘制实时穿楼与跨江行驶的多节轨道列车编组矩形光标
+    for (const tr of state.trains) {
+      ctx.save();
+      for (const car of tr.carriages) {
+        const p = project3D(car.x, car.y, car.z, true);
+        if (p.sx < -14 || p.sx > this.cssWidth + 14 || p.sy < -14 || p.sy > this.cssHeight + 14) {
+          continue;
+        }
+        const heading = this.computeRadarScreenHeading(car.yaw, state.cameraYaw);
+        ctx.save();
+        ctx.translate(p.sx, p.sy);
+        ctx.rotate(heading);
+        ctx.fillStyle = tr.color;
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.roundRect(-2.4, -4.6, 4.8, 9.2, 1.4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
   }
 
   private drawGpsRouteRibbon(

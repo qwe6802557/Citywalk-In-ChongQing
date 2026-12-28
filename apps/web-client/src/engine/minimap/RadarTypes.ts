@@ -1,3 +1,5 @@
+import type { RadarTrafficDot } from '@/engine/traffic/CityTrafficSystem';
+import type { RadarTrainSnapshot } from '@/engine/traffic/TransitSystem';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 
 /** 雷达缩放视野模式：近距 3D 倾斜战术街区 / 渝中半岛全景鸟瞰 */
@@ -23,6 +25,12 @@ export interface RadarBuildingFootprint {
   pts: Array<[number, number]>;
 }
 
+export interface RadarTransitTrack {
+  id: string;
+  color: string;
+  pts: Array<[number, number, number]>;
+}
+
 /** 预处理的渝中半岛紧凑三维雷达矢量与高程数据包契约 */
 export interface RadarPackData {
   halfExtent: number;
@@ -33,6 +41,7 @@ export interface RadarPackData {
   maxY: number;
   heightB64: string;
   roads: RadarRoadSegment[];
+  transitLines?: RadarTransitTrack[];
   buildings: RadarBuildingFootprint[];
 }
 
@@ -60,4 +69,6 @@ export interface RadarFrameState {
   vehicleZ: number;
   vehicleYaw: number;
   landmarks: LandmarkViewpoint[];
+  trains: RadarTrainSnapshot[];
+  trafficDots: RadarTrafficDot[];
 }

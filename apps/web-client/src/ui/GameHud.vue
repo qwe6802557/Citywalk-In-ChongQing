@@ -10,6 +10,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   toggleLighting: [];
+  cycleTransit: [];
   jumpLandmark: [index: number];
   routeLandmark: [index: number];
   minimapCanvasReady: [canvas: HTMLCanvasElement | null];
@@ -23,6 +24,9 @@ const lightingLabel = computed(() =>
 );
 
 const interactHint = computed(() => {
+  if (props.snapshot.mode === LocomotionMode.Transit) {
+    return `${props.snapshot.transitRideLabel}（按 [T] 换乘下一线 / 按 [F] 下车返回街区）`;
+  }
   if (!props.snapshot.canToggleVehicle) {
     return '';
   }
@@ -44,6 +48,14 @@ const interactHint = computed(() => {
       </div>
 
       <div class="telemetry-bar">
+        <button
+          type="button"
+          class="hud-action-btn"
+          :class="{ 'is-active-transit': snapshot.mode === LocomotionMode.Transit }"
+          @click.stop="emit('cycleTransit')"
+        >
+          {{ snapshot.mode === LocomotionMode.Transit ? '换乘/下轨 [T]' : '乘轨穿楼 [T]' }}
+        </button>
         <button type="button" class="hud-action-btn" @click.stop="emit('toggleLighting')">
           {{ lightingLabel }}
         </button>
@@ -83,7 +95,7 @@ const interactHint = computed(() => {
 
     <div v-if="!snapshot.pointerLocked" class="pointer-banner">
       <div class="pointer-title">点击画面进入重庆 8D 立体街区视角</div>
-      <div class="pointer-sub">WASD 移动 / 驾驶 · F 上下车 · 1-4 地标巡礼 · M 雷达缩放 · L 昼夜切换 · ESC 释放鼠标</div>
+      <div class="pointer-sub">WASD 移动 / 驾驶 · F 上下车 · T 乘轻轨穿楼/跨江 · 1-5 地标巡礼 · M 雷达缩放 · L 昼夜切换</div>
     </div>
 
     <transition name="fade">
@@ -203,6 +215,12 @@ const interactHint = computed(() => {
   background: var(--cq-accent-amber-soft);
   border-color: rgba(245, 158, 11, 0.5);
   color: var(--cq-accent-amber);
+}
+
+.hud-action-btn.is-active-transit {
+  background: var(--cq-accent-emerald-soft);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: var(--cq-accent-emerald);
 }
 
 .landmark-bar {

@@ -555,8 +555,9 @@ def build_and_export() -> dict:
             "vehicleZ": round(-sp.get("vehicleNorth", sp["north"]), 2),
         },
         "districts": [
-            {"name": "渝中区 · 洪崖洞11层悬挑吊脚楼群", "x": -168, "z": -173, "radius": 250},
-            {"name": "千厮门嘉陵江大桥 · 天梭主塔", "x": -167, "z": -496, "radius": 300},
+            {"name": "渝中区 · 洪崖洞11层悬挑吊脚楼群", "x": -168, "z": -173, "radius": 210},
+            {"name": "渝中区 · 轨道2号线轻轨穿楼观景段", "x": -328, "z": -145, "radius": 200},
+            {"name": "千厮门嘉陵江大桥 · 公轨双层天梭塔", "x": -167, "z": -496, "radius": 300},
             {"name": "解放碑步行街 · 人民解放纪念碑", "x": -353, "z": 377, "radius": 260},
             {"name": "朝天门 · 重庆来福士横向水晶连廊", "x": 620, "z": -495, "radius": 360},
             {"name": "国泰艺术中心 · 环球金融中心WFC", "x": -310, "z": 120, "radius": 250},
@@ -606,6 +607,17 @@ def build_and_export() -> dict:
                 "vehicleX": -97.39,
                 "vehicleY": 40.11,
                 "vehicleZ": -305.48
+            },
+            {
+                "id": "liziba_pierce",
+                "label": "轻轨穿楼观景台",
+                "x": -334.2,
+                "y": 16.47,
+                "z": -170.29,
+                "yaw": -2.96,
+                "vehicleX": -339.41,
+                "vehicleY": 16.87,
+                "vehicleZ": -168.86
             }
         ],
     }

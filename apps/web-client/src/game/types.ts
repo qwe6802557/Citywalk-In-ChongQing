@@ -45,4 +45,6 @@ export interface HudSnapshot {
   radarZoomMode: RadarZoomMode;
   /** 左下角 3D 雷达当前 GPS 立体导航路径摘要 */
   radarNav: RadarNavSummary;
+  /** 当前轨道交通乘车观景状态文案（未乘车时为空字符串） */
+  transitRideLabel: string;
 }

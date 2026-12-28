@@ -488,6 +488,7 @@ def main() -> None:
         412612156,   # 重庆国泰艺术中心（筷子楼）
         1314075403,  # 重庆环球金融中心 WFC
         1423606094,  # WFC 重叠底商子块
+        809713509,   # 嘉陵江畔轻轨穿楼 15 层商住大楼精雕接管位
     }
 
     hero_footprints: dict[int, dict] = {}
@@ -639,6 +640,63 @@ def main() -> None:
                 veh_east, veh_north, veh_z = vx_cand, vy_cand, vz_cand
                 spawn_yaw = math.atan2(tx, -ty)
 
+    # 构建同源三维轨道交通样条：2 号线临江穿楼跨座式单轨 + 6 号线千厮门大桥下层钢桁架跨江线
+    pierce_center_e, pierce_center_n = -328.0, 136.5
+    pierce_ang = math.radians(1.12)
+    cos_p, sin_p = math.cos(pierce_ang), math.sin(pierce_ang)
+    line2_pts_blender: list[list[float]] = []
+    n_l2 = 36
+    for i in range(n_l2 + 1):
+        u_off = -418.0 + (480.0 * i) / n_l2
+        # 西段沿嘉陵江崖壁平顺爬升并微弯贴合山体，穿楼段 [-45m, +45m] 保持绝对平直水平以穿过 6F-8F 站厅
+        if u_off < -55.0:
+            ramp_t = min(1.0, (-55.0 - u_off) / 363.0)
+            smooth_ramp = ramp_t * ramp_t * (3.0 - 2.0 * ramp_t)
+            z_rail = 35.0 + smooth_ramp * 11.5
+            v_curve = -math.sin(ramp_t * math.pi * 0.65) * 4.5
+        else:
+            z_rail = 35.0
+            v_curve = 0.0
+        pe = pierce_center_e + u_off * cos_p - v_curve * sin_p
+        pn = pierce_center_n + u_off * sin_p + v_curve * cos_p
+        line2_pts_blender.append([round(pe, 2), round(pn, 2), round(z_rail, 2)])
+
+    qsm_ways = [
+        rd["points"]
+        for rd in roads_out
+        if rd.get("bridge") and "千厮门" in rd.get("name", "") and len(rd["points"]) >= 12
+    ]
+    line6_pts_blender: list[list[float]] = []
+    if qsm_ways:
+        p_main = max(qsm_ways, key=len)
+        p_sub = min(qsm_ways, key=len) if len(qsm_ways) >= 2 else p_main
+        for pt in p_main:
+            nearest = min(p_sub, key=lambda q: (q[0] - pt[0]) ** 2 + (q[1] - pt[1]) ** 2)
+            if math.hypot(pt[0] - nearest[0], pt[1] - nearest[1]) < 40.0:
+                cx_b = 0.5 * (pt[0] + nearest[0])
+                cy_b = 0.5 * (pt[1] + nearest[1])
+                cz_b = 0.5 * (pt[2] + nearest[2]) - 5.35
+            else:
+                cx_b, cy_b, cz_b = pt[0], pt[1], pt[2] - 5.35
+            line6_pts_blender.append([round(cx_b, 2), round(cy_b, 2), round(cz_b, 2)])
+
+    monorails_out = [
+        {
+            "id": "line2_pierce",
+            "name": "轨道交通2号线 · 临江穿楼段",
+            "kind": "monorail",
+            "stationCenter": [pierce_center_e, pierce_center_n, 35.0],
+            "stationAngleRad": round(pierce_ang, 5),
+            "points": line2_pts_blender,
+        },
+        {
+            "id": "line6_qiansimen",
+            "name": "轨道交通6号线 · 千厮门大桥下层跨江段",
+            "kind": "metro",
+            "points": line6_pts_blender,
+        },
+    ]
+
     spec = {
         "meta": {
             "originLat": slice_cfg["originLat"],
@@ -751,6 +809,45 @@ def main() -> None:
             "pts": pts_xz,
         })
 
+    def to_three_pts(pts_b: list[list[float]]) -> list[list[float]]:
+        return [[round(p[0], 2), round(p[2], 2), round(-p[1], 2)] for p in pts_b]
+
+    transit_lines_web = [
+        {
+            "id": "line2_pierce",
+            "name": "轨道2号线 · 轻轨穿楼线",
+            "kind": "monorail",
+            "color": "#10b981",
+            "carCount": 4,
+            "carLength": 13.4,
+            "carSpacing": 14.3,
+            "cruiseSpeedMs": 15.5,
+            "stationStopCoord": [round(pierce_center_e, 2), 35.0, round(-pierce_center_n, 2)],
+            "dwellSeconds": 4.2,
+            "pts": to_three_pts(line2_pts_blender),
+        },
+        {
+            "id": "line6_qiansimen",
+            "name": "轨道6号线 · 千厮门跨江线",
+            "kind": "metro",
+            "color": "#ec4899",
+            "carCount": 6,
+            "carLength": 14.8,
+            "carSpacing": 15.8,
+            "cruiseSpeedMs": 20.5,
+            "stationStopCoord": None,
+            "dwellSeconds": 2.0,
+            "pts": to_three_pts(line6_pts_blender),
+        },
+    ]
+
+    transit_out_path = repo_root / "apps" / "web-client" / "public" / "chunks" / "yuzhong_0_0.transit.json"
+    transit_out_path.parent.mkdir(parents=True, exist_ok=True)
+    transit_out_path.write_text(
+        json.dumps({"lines": transit_lines_web}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
     radar_pack = {
         "halfExtent": HALF_EXTENT,
         "elevationDatum": ELEVATION_DATUM,
@@ -760,6 +857,14 @@ def main() -> None:
         "maxY": round(max_rel_y, 3),
         "heightB64": base64.b64encode(bytes(height_bytes)).decode("ascii"),
         "roads": radar_roads,
+        "transitLines": [
+            {
+                "id": tl["id"],
+                "color": tl["color"],
+                "pts": tl["pts"],
+            }
+            for tl in transit_lines_web
+        ],
         "buildings": radar_buildings,
     }
     radar_out_path = repo_root / "apps" / "web-client" / "public" / "chunks" / "yuzhong_0_0.radar.json"

@@ -8,6 +8,7 @@ export class InputController {
   private interactQueued = false;
   private lightingToggleQueued = false;
   private radarZoomToggleQueued = false;
+  private transitCycleQueued = false;
   private landmarkIndexQueued = -1;
   private pointerLocked = false;
   private yaw = -0.55;
@@ -42,9 +43,12 @@ export class InputController {
       if (event.code === 'KeyM' && !event.repeat) {
         this.radarZoomToggleQueued = true;
       }
+      if (event.code === 'KeyT' && !event.repeat) {
+        this.transitCycleQueued = true;
+      }
       if (!event.repeat && event.code.startsWith('Digit')) {
         const idx = Number(event.code.slice(5)) - 1;
-        if (idx >= 0 && idx <= 3) {
+        if (idx >= 0 && idx <= 4) {
           this.landmarkIndexQueued = idx;
         }
       }
@@ -109,6 +113,13 @@ export class InputController {
   public consumeRadarZoomToggle(): boolean {
     const triggered = this.radarZoomToggleQueued;
     this.radarZoomToggleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 T 键轨道列车乘车观景切换请求 */
+  public consumeTransitCycle(): boolean {
+    const triggered = this.transitCycleQueued;
+    this.transitCycleQueued = false;
     return triggered;
   }
 

@@ -16,9 +16,12 @@ const emit = defineEmits<{
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 
-const modeLabel = computed(() =>
-  props.snapshot.mode === LocomotionMode.Driving ? '载具驾驶' : '街头漫游',
-);
+const modeLabel = computed(() => {
+  if (props.snapshot.mode === LocomotionMode.Transit) {
+    return '轨道乘行';
+  }
+  return props.snapshot.mode === LocomotionMode.Driving ? '载具驾驶' : '街头漫游';
+});
 
 /** 根据重庆渝中半岛真实测绘海拔划分当前所处的立体空间层级 */
 const stratumLabel = computed(() => {
@@ -63,7 +66,13 @@ onBeforeUnmount(() => {
   >
     <header class="radar-topbar">
       <div class="radar-status-left">
-        <span class="mode-pill" :class="{ 'is-driving': snapshot.mode === LocomotionMode.Driving }">
+        <span
+          class="mode-pill"
+          :class="{
+            'is-driving': snapshot.mode === LocomotionMode.Driving,
+            'is-transit': snapshot.mode === LocomotionMode.Transit,
+          }"
+        >
           {{ modeLabel }}
         </span>
         <span class="stratum-tag">{{ stratumLabel }}</span>
@@ -179,6 +188,11 @@ onBeforeUnmount(() => {
 .mode-pill.is-driving {
   background: var(--cq-accent-amber-soft);
   color: var(--cq-accent-amber);
+}
+
+.mode-pill.is-transit {
+  background: var(--cq-accent-emerald-soft);
+  color: var(--cq-accent-emerald);
 }
 
 .stratum-tag {
