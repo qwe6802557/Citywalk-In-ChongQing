@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import type { AssetLoader, ParsedChunkAsset } from '@/engine/core/AssetLoader';
-import type { PhysicsWorld, WheelVisualState } from '@/engine/physics/PhysicsWorld';
+import type {
+  CharacterAnimState,
+  CharacterSyncPayload,
+} from '@/engine/entities/character/CharacterTypes';
+import { HeroCharacterActor } from '@/engine/entities/character/HeroCharacterActor';
+import { HeroVehicleActor } from '@/engine/entities/vehicle/HeroVehicleActor';
+import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
+import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import type { LightingPreset } from '@/game/types';
 
 /** 地标巡礼观景点空间姿态契约 */
@@ -49,11 +56,8 @@ export class YuzhongWorldScene {
   public readonly occluders: THREE.Object3D[] = [];
   public readonly roadColliderMeshes: THREE.Mesh[] = [];
 
-  public readonly characterRoot = new THREE.Group();
-  public readonly vehicleRoot = new THREE.Group();
-
-  private readonly wheelPivots: THREE.Group[] = [];
-  private readonly wheelSpinMeshes: THREE.Mesh[] = [];
+  private readonly heroCharacter = new HeroCharacterActor();
+  private readonly heroVehicle = new HeroVehicleActor();
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
   private sunTarget!: THREE.Object3D;
@@ -75,7 +79,11 @@ export class YuzhongWorldScene {
     this.setupLighting(scene);
     this.applyLightingPreset(scene, this.currentPreset);
 
-    const parsed = await assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb');
+    const [parsed] = await Promise.all([
+      assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb'),
+      this.heroCharacter.load(scene, assetLoader),
+      this.heroVehicle.load(scene, assetLoader),
+    ]);
     this.chunkAsset = parsed;
     scene.add(parsed.visualRoot);
 
@@ -92,9 +100,6 @@ export class YuzhongWorldScene {
         this.roadColliderMeshes.push(colMesh);
       }
     }
-
-    this.buildCharacterVisual(scene);
-    this.buildVehicleVisual(scene);
 
     return this.meta;
   }
@@ -125,31 +130,20 @@ export class YuzhongWorldScene {
     return bestName;
   }
 
-  public syncCharacter(position: THREE.Vector3, yaw: number, visible: boolean): void {
-    this.characterRoot.visible = visible;
-    this.characterRoot.position.copy(position);
-    this.characterRoot.rotation.y = yaw;
+  public syncCharacter(payload: CharacterSyncPayload): void {
+    this.heroCharacter.update(payload);
   }
 
-  public syncVehicle(
-    position: THREE.Vector3,
-    quaternion: THREE.Quaternion,
-    wheels: WheelVisualState[],
-  ): void {
-    this.vehicleRoot.position.copy(position);
-    this.vehicleRoot.quaternion.copy(quaternion);
+  public syncVehicle(payload: VehicleSyncPayload): void {
+    this.heroVehicle.update(payload);
+  }
 
-    for (let i = 0; i < wheels.length && i < this.wheelPivots.length; i += 1) {
-      const w = wheels[i];
-      const pivot = this.wheelPivots[i];
-      pivot.position.set(
-        w.connection.x,
-        w.connection.y - w.suspensionLength,
-        w.connection.z,
-      );
-      pivot.rotation.y = w.steering;
-      this.wheelSpinMeshes[i].rotation.x = w.rotation;
-    }
+  public getCharacterAnimState(): CharacterAnimState {
+    return this.heroCharacter.getAnimState();
+  }
+
+  public dispose(): void {
+    this.heroCharacter.dispose();
   }
 
   /** 更新两江微浪起伏，并令高分辨率太阳阴影视锥跟随主角移动以保障大地图近景阴影锐利 */
@@ -221,85 +215,5 @@ export class YuzhongWorldScene {
     this.sunLight.shadow.camera.bottom = -extent;
     this.sunLight.shadow.bias = -0.0004;
     scene.add(this.sunLight);
-  }
-
-  private buildCharacterVisual(scene: THREE.Scene): void {
-    const jacketMat = new THREE.MeshStandardMaterial({ color: '#d97706', roughness: 0.55 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.75 });
-    const skinMat = new THREE.MeshStandardMaterial({ color: '#f1c29b', roughness: 0.65 });
-
-    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 0.65, 8, 16), jacketMat);
-    torso.position.y = 0.05;
-    torso.castShadow = true;
-
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), skinMat);
-    head.position.y = 0.72;
-    head.castShadow = true;
-
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.08, 0.12), darkMat);
-    visor.position.set(0, 0.74, 0.18);
-
-    this.characterRoot.add(torso, head, visor);
-    scene.add(this.characterRoot);
-  }
-
-  private buildVehicleVisual(scene: THREE.Scene): void {
-    const bodyPaintMat = new THREE.MeshStandardMaterial({
-      color: '#e2e8f0',
-      roughness: 0.28,
-      metalness: 0.55,
-    });
-    const cabinGlassMat = new THREE.MeshStandardMaterial({
-      color: '#0f172a',
-      roughness: 0.15,
-      metalness: 0.8,
-    });
-    const accentTrimMat = new THREE.MeshStandardMaterial({
-      color: '#f59e0b',
-      roughness: 0.4,
-    });
-    const tireMat = new THREE.MeshStandardMaterial({
-      color: '#18181b',
-      roughness: 0.88,
-    });
-    const rimMat = new THREE.MeshStandardMaterial({
-      color: '#cbd5e1',
-      roughness: 0.3,
-      metalness: 0.75,
-    });
-
-    const lowerHull = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.62, 4.28), bodyPaintMat);
-    lowerHull.position.y = 0.24;
-    lowerHull.castShadow = true;
-    lowerHull.receiveShadow = true;
-
-    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.64, 0.54, 2.1), cabinGlassMat);
-    cabin.position.set(0, 0.76, -0.18);
-    cabin.castShadow = true;
-
-    const tailBar = new THREE.Mesh(new THREE.BoxGeometry(1.76, 0.1, 0.08), accentTrimMat);
-    tailBar.position.set(0, 0.42, -2.14);
-
-    this.vehicleRoot.add(lowerHull, cabin, tailBar);
-
-    const wheelGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.3, 20);
-    wheelGeo.rotateZ(Math.PI / 2);
-    const rimGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.31, 12);
-    rimGeo.rotateZ(Math.PI / 2);
-
-    for (let i = 0; i < 4; i += 1) {
-      const pivot = new THREE.Group();
-      const tireMesh = new THREE.Mesh(wheelGeo, tireMat);
-      tireMesh.castShadow = true;
-      const rimMesh = new THREE.Mesh(rimGeo, rimMat);
-      tireMesh.add(rimMesh);
-
-      pivot.add(tireMesh);
-      this.vehicleRoot.add(pivot);
-      this.wheelPivots.push(pivot);
-      this.wheelSpinMeshes.push(tireMesh);
-    }
-
-    scene.add(this.vehicleRoot);
   }
 }

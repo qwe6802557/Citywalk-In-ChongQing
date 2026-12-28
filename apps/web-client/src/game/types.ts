@@ -1,4 +1,5 @@
 import type { LocomotionMode } from '@chongqing/protocol';
+import type { CharacterAnimState } from '@/engine/entities/character/CharacterTypes';
 import type { RadarNavSummary, RadarZoomMode } from '@/engine/minimap/RadarTypes';
 
 /** 渲染器实际激活的图形后端类型 */
@@ -47,4 +48,8 @@ export interface HudSnapshot {
   radarNav: RadarNavSummary;
   /** 当前轨道交通乘车观景状态文案（未乘车时为空字符串） */
   transitRideLabel: string;
+  /** 第三人称主角当前骨骼动画状态 */
+  characterAnimState: CharacterAnimState;
+  /** 主角座驾远光聚光大灯是否开启 */
+  headlightsOn: boolean;
 }

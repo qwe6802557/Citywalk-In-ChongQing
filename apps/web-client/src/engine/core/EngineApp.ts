@@ -48,6 +48,7 @@ export class EngineApp {
 
   private mode: LocomotionMode = LocomotionMode.OnFoot;
   private activeTransitLineIndex = -1;
+  private headlightsOn = true;
   private elevationDatum = 168.0;
   private running = false;
   private rafId = 0;
@@ -140,11 +141,17 @@ export class EngineApp {
     return this.assetLoader;
   }
 
-  /** 切换山城晴朗日光与渝中鎏金暮色时段 */
+  /** 切换山城晴朗日光与渝中鎏金暮色时段，并自动联动车头大灯默认开闭 */
   public toggleLightingPreset(): void {
     const next = this.worldScene.getLightingPreset() === 'dusk' ? 'day' : 'dusk';
     this.worldScene.applyLightingPreset(this.scene, next);
     this.renderer.toneMappingExposure = next === 'dusk' ? 1.18 : 1.08;
+    this.headlightsOn = next === 'dusk';
+  }
+
+  /** 独立开关主角山城越野车双聚光远光大灯 */
+  public toggleHeadlights(): void {
+    this.headlightsOn = !this.headlightsOn;
   }
 
   /** 按索引瞬移主角与载具至精雕核心地标巡礼机位 */
@@ -243,6 +250,7 @@ export class EngineApp {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResizeBound);
     this.input.dispose();
+    this.worldScene.dispose();
     this.assetLoader.dispose();
     this.navMesh.dispose();
     this.physics.dispose();
@@ -273,6 +281,9 @@ export class EngineApp {
     const cmd = this.input.sampleCommand();
     if (this.input.consumeLightingToggle()) {
       this.toggleLightingPreset();
+    }
+    if (this.input.consumeHeadlightToggle()) {
+      this.toggleHeadlights();
     }
     if (this.input.consumeRadarZoomToggle()) {
       this.toggleRadarZoom();
@@ -373,16 +384,28 @@ export class EngineApp {
 
     this.chunkStreamer.updateFocusPosition(activePosition.x, activePosition.z);
 
-    this.worldScene.syncCharacter(
-      characterState.position,
-      characterState.yaw,
-      this.mode === LocomotionMode.OnFoot,
-    );
-    this.worldScene.syncVehicle(
-      vehicleState.position,
-      vehicleState.quaternion,
-      vehicleState.wheels,
-    );
+    this.worldScene.syncCharacter({
+      dt: frameDt,
+      position: characterState.position,
+      yaw: characterState.yaw,
+      speedKmh: characterState.speedKmh,
+      isGrounded: characterState.isGrounded,
+      isJumpingUp: characterState.isJumpingUp,
+      sprinting: cmd.sprint,
+      visible: this.mode === LocomotionMode.OnFoot,
+    });
+    this.worldScene.syncVehicle({
+      dt: frameDt,
+      position: vehicleState.position,
+      quaternion: vehicleState.quaternion,
+      wheels: vehicleState.wheels,
+      speedKmh: vehicleState.speedKmh,
+      forwardSpeedMs: vehicleState.forwardSpeedMs,
+      steering: vehicleState.steering,
+      isBraking: vehicleState.isBraking,
+      isDusk: this.worldScene.getLightingPreset() === 'dusk',
+      headlightsOn: this.headlightsOn,
+    });
     this.worldScene.updateAtmosphereAndShadowFocus(this.elapsedSeconds, activePosition);
 
     this.cameraController.update({
@@ -447,6 +470,8 @@ export class EngineApp {
         radarZoomMode: this.minimap.getZoomMode(),
         radarNav: this.minimap.getNavSummary(),
         transitRideLabel: rideView ? `${rideView.lineName} · ${rideView.statusText}` : '',
+        characterAnimState: this.worldScene.getCharacterAnimState(),
+        headlightsOn: this.headlightsOn,
       });
     }
   }

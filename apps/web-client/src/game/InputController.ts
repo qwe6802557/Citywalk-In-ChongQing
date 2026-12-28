@@ -7,6 +7,7 @@ export class InputController {
   private readonly pressedKeys = new Set<string>();
   private interactQueued = false;
   private lightingToggleQueued = false;
+  private headlightToggleQueued = false;
   private radarZoomToggleQueued = false;
   private transitCycleQueued = false;
   private landmarkIndexQueued = -1;
@@ -39,6 +40,9 @@ export class InputController {
       }
       if (event.code === 'KeyL' && !event.repeat) {
         this.lightingToggleQueued = true;
+      }
+      if (event.code === 'KeyH' && !event.repeat) {
+        this.headlightToggleQueued = true;
       }
       if (event.code === 'KeyM' && !event.repeat) {
         this.radarZoomToggleQueued = true;
@@ -106,6 +110,13 @@ export class InputController {
   public consumeLightingToggle(): boolean {
     const triggered = this.lightingToggleQueued;
     this.lightingToggleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 H 键山城越野车远光大灯开关请求 */
+  public consumeHeadlightToggle(): boolean {
+    const triggered = this.headlightToggleQueued;
+    this.headlightToggleQueued = false;
     return triggered;
   }
 

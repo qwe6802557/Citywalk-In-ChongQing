@@ -12,6 +12,27 @@ export interface WheelVisualState {
   radius: number;
 }
 
+/** 步行角色单步物理推进后的运动与接地状态快照 */
+export interface CharacterPhysicsState {
+  position: THREE.Vector3;
+  yaw: number;
+  speedKmh: number;
+  isGrounded: boolean;
+  isJumpingUp: boolean;
+}
+
+/** 四轮射线悬挂载具单步物理推进后的空间姿态与制动遥测快照 */
+export interface VehiclePhysicsState {
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+  yaw: number;
+  speedKmh: number;
+  forwardSpeedMs: number;
+  steering: number;
+  isBraking: boolean;
+  wheels: WheelVisualState[];
+}
+
 /**
  * 封装 Rapier3D SIMD 物理世界、重庆陡坡/梯坎角色控制器与四轮射线悬挂载具控制器
  */
@@ -31,7 +52,10 @@ export class PhysicsWorld {
 
   private characterVerticalVelocity = 0;
   private characterYaw = 0;
+  private lastCharacterSpeedKmh = 0;
+  private lastCharacterGrounded = true;
   private currentSteering = 0;
+  private lastVehicleBraking = false;
   private wheelRotationAngles = [0, 0, 0, 0];
 
   private static readonly GRAVITY_Y = -18.5;
@@ -108,17 +132,19 @@ export class PhysicsWorld {
   }
 
   /** 推进步行角色运动控制（支持重庆陡坡攀爬、石阶自动跨步与下坡贴地吸附） */
-  public updateCharacter(dt: number, cmd: PlayerInputCommand, active: boolean): {
-    position: THREE.Vector3;
-    yaw: number;
-    speedKmh: number;
-  } {
-    if (!active) {
+  public updateCharacter(
+    dt: number,
+    cmd: PlayerInputCommand,
+    active: boolean,
+  ): CharacterPhysicsState {
+    if (!active || dt <= 0) {
       const tr = this.characterBody.translation();
       return {
         position: new THREE.Vector3(tr.x, tr.y, tr.z),
         yaw: this.characterYaw,
-        speedKmh: 0,
+        speedKmh: active ? this.lastCharacterSpeedKmh : 0,
+        isGrounded: active ? this.lastCharacterGrounded : true,
+        isJumpingUp: active && this.characterVerticalVelocity > 1.0,
       };
     }
 
@@ -126,8 +152,8 @@ export class PhysicsWorld {
     const sinYaw = Math.sin(cmd.cameraYaw);
     const cosYaw = Math.cos(cmd.cameraYaw);
 
-    const moveX = (-sinYaw * cmd.forward + cosYaw * cmd.right);
-    const moveZ = (-cosYaw * cmd.forward - sinYaw * cmd.right);
+    const moveX = -sinYaw * cmd.forward + cosYaw * cmd.right;
+    const moveZ = -cosYaw * cmd.forward - sinYaw * cmd.right;
     const moveLen = Math.hypot(moveX, moveZ);
 
     let vx = 0;
@@ -143,8 +169,8 @@ export class PhysicsWorld {
       this.characterYaw += yawDiff * Math.min(1, 14 * dt);
     }
 
-    const isGrounded = this.characterController.computedGrounded();
-    if (isGrounded) {
+    const wasGrounded = this.characterController.computedGrounded();
+    if (wasGrounded) {
       this.characterVerticalVelocity = cmd.jumpOrHandbrake ? 7.6 : -0.5;
     } else {
       this.characterVerticalVelocity += PhysicsWorld.GRAVITY_Y * dt;
@@ -162,6 +188,7 @@ export class PhysicsWorld {
     );
 
     const applied = this.characterController.computedMovement();
+    const nowGrounded = this.characterController.computedGrounded();
     const currentPos = this.characterBody.translation();
     const nextPos = {
       x: currentPos.x + applied.x,
@@ -170,92 +197,102 @@ export class PhysicsWorld {
     };
     this.characterBody.setNextKinematicTranslation(nextPos);
 
-    const horizontalSpeedMs = dt > 0 ? Math.hypot(applied.x, applied.z) / dt : 0;
+    const horizontalSpeedMs = Math.hypot(applied.x, applied.z) / dt;
+    this.lastCharacterSpeedKmh = horizontalSpeedMs * 3.6;
+    this.lastCharacterGrounded = nowGrounded;
 
     return {
       position: new THREE.Vector3(nextPos.x, nextPos.y, nextPos.z),
       yaw: this.characterYaw,
-      speedKmh: horizontalSpeedMs * 3.6,
+      speedKmh: this.lastCharacterSpeedKmh,
+      isGrounded: nowGrounded,
+      isJumpingUp: this.characterVerticalVelocity > 1.0,
     };
   }
 
   /** 推进四轮射线悬挂载具物理控制（覆盖坡道扭矩、转向阻尼与后轮手刹漂移） */
-  public updateVehicle(dt: number, cmd: PlayerInputCommand, occupied: boolean): {
-    position: THREE.Vector3;
-    quaternion: THREE.Quaternion;
-    yaw: number;
-    speedKmh: number;
-    wheels: WheelVisualState[];
-  } {
+  public updateVehicle(
+    dt: number,
+    cmd: PlayerInputCommand,
+    occupied: boolean,
+  ): VehiclePhysicsState {
     const forwardSpeed = this.vehicleController.currentVehicleSpeed();
 
-    if (occupied) {
-      const maxSteer = 0.52 / (1 + Math.abs(forwardSpeed) * 0.035);
-      const targetSteer = -cmd.right * maxSteer;
-      this.currentSteering = THREE.MathUtils.lerp(
-        this.currentSteering,
-        targetSteer,
-        1 - Math.exp(-12 * dt),
+    if (dt > 0) {
+      if (occupied) {
+        const maxSteer = 0.52 / (1 + Math.abs(forwardSpeed) * 0.035);
+        const targetSteer = -cmd.right * maxSteer;
+        this.currentSteering = THREE.MathUtils.lerp(
+          this.currentSteering,
+          targetSteer,
+          1 - Math.exp(-12 * dt),
+        );
+
+        let engineForce = 0;
+        let frontBrake = 0;
+        let rearBrake = 0;
+        let serviceBraking = false;
+
+        if (cmd.forward > 0) {
+          if (forwardSpeed < -1.2) {
+            frontBrake = 38;
+            rearBrake = 26;
+            serviceBraking = true;
+          } else {
+            engineForce = cmd.sprint ? 5600 : 4200;
+          }
+        } else if (cmd.forward < 0) {
+          if (forwardSpeed > 1.2) {
+            frontBrake = 42;
+            rearBrake = 30;
+            serviceBraking = true;
+          } else {
+            engineForce = -2600;
+          }
+        } else {
+          frontBrake = 2.5;
+          rearBrake = 2.5;
+        }
+
+        if (cmd.jumpOrHandbrake) {
+          rearBrake = 75;
+          this.vehicleController.setWheelFrictionSlip(2, 1.35);
+          this.vehicleController.setWheelFrictionSlip(3, 1.35);
+        } else {
+          this.vehicleController.setWheelFrictionSlip(2, 2.8);
+          this.vehicleController.setWheelFrictionSlip(3, 2.8);
+        }
+
+        this.lastVehicleBraking = serviceBraking || cmd.jumpOrHandbrake;
+
+        this.vehicleController.setWheelSteering(0, this.currentSteering);
+        this.vehicleController.setWheelSteering(1, this.currentSteering);
+
+        for (let i = 0; i < 4; i += 1) {
+          this.vehicleController.setWheelEngineForce(i, engineForce);
+        }
+        this.vehicleController.setWheelBrake(0, frontBrake);
+        this.vehicleController.setWheelBrake(1, frontBrake);
+        this.vehicleController.setWheelBrake(2, rearBrake);
+        this.vehicleController.setWheelBrake(3, rearBrake);
+      } else {
+        this.lastVehicleBraking = false;
+        for (let i = 0; i < 4; i += 1) {
+          this.vehicleController.setWheelEngineForce(i, 0);
+          this.vehicleController.setWheelBrake(i, 24);
+        }
+      }
+
+      this.vehicleController.updateVehicle(
+        dt,
+        undefined,
+        undefined,
+        (collider) =>
+          collider.handle !== this.chassisCollider.handle &&
+          collider.handle !== this.characterCollider.handle &&
+          !this.trafficColliderHandles.has(collider.handle),
       );
-
-      let engineForce = 0;
-      let frontBrake = 0;
-      let rearBrake = 0;
-
-      if (cmd.forward > 0) {
-        if (forwardSpeed < -1.2) {
-          frontBrake = 38;
-          rearBrake = 26;
-        } else {
-          engineForce = cmd.sprint ? 5600 : 4200;
-        }
-      } else if (cmd.forward < 0) {
-        if (forwardSpeed > 1.2) {
-          frontBrake = 42;
-          rearBrake = 30;
-        } else {
-          engineForce = -2600;
-        }
-      } else {
-        frontBrake = 2.5;
-        rearBrake = 2.5;
-      }
-
-      if (cmd.jumpOrHandbrake) {
-        rearBrake = 75;
-        this.vehicleController.setWheelFrictionSlip(2, 1.35);
-        this.vehicleController.setWheelFrictionSlip(3, 1.35);
-      } else {
-        this.vehicleController.setWheelFrictionSlip(2, 2.8);
-        this.vehicleController.setWheelFrictionSlip(3, 2.8);
-      }
-
-      this.vehicleController.setWheelSteering(0, this.currentSteering);
-      this.vehicleController.setWheelSteering(1, this.currentSteering);
-
-      for (let i = 0; i < 4; i += 1) {
-        this.vehicleController.setWheelEngineForce(i, engineForce);
-      }
-      this.vehicleController.setWheelBrake(0, frontBrake);
-      this.vehicleController.setWheelBrake(1, frontBrake);
-      this.vehicleController.setWheelBrake(2, rearBrake);
-      this.vehicleController.setWheelBrake(3, rearBrake);
-    } else {
-      for (let i = 0; i < 4; i += 1) {
-        this.vehicleController.setWheelEngineForce(i, 0);
-        this.vehicleController.setWheelBrake(i, 24);
-      }
     }
-
-    this.vehicleController.updateVehicle(
-      dt,
-      undefined,
-      undefined,
-      (collider) =>
-        collider.handle !== this.chassisCollider.handle &&
-        collider.handle !== this.characterCollider.handle &&
-        !this.trafficColliderHandles.has(collider.handle),
-    );
 
     const tr = this.chassisBody.translation();
     const rot = this.chassisBody.rotation();
@@ -271,7 +308,9 @@ export class PhysicsWorld {
       const radius = this.vehicleController.wheelRadius(i) ?? 0.4;
       const suspLen = this.vehicleController.wheelSuspensionLength(i) ?? 0.35;
       const steering = this.vehicleController.wheelSteering(i) ?? 0;
-      this.wheelRotationAngles[i] += (forwardSpeed / radius) * dt;
+      if (dt > 0) {
+        this.wheelRotationAngles[i] += (forwardSpeed / radius) * dt;
+      }
 
       wheels.push({
         connection: new THREE.Vector3(conn?.x ?? 0, conn?.y ?? 0, conn?.z ?? 0),
@@ -287,12 +326,17 @@ export class PhysicsWorld {
       quaternion: quat,
       yaw: headingYaw,
       speedKmh: totalSpeedKmh,
+      forwardSpeedMs: forwardSpeed,
+      steering: this.currentSteering,
+      isBraking: this.lastVehicleBraking,
       wheels,
     };
   }
 
   /** 上车时挂起角色胶囊碰撞并置于车身位置，下车时在左侧车门安全空位恢复角色 */
   public setDrivingMode(enteringVehicle: boolean): void {
+    this.lastCharacterSpeedKmh = 0;
+    this.lastVehicleBraking = false;
     if (enteringVehicle) {
       this.characterCollider.setEnabled(false);
       return;
@@ -324,7 +368,10 @@ export class PhysicsWorld {
     const zeroVec = { x: 0, y: 0, z: 0 };
     this.characterYaw = yaw;
     this.characterVerticalVelocity = 0;
+    this.lastCharacterSpeedKmh = 0;
+    this.lastCharacterGrounded = true;
     this.currentSteering = 0;
+    this.lastVehicleBraking = false;
 
     const charTarget = { x: characterPos.x, y: characterPos.y, z: characterPos.z };
     this.characterBody.setTranslation(charTarget, true);

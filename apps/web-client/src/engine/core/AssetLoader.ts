@@ -1,7 +1,7 @@
 import { MeshoptDecoder } from 'meshoptimizer';
 import * as THREE from 'three';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import {
   acceleratedRaycast,
@@ -90,6 +90,12 @@ export class AssetLoader {
       colliderMeshes,
       cameraOccluders,
     };
+  }
+
+  /** 加载骨骼角色或组件化载具 GLB 原始资产（保留蒙皮骨骼层级与多轨道 AnimationClip） */
+  public async loadModelGlb(url: string): Promise<GLTF> {
+    await MeshoptDecoder.ready;
+    return this.gltfLoader.loadAsync(url);
   }
 
   public dispose(): void {

@@ -10,6 +10,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   toggleLighting: [];
+  toggleHeadlights: [];
   cycleTransit: [];
   jumpLandmark: [index: number];
   routeLandmark: [index: number];
@@ -22,6 +23,26 @@ const emit = defineEmits<{
 const lightingLabel = computed(() =>
   props.snapshot.lightingPreset === 'dusk' ? '鎏金暮色 [L]' : '晴朗日光 [L]',
 );
+
+const headlightLabel = computed(() =>
+  props.snapshot.headlightsOn ? '远光开启 [H]' : '车灯关闭 [H]',
+);
+
+const motionBadgeLabel = computed(() => {
+  if (props.snapshot.mode === LocomotionMode.Driving) {
+    return '越野四驱 4WD';
+  }
+  if (props.snapshot.mode === LocomotionMode.Transit) {
+    return '轨道观景 RAIL';
+  }
+  const map: Record<HudSnapshot['characterAnimState'], string> = {
+    Idle: '待机 IDLE',
+    Walk: '漫步 WALK',
+    Run: '冲刺 RUN',
+    Jump: '腾跃 JUMP',
+  };
+  return map[props.snapshot.characterAnimState];
+});
 
 const interactHint = computed(() => {
   if (props.snapshot.mode === LocomotionMode.Transit) {
@@ -48,6 +69,15 @@ const interactHint = computed(() => {
       </div>
 
       <div class="telemetry-bar">
+        <span class="badge-motion">{{ motionBadgeLabel }}</span>
+        <button
+          type="button"
+          class="hud-action-btn"
+          :class="{ 'is-active-headlight': snapshot.headlightsOn }"
+          @click.stop="emit('toggleHeadlights')"
+        >
+          {{ headlightLabel }}
+        </button>
         <button
           type="button"
           class="hud-action-btn"
@@ -95,7 +125,7 @@ const interactHint = computed(() => {
 
     <div v-if="!snapshot.pointerLocked" class="pointer-banner">
       <div class="pointer-title">点击画面进入重庆 8D 立体街区视角</div>
-      <div class="pointer-sub">WASD 移动 / 驾驶 · F 上下车 · T 乘轻轨穿楼/跨江 · 1-5 地标巡礼 · M 雷达缩放 · L 昼夜切换</div>
+      <div class="pointer-sub">WASD 移动 / 驾驶 · Shift 冲刺 · Space 跳跃 / 手刹 · F 上下车 · H 远光车灯 · T 乘轻轨 · 1-5 地标 · M 雷达 · L 昼夜</div>
     </div>
 
     <transition name="fade">
@@ -196,6 +226,15 @@ const interactHint = computed(() => {
   font-weight: 600;
 }
 
+.badge-motion {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(248, 250, 252, 0.09);
+  color: var(--cq-hud-text-primary);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
 .hud-action-btn,
 .landmark-pill {
   pointer-events: auto;
@@ -221,6 +260,12 @@ const interactHint = computed(() => {
   background: var(--cq-accent-emerald-soft);
   border-color: rgba(16, 185, 129, 0.55);
   color: var(--cq-accent-emerald);
+}
+
+.hud-action-btn.is-active-headlight {
+  background: var(--cq-accent-amber-soft);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--cq-accent-amber);
 }
 
 .landmark-bar {
