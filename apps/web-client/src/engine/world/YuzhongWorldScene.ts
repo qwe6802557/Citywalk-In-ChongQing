@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { WebGPURenderer } from 'three/webgpu';
+import type { FootstepEventKind } from '@/engine/audio/FootstepAudioSynth';
 import type { AssetLoader, ParsedChunkAsset } from '@/engine/core/AssetLoader';
 import type {
   CharacterAnimState,
@@ -7,12 +8,14 @@ import type {
 } from '@/engine/entities/character/CharacterTypes';
 import { HeroCharacterActor } from '@/engine/entities/character/HeroCharacterActor';
 import { HeroVehicleActor } from '@/engine/entities/vehicle/HeroVehicleActor';
+import type { VehicleDoorSide } from '@/engine/entities/vehicle/VehicleDoorRig';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
 import type { RadarPackData, RadarRoadSegment } from '@/engine/minimap/RadarTypes';
 import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import { ChongqingSkyBuilder } from '@/engine/world/atmosphere/ChongqingSkyBuilder';
 import { CityMaterialUpgrader } from '@/engine/world/materials/CityMaterialUpgrader';
 import { RoadMarkingsBuilder } from '@/engine/world/materials/RoadMarkingsBuilder';
+import { RoadRetainingWallBuilder } from '@/engine/world/props/RoadRetainingWallBuilder';
 import { StreetFurnitureBuilder } from '@/engine/world/props/furniture/StreetFurnitureBuilder';
 import { ChongqingSignageBuilder } from '@/engine/world/props/signage/ChongqingSignageBuilder';
 import type { LightingPreset } from '@/game/types';
@@ -67,8 +70,10 @@ export class YuzhongWorldScene {
   private readonly heroVehicle = new HeroVehicleActor();
   private readonly materialUpgrader = new CityMaterialUpgrader();
   private readonly roadMarkings = new RoadMarkingsBuilder();
+  private readonly retainingWalls = new RoadRetainingWallBuilder();
   private readonly streetFurniture = new StreetFurnitureBuilder();
   private readonly chongqingSignage = new ChongqingSignageBuilder();
+  private retainingWallColliderMesh: THREE.Mesh | null = null;
   private skyBuilder: ChongqingSkyBuilder | null = null;
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
@@ -123,13 +128,21 @@ export class YuzhongWorldScene {
     return this.meta;
   }
 
-  /** 将区块内的 Col_* 独立低面碰撞体批量注册至 Rapier3D 物理引擎 */
-  public bindPhysics(physics: PhysicsWorld): void {
+  /** 将区块内的 Col_* 独立低面碰撞体批量注册至 Rapier3D 物理引擎并回传语义句柄 */
+  public bindPhysics(
+    physics: PhysicsWorld,
+    onColliderRegistered?: (handle: number, meshName: string) => void,
+  ): void {
     if (!this.chunkAsset) {
       throw new Error('区块资产尚未加载，无法绑定物理碰撞网格');
     }
     for (const colMesh of this.chunkAsset.colliderMeshes) {
-      physics.addStaticTrimeshFromMesh(colMesh);
+      const collider = physics.addStaticTrimeshFromMesh(colMesh);
+      onColliderRegistered?.(collider.handle, colMesh.name);
+    }
+    if (this.retainingWallColliderMesh) {
+      const wallCol = physics.addStaticTrimeshFromMesh(this.retainingWallColliderMesh);
+      onColliderRegistered?.(wallCol.handle, this.retainingWallColliderMesh.name);
     }
   }
 
@@ -161,17 +174,26 @@ export class YuzhongWorldScene {
     return this.heroCharacter.getAnimState();
   }
 
+  public drainCharacterFootsteps(out: FootstepEventKind[]): number {
+    return this.heroCharacter.drainFootstepEvents(out);
+  }
+
   /** 基于真实 OSM 三维路网样条合批构建全城双黄中线与白色虚线车道标线 */
   public buildRoadMarkings(scene: THREE.Scene, roads: RadarRoadSegment[]): void {
     this.roadMarkings.build(scene, roads);
   }
 
-  /** 基于全城路网、地形高程与建筑轮廓批量构建路灯、护栏、黄桷树与重庆夜色发光中文招牌 */
+  /** 基于全城路网、地形高程与建筑轮廓批量构建山城堡坎挡土墙、路灯、齐整护栏、黄桷树与重庆招牌 */
   public buildStreetLifeAndSignage(
     scene: THREE.Scene,
     pack: RadarPackData,
     sampleTerrainY: (worldX: number, worldZ: number) => number,
   ): void {
+    const wallResult = this.retainingWalls.build(scene, pack, sampleTerrainY);
+    this.retainingWallColliderMesh = wallResult.colliderMesh;
+    if (wallResult.occluderMesh) {
+      this.occluders.push(wallResult.occluderMesh);
+    }
     this.streetFurniture.build(
       scene,
       pack,
@@ -182,10 +204,24 @@ export class YuzhongWorldScene {
     this.chongqingSignage.build(scene, pack, this.currentPreset);
   }
 
+  public resetVehicleEffects(): void {
+    this.heroVehicle.resetEffects();
+  }
+
+  public pulseVehicleBoardingDip(side: VehicleDoorSide, strength = 1): void {
+    this.heroVehicle.pulseBoardingDip(side, strength);
+  }
+
+  public getVehicleDoorWorldPosition(side: VehicleDoorSide, out: THREE.Vector3): THREE.Vector3 {
+    return this.heroVehicle.getDoorWorldPosition(side, out);
+  }
+
   public dispose(): void {
     this.heroCharacter.dispose();
+    this.heroVehicle.dispose();
     this.materialUpgrader.dispose();
     this.roadMarkings.dispose();
+    this.retainingWalls.dispose();
     this.streetFurniture.dispose();
     this.chongqingSignage.dispose();
     this.skyBuilder?.dispose();

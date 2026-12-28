@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 import { encodeTransformPacket, LocomotionMode } from '@chongqing/protocol';
+import type { FootstepEventKind } from '@/engine/audio/FootstepAudioSynth';
 import { SpatialAudioEngine } from '@/engine/audio/SpatialAudioEngine';
 import { ThirdPersonCamera } from '@/engine/camera/ThirdPersonCamera';
 import { AssetLoader } from '@/engine/core/AssetLoader';
@@ -10,10 +11,17 @@ import {
   TransformComponent,
   type GameEcsRegistry,
 } from '@/engine/ecs/WorldEcs';
+import {
+  BoardingController,
+  type BoardingCallbacks,
+} from '@/engine/entities/boarding/BoardingController';
 import { MinimapRenderer } from '@/engine/minimap/MinimapRenderer';
 import { NavMeshManager } from '@/engine/navigation/NavMeshManager';
+import { CityPedestrianSystem } from '@/engine/pedestrians/CityPedestrianSystem';
+import { GroundSurfaceClassifier } from '@/engine/physics/GroundSurfaceClassifier';
 import { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import { CityTrafficSystem } from '@/engine/traffic/CityTrafficSystem';
+import { TrafficSignalSystem } from '@/engine/traffic/signals/TrafficSignalSystem';
 import { TransitSystem } from '@/engine/traffic/TransitSystem';
 import { PostProcessPipeline } from '@/engine/world/atmosphere/PostProcessPipeline';
 import { ChunkStreamer } from '@/engine/world/ChunkStreamer';
@@ -37,13 +45,17 @@ export class EngineApp {
   private readonly scene = new THREE.Scene();
 
   private readonly physics = new PhysicsWorld();
+  private readonly groundSurface = new GroundSurfaceClassifier();
   private readonly navMesh = new NavMeshManager();
   private readonly minimap = new MinimapRenderer();
   private readonly transit = new TransitSystem();
   private readonly traffic = new CityTrafficSystem();
+  private readonly trafficSignals = new TrafficSignalSystem();
+  private readonly pedestrians = new CityPedestrianSystem();
   private readonly chunkStreamer = new ChunkStreamer(256, 1);
   private readonly worldScene = new YuzhongWorldScene();
   private readonly spatialAudio = new SpatialAudioEngine();
+  private readonly boarding = new BoardingController();
   private readonly ecs: GameEcsRegistry = createGameEcsRegistry();
 
   private cameraController!: ThirdPersonCamera;
@@ -81,7 +93,30 @@ export class EngineApp {
   private readonly currVehQuat = new THREE.Quaternion();
   private readonly renderVehPos = new THREE.Vector3();
   private readonly renderVehQuat = new THREE.Quaternion();
+  private readonly vehicleForwardVec = new THREE.Vector3(0, 0, 1);
+  private readonly footWorldPos = new THREE.Vector3();
+  private readonly doorSfxPos = new THREE.Vector3();
+  private readonly footstepEventBuffer: FootstepEventKind[] = [];
   private interpolationPrimed = false;
+  private readonly boardingCallbacks: BoardingCallbacks = {
+    onDoorSound: (action, side) => {
+      this.worldScene.getVehicleDoorWorldPosition(side, this.doorSfxPos);
+      this.spatialAudio.triggerVehicleDoor(action, this.doorSfxPos);
+    },
+    onSuspensionDip: (side, strength) => {
+      this.worldScene.pulseVehicleBoardingDip(side, strength);
+    },
+    onEnterPhysicsCommit: () => {
+      this.mode = LocomotionMode.Driving;
+      this.physics.setDrivingMode(true);
+      this.interpolationPrimed = false;
+    },
+    onExitPhysicsCommit: (exitSideSign, _worldPos, yaw) => {
+      this.mode = LocomotionMode.OnFoot;
+      this.physics.setDrivingMode(false, exitSideSign, yaw);
+      this.interpolationPrimed = false;
+    },
+  };
 
   /** 物理仿真固定步长（60Hz），确保上下坡悬挂与跨步计算在不同刷新率屏幕下表现一致 */
   private static readonly FIXED_PHYSICS_DT = 1 / 60;
@@ -133,6 +168,7 @@ export class EngineApp {
     ]);
 
     const roadSegments = this.minimap.getRoads();
+    this.groundSurface.indexRoads(roadSegments);
     this.worldScene.buildRoadMarkings(this.scene, roadSegments);
     const radarPack = this.minimap.getRadarPack();
     if (radarPack) {
@@ -141,10 +177,33 @@ export class EngineApp {
       );
     }
     await this.traffic.initialize(this.scene, roadSegments, this.assetLoader);
+    this.trafficSignals.build(
+      this.scene,
+      roadSegments,
+      this.traffic.getLaneDescriptors(),
+      this.worldScene.getViewpoints(),
+      (x, z) => this.minimap.sampleTerrainHeight(x, z),
+      this.worldScene.getBaseWaterY(),
+      this.worldScene.getLightingPreset(),
+      radarPack?.buildings ?? [],
+    );
+    this.traffic.setSignalQuery(this.trafficSignals);
+    if (radarPack) {
+      await this.pedestrians.initialize(
+        this.scene,
+        radarPack,
+        this.worldScene.getViewpoints(),
+        (x, z) => this.minimap.sampleTerrainHeight(x, z),
+        this.assetLoader,
+        this.trafficSignals,
+      );
+    }
     this.transit.applyLightingPreset(this.worldScene.getLightingPreset());
     this.traffic.applyLightingPreset(this.worldScene.getLightingPreset());
     this.gpsGuide = new GpsBeaconGuide(this.scene);
-    this.worldScene.bindPhysics(this.physics);
+    this.worldScene.bindPhysics(this.physics, (handle, meshName) => {
+      this.groundSurface.registerColliderMesh(handle, meshName);
+    });
     this.navMesh.buildFromWalkableMeshes(this.worldScene.roadColliderMeshes);
 
     this.cameraController = new ThirdPersonCamera(
@@ -190,6 +249,7 @@ export class EngineApp {
     this.postProcess.applyLightingPreset(next);
     this.transit.applyLightingPreset(next);
     this.traffic.applyLightingPreset(next);
+    this.trafficSignals.applyLightingPreset(next);
     this.renderer.toneMappingExposure = next === 'dusk' ? 1.06 : 1.04;
     this.headlightsOn = next === 'dusk';
   }
@@ -226,6 +286,7 @@ export class EngineApp {
       return;
     }
     const vp = viewpoints[index];
+    this.boarding.cancelImmediate();
     this.activeTransitLineIndex = -1;
     this.mode = LocomotionMode.OnFoot;
     this.setTacticalMenuOpen(false);
@@ -237,6 +298,7 @@ export class EngineApp {
       facingLandmarkYaw,
       false,
     );
+    this.worldScene.resetVehicleEffects();
     this.interpolationPrimed = false;
     this.input.setCameraYaw(vp.yaw);
     const pitchByLandmark: Record<string, number> = {
@@ -256,6 +318,7 @@ export class EngineApp {
       return;
     }
     if (this.mode !== LocomotionMode.Transit) {
+      this.boarding.cancelImmediate();
       if (this.mode === LocomotionMode.Driving) {
         this.physics.setDrivingMode(false);
       }
@@ -326,6 +389,8 @@ export class EngineApp {
     window.removeEventListener('resize', this.onResizeBound);
     this.input.dispose();
     this.spatialAudio.dispose();
+    this.trafficSignals.dispose();
+    this.pedestrians.dispose();
     this.gpsGuide?.dispose();
     this.postProcess?.dispose();
     this.worldScene.dispose();
@@ -383,8 +448,9 @@ export class EngineApp {
       this.jumpToLandmark(jumpIdx);
     }
 
-    // 推进双线轨道列车与山城 AI 车流，并唤醒玩家周围 65m 内 16 槽位 AI 车辆物理刚体
+    // 推进双线轨道列车、红绿灯绿波相位、山城行人混合 LOD 与 AI 车流，并唤醒玩家周围 65m 内 AI 车辆物理刚体
     this.transit.update(frameDt);
+    this.trafficSignals.update(frameDt);
 
     this.physicsAccumulator += frameDt;
     let characterState = this.physics.updateCharacter(
@@ -418,6 +484,15 @@ export class EngineApp {
         ? [characterState.position, vehicleState.position]
         : [vehicleState.position];
     this.traffic.update(frameDt, activeTrafficObstacles, focusForLod);
+    this.vehicleForwardVec.set(0, 0, 1).applyQuaternion(this.currVehQuat);
+    this.pedestrians.update({
+      dt: frameDt,
+      focusPos: focusForLod,
+      playerPos: this.currCharPos,
+      vehiclePos: this.currVehPos,
+      vehicleForward: this.vehicleForwardVec,
+      vehicleSpeedKmh: vehicleState.speedKmh,
+    });
     this.physics.syncTrafficColliderPool(
       this.traffic.collectNearbyColliders(focusForLod, 65, 16),
     );
@@ -433,13 +508,37 @@ export class EngineApp {
         this.activeTransitLineIndex = -1;
         this.mode = LocomotionMode.OnFoot;
         this.interpolationPrimed = false;
-      } else if (canToggleVehicle) {
-        const entering = this.mode === LocomotionMode.OnFoot;
-        this.mode = entering ? LocomotionMode.Driving : LocomotionMode.OnFoot;
-        this.physics.setDrivingMode(entering);
-        this.interpolationPrimed = false;
+      } else if (canToggleVehicle && !this.boarding.isActive()) {
+        if (this.mode === LocomotionMode.OnFoot) {
+          this.boarding.startEnter(
+            this.renderCharPos,
+            this.currCharYaw,
+            this.renderVehPos,
+            this.renderVehQuat,
+            this.boardingCallbacks,
+          );
+        } else if (vehicleState.speedKmh < 24) {
+          const leftBlocked = this.physics.isVehicleSideBlocked(1);
+          this.boarding.startExit(
+            this.renderVehPos,
+            leftBlocked,
+            this.boardingCallbacks,
+          );
+        }
       }
     }
+
+    const boardingLocked = this.boarding.isBlockingInput();
+    const effectiveCmd = boardingLocked
+      ? {
+          ...cmd,
+          forward: 0,
+          right: 0,
+          sprint: false,
+          jumpOrHandbrake: this.mode === LocomotionMode.Driving,
+          interactPressed: false,
+        }
+      : cmd;
 
     while (this.physicsAccumulator >= EngineApp.FIXED_PHYSICS_DT) {
       this.prevCharPos.copy(this.currCharPos);
@@ -449,13 +548,13 @@ export class EngineApp {
 
       characterState = this.physics.updateCharacter(
         EngineApp.FIXED_PHYSICS_DT,
-        cmd,
-        this.mode === LocomotionMode.OnFoot,
+        effectiveCmd,
+        this.mode === LocomotionMode.OnFoot && !boardingLocked,
       );
       vehicleState = this.physics.updateVehicle(
         EngineApp.FIXED_PHYSICS_DT,
-        cmd,
-        this.mode === LocomotionMode.Driving,
+        effectiveCmd,
+        this.mode === LocomotionMode.Driving && !boardingLocked,
       );
       this.physics.step(EngineApp.FIXED_PHYSICS_DT);
 
@@ -497,16 +596,31 @@ export class EngineApp {
     const isTransit = this.mode === LocomotionMode.Transit;
     const rideView = isTransit ? this.transit.getRideView(this.activeTransitLineIndex) : null;
 
+    const boardingOut = this.boarding.update(
+      frameDt,
+      isDriving,
+      this.renderCharPos,
+      renderCharYaw,
+      this.renderVehPos,
+      this.renderVehQuat,
+      vehicleState.yaw,
+      this.boardingCallbacks,
+    );
+
     const activePosition = rideView
       ? rideView.position
-      : isDriving
-        ? this.renderVehPos
-        : this.renderCharPos;
+      : boardingOut.phase !== 'idle'
+        ? boardingOut.cameraFocusPos
+        : isDriving
+          ? this.renderVehPos
+          : this.renderCharPos;
     const activeYaw = rideView
       ? Math.atan2(rideView.forward.x, rideView.forward.z)
       : isDriving
         ? vehicleState.yaw
-        : renderCharYaw;
+        : boardingOut.overrideCharacter
+          ? boardingOut.charYaw
+          : renderCharYaw;
     const activeSpeedKmh = rideView
       ? rideView.speedKmh
       : isDriving
@@ -529,14 +643,38 @@ export class EngineApp {
 
     this.worldScene.syncCharacter({
       dt: frameDt,
-      position: this.renderCharPos,
-      yaw: renderCharYaw,
-      speedKmh: characterState.speedKmh,
-      isGrounded: characterState.isGrounded,
-      isJumpingUp: characterState.isJumpingUp,
-      sprinting: cmd.sprint,
-      visible: this.mode === LocomotionMode.OnFoot,
+      position: boardingOut.overrideCharacter ? boardingOut.charPos : this.renderCharPos,
+      yaw: boardingOut.overrideCharacter ? boardingOut.charYaw : renderCharYaw,
+      speedKmh: boardingOut.overrideCharacter ? boardingOut.charSpeedKmh : characterState.speedKmh,
+      isGrounded: boardingOut.overrideCharacter ? true : characterState.isGrounded,
+      isJumpingUp: boardingOut.overrideCharacter ? false : characterState.isJumpingUp,
+      sprinting: boardingOut.overrideCharacter ? false : cmd.sprint,
+      visible: isTransit ? false : boardingOut.charVisible,
     });
+    if (this.mode === LocomotionMode.OnFoot && !boardingOut.overrideCharacter) {
+      const stepCount = this.worldScene.drainCharacterFootsteps(this.footstepEventBuffer);
+      if (stepCount > 0) {
+        this.footWorldPos.set(
+          this.renderCharPos.x,
+          this.renderCharPos.y - 0.9,
+          this.renderCharPos.z,
+        );
+        const surface = this.groundSurface.classify(
+          characterState.groundColliderHandle,
+          this.footWorldPos.x,
+          this.footWorldPos.y,
+          this.footWorldPos.z,
+        );
+        for (let i = 0; i < stepCount; i += 1) {
+          this.spatialAudio.triggerFootstep({
+            kind: this.footstepEventBuffer[i],
+            surface,
+            position: this.footWorldPos,
+            speedKmh: characterState.speedKmh,
+          });
+        }
+      }
+    }
     this.worldScene.syncVehicle({
       dt: frameDt,
       position: this.renderVehPos,
@@ -544,11 +682,16 @@ export class EngineApp {
       wheels: vehicleState.wheels,
       speedKmh: vehicleState.speedKmh,
       forwardSpeedMs: vehicleState.forwardSpeedMs,
+      lateralSlipMs: vehicleState.lateralSlipMs,
       steering: vehicleState.steering,
       isBraking: vehicleState.isBraking,
+      isHandbraking: vehicleState.isHandbraking,
       isDusk: this.worldScene.getLightingPreset() === 'dusk',
       headlightsOn: this.headlightsOn,
-      occupied: isDriving,
+      occupied: isDriving || boardingOut.phase === 'entering_seat',
+      doorLeftTarget: boardingOut.doorLeftTarget,
+      doorRightTarget: boardingOut.doorRightTarget,
+      cameraQuaternion: this.cameraController.camera.quaternion,
     });
     this.worldScene.updateAtmosphereAndShadowFocus(this.elapsedSeconds, activePosition);
     const navRoute = this.minimap.getNavRouteSnapshot();
@@ -560,6 +703,7 @@ export class EngineApp {
       yaw: this.input.getCameraYaw(),
       pitch: this.input.getCameraPitch(),
       isDriving,
+      driveBlend: boardingOut.cameraDriveBlend,
       isTransit,
       speedKmh: activeSpeedKmh,
       occluders: isTransit ? [] : this.worldScene.occluders,
@@ -574,6 +718,7 @@ export class EngineApp {
       vehicle: {
         position: this.renderVehPos,
         speedKmh: vehicleState.speedKmh,
+        lateralSlipMs: vehicleState.lateralSlipMs,
         throttleInput: vehicleState.throttleInput,
         steering: vehicleState.steering,
         isBraking: vehicleState.isBraking,
@@ -628,9 +773,10 @@ export class EngineApp {
         posZ: activePosition.z,
         speedKmh: activeSpeedKmh,
         canToggleVehicle:
-          this.mode === LocomotionMode.Driving ||
-          characterState.position.distanceTo(vehicleState.position) <=
-            EngineApp.VEHICLE_INTERACT_RADIUS,
+          !this.boarding.isActive() &&
+          (this.mode === LocomotionMode.Driving ||
+            characterState.position.distanceTo(vehicleState.position) <=
+              EngineApp.VEHICLE_INTERACT_RADIUS),
         pointerLocked: this.input.isPointerLocked(),
         districtName,
         activeChunks: this.chunkStreamer.getActiveChunkCount(),

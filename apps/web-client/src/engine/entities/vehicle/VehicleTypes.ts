@@ -9,9 +9,14 @@ export interface VehicleSyncPayload {
   wheels: WheelVisualState[];
   speedKmh: number;
   forwardSpeedMs: number;
+  lateralSlipMs: number;
   steering: number;
   isBraking: boolean;
+  isHandbraking: boolean;
   isDusk: boolean;
   headlightsOn: boolean;
   occupied: boolean;
+  doorLeftTarget: number;
+  doorRightTarget: number;
+  cameraQuaternion: THREE.Quaternion;
 }

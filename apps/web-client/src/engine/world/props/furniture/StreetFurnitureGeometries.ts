@@ -156,43 +156,136 @@ export function buildLampHaloTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-export function buildBridgeRailUnitGeometry(): THREE.BufferGeometry {
-  const topBar = new THREE.BoxGeometry(0.11, 0.08, 1.0);
-  topBar.translate(0, 0.56, 0.5);
-  const midBar = new THREE.BoxGeometry(0.08, 0.06, 1.0);
-  midBar.translate(0, 0.28, 0.5);
-  const postA = new THREE.BoxGeometry(0.09, 0.6, 0.045);
-  postA.translate(0, 0.3, 0.025);
-  const postB = new THREE.BoxGeometry(0.09, 0.6, 0.045);
-  postB.translate(0, 0.3, 0.5);
+/** 沿斜接折线链生成连续焊接横梁网格（无分段接缝、无立柱随段长变形），支持单横梁波形栏与双横梁桥栏 */
+export function buildContinuousRailBeamGeometry(
+  chains: Array<{ points: Array<[number, number, number]> }>,
+  bars: ReadonlyArray<{ yCenter: number; height: number; width: number }>,
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
 
-  const merged = mergeSimpleGeometries(
-    [{ geom: topBar }, { geom: midBar }, { geom: postA }, { geom: postB }],
-    false,
-  );
-  topBar.dispose();
-  midBar.dispose();
-  postA.dispose();
-  postB.dispose();
-  return merged;
+  const pushQuad = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    p3: [number, number, number],
+  ): void => {
+    const ux = p1[0] - p0[0];
+    const uy = p1[1] - p0[1];
+    const uz = p1[2] - p0[2];
+    const vx = p3[0] - p0[0];
+    const vy = p3[1] - p0[1];
+    const vz = p3[2] - p0[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    nx /= nl;
+    ny /= nl;
+    nz /= nl;
+
+    const base = positions.length / 3;
+    positions.push(
+      p0[0], p0[1], p0[2],
+      p1[0], p1[1], p1[2],
+      p2[0], p2[1], p2[2],
+      p3[0], p3[1], p3[2],
+    );
+    normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  for (const chain of chains) {
+    const pts = chain.points;
+    if (pts.length < 2) {
+      continue;
+    }
+
+    // 预计算每个折线顶点的水平限幅斜接法向量，保证拐角截面顺畅衔接
+    const sideNormals: Array<[number, number]> = [];
+    for (let i = 0; i < pts.length; i += 1) {
+      let nx: number;
+      let nz: number;
+      if (i === 0) {
+        const dx = pts[1][0] - pts[0][0];
+        const dz = pts[1][2] - pts[0][2];
+        const l = Math.hypot(dx, dz) || 1;
+        nx = -dz / l;
+        nz = dx / l;
+      } else if (i === pts.length - 1) {
+        const dx = pts[i][0] - pts[i - 1][0];
+        const dz = pts[i][2] - pts[i - 1][2];
+        const l = Math.hypot(dx, dz) || 1;
+        nx = -dz / l;
+        nz = dx / l;
+      } else {
+        const dx0 = pts[i][0] - pts[i - 1][0];
+        const dz0 = pts[i][2] - pts[i - 1][2];
+        const l0 = Math.hypot(dx0, dz0) || 1;
+        const dx1 = pts[i + 1][0] - pts[i][0];
+        const dz1 = pts[i + 1][2] - pts[i][2];
+        const l1 = Math.hypot(dx1, dz1) || 1;
+        const bx = -dz0 / l0 - dz1 / l1;
+        const bz = dx0 / l0 + dx1 / l1;
+        const bl = Math.hypot(bx, bz);
+        if (bl < 1e-4) {
+          nx = -dz1 / l1;
+          nz = dx1 / l1;
+        } else {
+          const mx = bx / bl;
+          const mz = bz / bl;
+          const cosH = Math.max(0.5, mx * (-dz1 / l1) + mz * (dx1 / l1));
+          const scale = Math.min(1.4, 1 / cosH);
+          nx = mx * scale;
+          nz = mz * scale;
+        }
+      }
+      sideNormals.push([nx, nz]);
+    }
+
+    for (const bar of bars) {
+      const hw = bar.width * 0.5;
+      const hh = bar.height * 0.5;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const [nax, naz] = sideNormals[i];
+        const [nbx, nbz] = sideNormals[i + 1];
+
+        const alTop: [number, number, number] = [a[0] - nax * hw, a[1] + bar.yCenter + hh, a[2] - naz * hw];
+        const arTop: [number, number, number] = [a[0] + nax * hw, a[1] + bar.yCenter + hh, a[2] + naz * hw];
+        const alBot: [number, number, number] = [a[0] - nax * hw, a[1] + bar.yCenter - hh, a[2] - naz * hw];
+        const arBot: [number, number, number] = [a[0] + nax * hw, a[1] + bar.yCenter - hh, a[2] + naz * hw];
+
+        const blTop: [number, number, number] = [b[0] - nbx * hw, b[1] + bar.yCenter + hh, b[2] - nbz * hw];
+        const brTop: [number, number, number] = [b[0] + nbx * hw, b[1] + bar.yCenter + hh, b[2] + nbz * hw];
+        const blBot: [number, number, number] = [b[0] - nbx * hw, b[1] + bar.yCenter - hh, b[2] - nbz * hw];
+        const brBot: [number, number, number] = [b[0] + nbx * hw, b[1] + bar.yCenter - hh, b[2] + nbz * hw];
+
+        pushQuad(alTop, blTop, brTop, arTop);
+        pushQuad(arTop, brTop, brBot, arBot);
+        pushQuad(alBot, blBot, blTop, alTop);
+        pushQuad(arBot, brBot, blBot, alBot);
+      }
+    }
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geom.setIndex(indices);
+  geom.computeBoundingSphere();
+  return geom;
 }
 
-export function buildCliffRailUnitGeometry(): THREE.BufferGeometry {
-  const beam = new THREE.BoxGeometry(0.12, 0.28, 1.0);
-  beam.translate(0, 0.62, 0.5);
-  const postA = new THREE.BoxGeometry(0.1, 0.84, 0.055);
-  postA.translate(0, 0.4, 0.04);
-  const postB = new THREE.BoxGeometry(0.1, 0.84, 0.055);
-  postB.translate(0, 0.4, 0.52);
-
-  const merged = mergeSimpleGeometries(
-    [{ geom: beam }, { geom: postA }, { geom: postB }],
-    false,
-  );
-  beam.dispose();
-  postA.dispose();
-  postB.dispose();
-  return merged;
+/** 构造严格竖直、等粗等高的标准护栏钢立柱几何体（底部深埋 0.35m 稳固嵌入路缘压顶） */
+export function buildVerticalRailPostGeometry(isBridge: boolean): THREE.BufferGeometry {
+  const height = isBridge ? 0.68 : 1.05;
+  const width = isBridge ? 0.08 : 0.095;
+  const g = new THREE.BoxGeometry(width, height, width);
+  g.translate(0, isBridge ? 0.28 : 0.22, 0);
+  return g;
 }
 
 /** 构造重庆市树黄桷树的多杈粗壮树干几何体 */

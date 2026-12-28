@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { FootstepEventKind } from '@/engine/audio/FootstepAudioSynth';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
 import { CharacterAnimator } from '@/engine/entities/character/CharacterAnimator';
 import type {
@@ -52,6 +53,14 @@ export class HeroCharacterActor {
         payload.sprinting,
       );
     }
+  }
+
+  public drainFootstepEvents(out: FootstepEventKind[]): number {
+    if (!this.animator || !this.root.visible) {
+      out.length = 0;
+      return 0;
+    }
+    return this.animator.drainFootstepEvents(out);
   }
 
   public getAnimState(): CharacterAnimState {

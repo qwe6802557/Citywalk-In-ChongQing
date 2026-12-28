@@ -1,11 +1,16 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
+import {
+  VehicleDoorRig,
+  type VehicleDoorSide,
+} from '@/engine/entities/vehicle/VehicleDoorRig';
+import { VehicleDriftFx } from '@/engine/entities/vehicle/VehicleDriftFx';
 import { VehicleLightingRig } from '@/engine/entities/vehicle/VehicleLightingRig';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
 
 /**
- * 承载 Blender 5.1 导出的主角专属山城越野 SUV 实体
- * 集成四轮独立转向/悬挂旋转、加减速与过弯车体俯仰侧倾惯性，以及真实双车头聚光灯和动态刹车尾灯
+ * 承载 Blender 5.3 导出的主角专属山城超跑实体
+ * 集成四轮独立转向/悬挂旋转、真实 A 柱铰链左右车门、加减速过弯俯仰侧倾、双聚光车灯及手刹漂移胎印烟尘
  */
 export class HeroVehicleActor {
   public readonly root = new THREE.Group();
@@ -13,6 +18,8 @@ export class HeroVehicleActor {
   private readonly wheelPivots: THREE.Group[] = [];
   private readonly wheelSpinGroups: THREE.Group[] = [];
   private lightingRig: VehicleLightingRig | null = null;
+  private doorRig: VehicleDoorRig | null = null;
+  private driftFx: VehicleDriftFx | null = null;
 
   private prevForwardSpeedMs = 0;
   private smoothedPitch = 0;
@@ -30,6 +37,8 @@ export class HeroVehicleActor {
 
     // 多材质 glTF 网格会被 GLTFLoader 解析为 THREE.Group，且节点自身携带 Meshopt 顶点反量化变换，须按 Object3D 原样挂载
     const chassisNode = gltf.scene.getObjectByName('Chassis_Body');
+    const doorLeftNode = gltf.scene.getObjectByName('Door_L');
+    const doorRightNode = gltf.scene.getObjectByName('Door_R');
     const headlightNode = gltf.scene.getObjectByName('Lamp_Headlights');
     const brakelightNode = gltf.scene.getObjectByName('Lamp_Brakelights');
     const wheelTemplateL = gltf.scene.getObjectByName('Wheel_Unit_L');
@@ -37,15 +46,18 @@ export class HeroVehicleActor {
 
     if (
       !chassisNode ||
+      !doorLeftNode ||
+      !doorRightNode ||
       !headlightNode ||
       !brakelightNode ||
       !wheelTemplateL ||
       !wheelTemplateR
     ) {
-      throw new Error('山城越野车 GLB 缺少必需的车身、车灯或左右独立车轮节点');
+      throw new Error('山城超跑 GLB 缺少必需的车身、左右车门、车灯或独立车轮节点');
     }
 
     this.chassisTiltGroup.add(chassisNode, headlightNode, brakelightNode);
+    this.doorRig = new VehicleDoorRig(this.chassisTiltGroup, doorLeftNode, doorRightNode);
 
     this.lightingRig = new VehicleLightingRig(
       this.chassisTiltGroup,
@@ -74,7 +86,28 @@ export class HeroVehicleActor {
       this.wheelSpinGroups.push(spinGroup);
     }
 
+    this.driftFx = new VehicleDriftFx(scene);
     scene.add(this.root);
+  }
+
+  public resetEffects(): void {
+    this.driftFx?.resetTrails();
+  }
+
+  public pulseBoardingDip(side: VehicleDoorSide, strength = 1): void {
+    this.doorRig?.pulseSuspensionRoll(side, strength);
+  }
+
+  public getDoorWorldPosition(side: VehicleDoorSide, out: THREE.Vector3): THREE.Vector3 {
+    if (this.doorRig) {
+      return this.doorRig.getDoorWorldPosition(side, out);
+    }
+    return out.copy(this.root.position);
+  }
+
+  public dispose(): void {
+    this.driftFx?.dispose();
+    this.driftFx = null;
   }
 
   public update(payload: VehicleSyncPayload): void {
@@ -112,7 +145,14 @@ export class HeroVehicleActor {
     const smoothAlpha = 1 - Math.exp(-10 * safeDt);
     this.smoothedPitch = THREE.MathUtils.lerp(this.smoothedPitch, targetPitch, smoothAlpha);
     this.smoothedRoll = THREE.MathUtils.lerp(this.smoothedRoll, targetRoll, smoothAlpha);
-    this.chassisTiltGroup.rotation.set(this.smoothedPitch, 0, this.smoothedRoll);
+    const doorDipRoll = this.doorRig
+      ? this.doorRig.update(safeDt, payload.doorLeftTarget, payload.doorRightTarget)
+      : 0;
+    this.chassisTiltGroup.rotation.set(
+      this.smoothedPitch,
+      0,
+      this.smoothedRoll + doorDipRoll,
+    );
 
     this.lightingRig?.update(
       safeDt,
@@ -121,5 +161,16 @@ export class HeroVehicleActor {
       payload.isBraking,
       payload.occupied,
     );
+    this.driftFx?.update({
+      dt: safeDt,
+      wheels: payload.wheels,
+      speedKmh: payload.speedKmh,
+      lateralSlipMs: payload.lateralSlipMs,
+      isBraking: payload.isBraking,
+      isHandbraking: payload.isHandbraking,
+      occupied: payload.occupied,
+      isDusk: payload.isDusk,
+      cameraQuaternion: payload.cameraQuaternion,
+    });
   }
 }

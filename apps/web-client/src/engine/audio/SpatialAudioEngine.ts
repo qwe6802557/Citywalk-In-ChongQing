@@ -4,6 +4,10 @@ import {
   type AmbientAudioFrame,
 } from '@/engine/audio/AmbientAudioSynth';
 import {
+  FootstepAudioSynth,
+  type FootstepAudioEvent,
+} from '@/engine/audio/FootstepAudioSynth';
+import {
   TransitAudioSynth,
   type TransitAudioSource,
 } from '@/engine/audio/TransitAudioSynth';
@@ -11,6 +15,10 @@ import {
   VehicleAudioSynth,
   type VehicleAudioFrame,
 } from '@/engine/audio/VehicleAudioSynth';
+import {
+  VehicleDoorAudioSynth,
+  type VehicleDoorSoundAction,
+} from '@/engine/audio/VehicleDoorAudioSynth';
 
 /** 空间音效引擎每帧更新总载荷 */
 export interface SpatialAudioFramePayload {
@@ -62,6 +70,8 @@ export class SpatialAudioEngine {
   private vehicleSynth: VehicleAudioSynth | null = null;
   private transitSynth: TransitAudioSynth | null = null;
   private ambientSynth: AmbientAudioSynth | null = null;
+  private footstepSynth: FootstepAudioSynth | null = null;
+  private doorSynth: VehicleDoorAudioSynth | null = null;
 
   private muted = false;
   private unlocked = false;
@@ -98,6 +108,22 @@ export class SpatialAudioEngine {
     }
     this.syncMasterGain();
     return this.muted;
+  }
+
+  /** 触发一次空间定位的多材质脚步或落地重踏声 */
+  public triggerFootstep(event: FootstepAudioEvent): void {
+    if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {
+      return;
+    }
+    this.footstepSynth?.trigger(event);
+  }
+
+  /** 触发一次空间定位的超跑车门开启解扣或厚重关门闷响 */
+  public triggerVehicleDoor(action: VehicleDoorSoundAction, worldPos: THREE.Vector3): void {
+    if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {
+      return;
+    }
+    this.doorSynth?.trigger(action, worldPos);
   }
 
   /** 每帧同步相机三维听觉姿态并驱动载具、轨道列车与两江环境声景 */
@@ -153,9 +179,13 @@ export class SpatialAudioEngine {
     this.vehicleSynth?.dispose();
     this.transitSynth?.dispose();
     this.ambientSynth?.dispose();
+    this.footstepSynth?.dispose();
+    this.doorSynth?.dispose();
     this.vehicleSynth = null;
     this.transitSynth = null;
     this.ambientSynth = null;
+    this.footstepSynth = null;
+    this.doorSynth = null;
 
     this.masterGain?.disconnect();
     this.compressor?.disconnect();
@@ -188,6 +218,8 @@ export class SpatialAudioEngine {
       this.vehicleSynth = new VehicleAudioSynth(ctx, masterGain, pinkNoise);
       this.transitSynth = new TransitAudioSynth(ctx, masterGain, pinkNoise);
       this.ambientSynth = new AmbientAudioSynth(ctx, masterGain, pinkNoise);
+      this.footstepSynth = new FootstepAudioSynth(ctx, masterGain, pinkNoise);
+      this.doorSynth = new VehicleDoorAudioSynth(ctx, masterGain, pinkNoise);
 
       this.ctx = ctx;
       this.masterGain = masterGain;

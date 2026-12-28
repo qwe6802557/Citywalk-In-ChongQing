@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
 import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import type { TrafficLaneDescriptor } from '@/engine/traffic/signals/IntersectionDetector';
+import type { TrafficSignalQuery } from '@/engine/traffic/signals/TrafficSignalSystem';
 import type { LightingPreset } from '@/game/types';
 
 interface DirectedLane {
@@ -57,6 +59,7 @@ export class CityTrafficSystem {
   private readonly entryLaneIds: number[] = [];
   private readonly featuredBridgeLaneIds: number[] = [];
   private readonly agents: AiVehicleAgent[] = [];
+  private signalQuery: TrafficSignalQuery | null = null;
 
   private hullMesh!: THREE.InstancedMesh;
   private cabinMesh!: THREE.InstancedMesh;
@@ -102,6 +105,14 @@ export class CityTrafficSystem {
     await this.createInstancedBatches(scene, assetLoader);
     this.spawnVehicles();
     this.updateInstancedBuffers();
+  }
+
+  public getLaneDescriptors(): readonly TrafficLaneDescriptor[] {
+    return this.lanes;
+  }
+
+  public setSignalQuery(query: TrafficSignalQuery | null): void {
+    this.signalQuery = query;
   }
 
   public update(
@@ -195,6 +206,18 @@ export class CityTrafficSystem {
               minGap = crossGap;
               leadSpeed = Math.max(0, other.speedMs * ag.forward.dot(other.forward));
             }
+          }
+        }
+      }
+
+      // 路口红绿灯停止线虚拟静止前车并入 IDM 纵向跟车模型，实现自然减速亮刹车灯排队
+      if (this.signalQuery) {
+        const stopDist = this.signalQuery.getStopDistanceForLane(ag.laneId, ag.s);
+        if (stopDist < 28) {
+          const signalGap = Math.max(0, stopDist - 2.35);
+          if (signalGap < minGap) {
+            minGap = signalGap;
+            leadSpeed = 0;
           }
         }
       }

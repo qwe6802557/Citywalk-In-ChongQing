@@ -4,6 +4,7 @@ import type * as THREE from 'three';
 export interface VehicleAudioFrame {
   position: THREE.Vector3;
   speedKmh: number;
+  lateralSlipMs: number;
   throttleInput: number;
   steering: number;
   isBraking: boolean;
@@ -198,12 +199,14 @@ export class VehicleAudioSynth {
       smooth,
     );
 
-    // 仅在高速手刹漂移、急刹或高侧向转向时拉起橡胶胎噪
+    // 仅在高速手刹漂移、急刹或高侧向滑移时拉起橡胶胎噪
     const speedFactor = Math.max(0, Math.min(1, (frame.speedKmh - 10) / 48));
     let skidIntensity = 0;
     if (frame.occupied && speedFactor > 0.02) {
       if (frame.isHandbraking) {
         skidIntensity = 0.34 * speedFactor * (0.65 + Math.min(0.65, Math.abs(frame.steering) * 1.4));
+      } else if (frame.lateralSlipMs > 2.8) {
+        skidIntensity = Math.min(0.28, (frame.lateralSlipMs - 2.6) * 0.048) * speedFactor;
       } else if (frame.isBraking && frame.speedKmh > 28) {
         skidIntensity = 0.16 * speedFactor;
       } else if (frame.speedKmh > 46 && Math.abs(frame.steering) > 0.22) {

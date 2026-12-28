@@ -10,6 +10,8 @@ export interface WheelVisualState {
   steering: number;
   rotation: number;
   radius: number;
+  isInContact: boolean;
+  contactPoint: THREE.Vector3;
 }
 
 /** 步行角色单步物理推进后的运动与接地状态快照 */
@@ -19,6 +21,7 @@ export interface CharacterPhysicsState {
   speedKmh: number;
   isGrounded: boolean;
   isJumpingUp: boolean;
+  groundColliderHandle: number | null;
 }
 
 /** 四轮射线悬挂载具单步物理推进后的空间姿态与制动遥测快照 */
@@ -28,6 +31,7 @@ export interface VehiclePhysicsState {
   yaw: number;
   speedKmh: number;
   forwardSpeedMs: number;
+  lateralSlipMs: number;
   steering: number;
   throttleInput: number;
   isBraking: boolean;
@@ -58,6 +62,7 @@ export class PhysicsWorld {
   private charVelZ = 0;
   private lastCharacterSpeedKmh = 0;
   private lastCharacterGrounded = true;
+  private lastGroundColliderHandle: number | null = null;
   private currentSteering = 0;
   private lastThrottleInput = 0;
   private lastVehicleBraking = false;
@@ -157,6 +162,7 @@ export class PhysicsWorld {
         speedKmh: active ? this.lastCharacterSpeedKmh : 0,
         isGrounded: active ? this.lastCharacterGrounded : true,
         isJumpingUp: active && this.characterVerticalVelocity > 1.0,
+        groundColliderHandle: active ? this.lastGroundColliderHandle : null,
       };
     }
 
@@ -215,6 +221,21 @@ export class PhysicsWorld {
 
     const applied = this.characterController.computedMovement();
     const nowGrounded = this.characterController.computedGrounded();
+    let bestFloorHandle: number | null = null;
+    let bestFloorNormalY = 0.45;
+    const collisionCount = this.characterController.numComputedCollisions();
+    for (let i = 0; i < collisionCount; i += 1) {
+      const col = this.characterController.computedCollision(i);
+      if (col?.collider && col.normal1.y > bestFloorNormalY) {
+        bestFloorNormalY = col.normal1.y;
+        bestFloorHandle = col.collider.handle;
+      }
+    }
+    if (bestFloorHandle !== null) {
+      this.lastGroundColliderHandle = bestFloorHandle;
+    } else if (!nowGrounded) {
+      this.lastGroundColliderHandle = null;
+    }
     const currentPos = this.characterBody.translation();
     const nextPos = {
       x: currentPos.x + applied.x,
@@ -238,6 +259,7 @@ export class PhysicsWorld {
       speedKmh: this.lastCharacterSpeedKmh,
       isGrounded: nowGrounded,
       isJumpingUp: this.characterVerticalVelocity > 1.2,
+      groundColliderHandle: this.lastGroundColliderHandle,
     };
   }
 
@@ -378,6 +400,12 @@ export class PhysicsWorld {
     const linvel = this.chassisBody.linvel();
     const rawPlanarSpeed = sleepingNow ? 0 : Math.hypot(linvel.x, linvel.z);
     const totalSpeedKmh = rawPlanarSpeed < 0.12 ? 0 : rawPlanarSpeed * 3.6;
+    const rightVec = new THREE.Vector3(1, 0, 0).applyQuaternion(quat);
+    const lateralSlipMs = sleepingNow
+      ? 0
+      : Math.abs(
+          linvel.x * rightVec.x + linvel.y * rightVec.y + linvel.z * rightVec.z,
+        );
 
     const wheels: WheelVisualState[] = [];
     for (let i = 0; i < 4; i += 1) {
@@ -385,6 +413,8 @@ export class PhysicsWorld {
       const radius = this.vehicleController.wheelRadius(i) ?? 0.42;
       const suspLen = this.vehicleController.wheelSuspensionLength(i) ?? 0.35;
       const steering = this.vehicleController.wheelSteering(i) ?? 0;
+      const isInContact = this.vehicleController.wheelIsInContact(i);
+      const rawContact = isInContact ? this.vehicleController.wheelContactPoint(i) : null;
       const rearHandbrakeLocked = occupied && cmd.jumpOrHandbrake && i >= 2;
       if (dt > 0 && forwardDisp !== 0 && !rearHandbrakeLocked) {
         this.wheelRotationAngles[i] += forwardDisp / radius;
@@ -396,6 +426,10 @@ export class PhysicsWorld {
         steering,
         rotation: this.wheelRotationAngles[i],
         radius,
+        isInContact,
+        contactPoint: rawContact
+          ? new THREE.Vector3(rawContact.x, rawContact.y, rawContact.z)
+          : new THREE.Vector3(),
       });
     }
 
@@ -405,6 +439,7 @@ export class PhysicsWorld {
       yaw: headingYaw,
       speedKmh: totalSpeedKmh,
       forwardSpeedMs: this.lastEffectiveForwardMs,
+      lateralSlipMs,
       steering: this.currentSteering,
       throttleInput: this.lastThrottleInput,
       isBraking: this.lastVehicleBraking,
@@ -413,8 +448,33 @@ export class PhysicsWorld {
     };
   }
 
-  /** 上车时挂起角色胶囊碰撞并置于车身位置，下车时在左侧车门安全空位恢复角色 */
-  public setDrivingMode(enteringVehicle: boolean): void {
+  /** 检测载具指定侧（+1 左侧主驾 / -1 右侧副驾）门外 2.25m 是否紧贴墙体或护栏阻挡 */
+  public isVehicleSideBlocked(sideSign: 1 | -1): boolean {
+    const vPos = this.chassisBody.translation();
+    const vRot = this.chassisBody.rotation();
+    const quat = new THREE.Quaternion(vRot.x, vRot.y, vRot.z, vRot.w);
+    const sideDir = new THREE.Vector3(sideSign, 0, 0).applyQuaternion(quat).normalize();
+    const origin = { x: vPos.x, y: vPos.y + 0.55, z: vPos.z };
+    const ray = new RAPIER.Ray(origin, { x: sideDir.x, y: sideDir.y, z: sideDir.z });
+    const hit = this.world.castRay(
+      ray,
+      2.3,
+      true,
+      undefined,
+      undefined,
+      this.chassisCollider,
+      this.chassisBody,
+      (collider) => collider.handle !== this.characterCollider.handle,
+    );
+    return hit !== null && hit.timeOfImpact > 0.35;
+  }
+
+  /** 上车时挂起角色胶囊碰撞并置于车身位置，下车时在指定侧安全车门空位恢复角色 */
+  public setDrivingMode(
+    enteringVehicle: boolean,
+    exitSideSign: 1 | -1 = 1,
+    exitYaw?: number,
+  ): void {
     this.charVelX = 0;
     this.charVelZ = 0;
     this.lastCharacterSpeedKmh = 0;
@@ -429,7 +489,7 @@ export class PhysicsWorld {
     const vPos = this.chassisBody.translation();
     const vRot = this.chassisBody.rotation();
     const quat = new THREE.Quaternion(vRot.x, vRot.y, vRot.z, vRot.w);
-    const exitOffset = new THREE.Vector3(2.25, 0.72, 0).applyQuaternion(quat);
+    const exitOffset = new THREE.Vector3(exitSideSign * 2.15, 0.72, -0.08).applyQuaternion(quat);
 
     const dropPos = {
       x: vPos.x + exitOffset.x,
@@ -438,6 +498,9 @@ export class PhysicsWorld {
     };
     this.characterBody.setTranslation(dropPos, true);
     this.characterBody.setNextKinematicTranslation(dropPos);
+    if (exitYaw !== undefined) {
+      this.characterYaw = exitYaw;
+    }
     this.characterVerticalVelocity = 0;
     this.characterCollider.setEnabled(true);
   }
@@ -456,6 +519,7 @@ export class PhysicsWorld {
     this.characterVerticalVelocity = 0;
     this.lastCharacterSpeedKmh = 0;
     this.lastCharacterGrounded = true;
+    this.lastGroundColliderHandle = null;
     this.currentSteering = 0;
     this.lastThrottleInput = 0;
     this.lastVehicleBraking = false;

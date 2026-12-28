@@ -12,6 +12,7 @@ export class ThirdPersonCamera {
   private readonly pivotTarget = new THREE.Vector3();
   private readonly rayDirection = new THREE.Vector3();
   private readonly raycaster = new THREE.Raycaster();
+  private smoothedDriveBlend = 0;
 
   /** 相机与遮挡墙面保持的最小安全净距，防止近裁剪面穿墙看到吊脚楼或桥体内部 */
   private static readonly WALL_CLEARANCE_METERS = 0.42;
@@ -34,6 +35,7 @@ export class ThirdPersonCamera {
     yaw: number;
     pitch: number;
     isDriving: boolean;
+    driveBlend?: number;
     isTransit?: boolean;
     speedKmh: number;
     occluders: THREE.Object3D[];
@@ -44,6 +46,7 @@ export class ThirdPersonCamera {
       yaw,
       pitch,
       isDriving,
+      driveBlend = isDriving ? 1 : 0,
       isTransit = false,
       speedKmh,
       occluders,
@@ -74,9 +77,16 @@ export class ThirdPersonCamera {
       return;
     }
 
-    const verticalOffset = isDriving ? 1.75 : 1.55;
-    const baseArmLength = isDriving ? 7.6 : 4.6;
-    const speedPullback = isDriving ? Math.min(2.4, speedKmh * 0.025) : 0;
+    this.smoothedDriveBlend = THREE.MathUtils.lerp(
+      this.smoothedDriveBlend,
+      THREE.MathUtils.clamp(driveBlend, 0, 1),
+      1 - Math.exp(-8.5 * Math.max(0.001, dt)),
+    );
+    const blend = this.smoothedDriveBlend;
+
+    const verticalOffset = THREE.MathUtils.lerp(1.55, 1.75, blend);
+    const baseArmLength = THREE.MathUtils.lerp(4.6, 7.6, blend);
+    const speedPullback = blend * Math.min(2.4, speedKmh * 0.025);
     const maxArmLength = baseArmLength + speedPullback;
 
     this.pivotTarget.set(
@@ -116,7 +126,7 @@ export class ThirdPersonCamera {
     this.currentLookAt.lerp(this.pivotTarget, lookLerp);
     this.camera.lookAt(this.currentLookAt);
 
-    const targetFov = isDriving ? 62 + Math.min(14, speedKmh * 0.14) : 58;
+    const targetFov = THREE.MathUtils.lerp(58, 62 + Math.min(14, speedKmh * 0.14), blend);
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, 1 - Math.exp(-8 * dt));
       this.camera.updateProjectionMatrix();

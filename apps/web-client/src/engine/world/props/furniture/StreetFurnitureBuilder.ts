@@ -2,24 +2,22 @@ import * as THREE from 'three';
 import type { RadarPackData } from '@/engine/minimap/RadarTypes';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 import {
-  buildBridgeRailUnitGeometry,
-  buildCliffRailUnitGeometry,
+  buildContinuousRailBeamGeometry,
   buildHuangjueCanopyGeometry,
   buildHuangjueTrunkGeometry,
   buildLampBulbGeometry,
   buildLampHaloGeometry,
   buildLampHaloTexture,
   buildLampPoleGeometry,
+  buildVerticalRailPostGeometry,
 } from '@/engine/world/props/furniture/StreetFurnitureGeometries';
 import {
   computeStreetFurnitureLayout,
-  type GuardrailPlacement,
+  type GuardrailChain,
   type HuangjueTreePlacement,
   type StreetLampPlacement,
 } from '@/engine/world/props/furniture/StreetFurnitureLayout';
 import type { LightingPreset } from '@/game/types';
-
-const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 /**
  * 重庆全城街头烟火气 InstancedMesh 道具系统：
@@ -48,8 +46,8 @@ export class StreetFurnitureBuilder {
   ): void {
     const layout = computeStreetFurnitureLayout(pack, viewpoints, sampleTerrainY);
     this.buildLamps(layout.lamps);
-    this.buildGuardrails(layout.bridgeRails, true);
-    this.buildGuardrails(layout.cliffRails, false);
+    this.buildGuardrailChains(layout.bridgeRailChains, true);
+    this.buildGuardrailChains(layout.cliffRailChains, false);
     this.buildTrees(layout.trees);
     this.setupDynamicLampLightPool();
 
@@ -198,57 +196,97 @@ export class StreetFurnitureBuilder {
     this.disposables.push(poleGeom, poleMat, bulbGeom, bulbMat, haloGeom, haloTex, haloMat);
   }
 
-  private buildGuardrails(rails: GuardrailPlacement[], isBridge: boolean): void {
-    if (rails.length === 0) {
+  /** 构建连续顺滑斜接横梁 + 严格竖直等距立柱护栏（消除立柱歪倒、拉宽与断牙） */
+  private buildGuardrailChains(chains: GuardrailChain[], isBridge: boolean): void {
+    if (chains.length === 0) {
       return;
     }
 
-    const geom = isBridge ? buildBridgeRailUnitGeometry() : buildCliffRailUnitGeometry();
-    const mat = new THREE.MeshStandardMaterial({
+    const bars = isBridge
+      ? [
+          { yCenter: 0.56, height: 0.08, width: 0.1 },
+          { yCenter: 0.28, height: 0.06, width: 0.08 },
+        ]
+      : [
+          { yCenter: 0.64, height: 0.26, width: 0.1 },
+          { yCenter: 0.34, height: 0.07, width: 0.07 },
+        ];
+
+    const beamGeom = buildContinuousRailBeamGeometry(chains, bars);
+    const beamMat = new THREE.MeshStandardMaterial({
       color: isBridge ? '#98a6b5' : '#cbd5e1',
       roughness: isBridge ? 0.36 : 0.42,
-      metalness: isBridge ? 0.68 : 0.62,
+      metalness: isBridge ? 0.68 : 0.58,
     });
-    const inst = new THREE.InstancedMesh(geom, mat, rails.length);
-    inst.castShadow = false;
-    inst.receiveShadow = true;
-    inst.frustumCulled = false;
+    const beamMesh = new THREE.Mesh(beamGeom, beamMat);
+    beamMesh.receiveShadow = true;
+    beamMesh.castShadow = false;
+    beamMesh.frustumCulled = false;
+    this.root.add(beamMesh);
 
-    const zAxis = new THREE.Vector3();
-    const xAxis = new THREE.Vector3();
-    const yAxis = new THREE.Vector3();
-    const mat4 = new THREE.Matrix4();
-    const scaleVec = new THREE.Vector3();
-
-    for (let i = 0; i < rails.length; i += 1) {
-      const r = rails[i];
-      zAxis.set(r.bx - r.ax, r.by - r.ay, r.bz - r.az);
-      const len = zAxis.length();
-      if (len < 0.2) {
-        mat4.makeScale(0, 0, 0);
-        inst.setMatrixAt(i, mat4);
-        continue;
+    const postSpacing = isBridge ? 2.8 : 3.0;
+    const postPositions: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+    for (const chain of chains) {
+      const pts = chain.points;
+      let distAcc = 0;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const dz = b[2] - a[2];
+        const horiz = Math.hypot(dx, dz);
+        if (horiz < 0.2) {
+          continue;
+        }
+        const yaw = Math.atan2(dx, dz);
+        if (i === 0) {
+          postPositions.push({ x: a[0], y: a[1], z: a[2], yaw });
+        }
+        let cursor = postSpacing - distAcc;
+        while (cursor <= horiz) {
+          const t = cursor / horiz;
+          postPositions.push({
+            x: a[0] + dx * t,
+            y: a[1] + dy * t,
+            z: a[2] + dz * t,
+            yaw,
+          });
+          cursor += postSpacing;
+        }
+        distAcc = (distAcc + horiz) % postSpacing;
+        if (i === pts.length - 2 && distAcc > 0.7) {
+          postPositions.push({ x: b[0], y: b[1], z: b[2], yaw });
+        }
       }
-      zAxis.divideScalar(len);
-      xAxis.crossVectors(WORLD_UP, zAxis);
-      if (xAxis.lengthSq() < 1e-5) {
-        xAxis.set(1, 0, 0);
-      } else {
-        xAxis.normalize();
-      }
-      yAxis.crossVectors(zAxis, xAxis).normalize();
-
-      mat4.makeBasis(xAxis, yAxis, zAxis);
-      scaleVec.set(1, 1, len);
-      mat4.scale(scaleVec);
-      mat4.setPosition(r.ax, r.ay, r.az);
-      inst.setMatrixAt(i, mat4);
     }
 
-    inst.instanceMatrix.needsUpdate = true;
-    inst.computeBoundingSphere();
-    this.root.add(inst);
-    this.disposables.push(geom, mat);
+    const postGeom = buildVerticalRailPostGeometry(isBridge);
+    const postMat = new THREE.MeshStandardMaterial({
+      color: isBridge ? '#64748b' : '#7b8794',
+      roughness: 0.48,
+      metalness: 0.64,
+    });
+    const postInst = new THREE.InstancedMesh(postGeom, postMat, Math.max(1, postPositions.length));
+    postInst.receiveShadow = true;
+    postInst.castShadow = false;
+    postInst.frustumCulled = false;
+
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < postPositions.length; i += 1) {
+      const p = postPositions[i];
+      dummy.position.set(p.x, p.y, p.z);
+      // 严格仅绕 Y 轴朝向路线切线，保证全城山坡上所有立柱 100% 垂直于重力方向
+      dummy.rotation.set(0, p.yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      postInst.setMatrixAt(i, dummy.matrix);
+    }
+    postInst.instanceMatrix.needsUpdate = true;
+    postInst.computeBoundingSphere();
+
+    this.root.add(postInst);
+    this.disposables.push(beamGeom, beamMat, postGeom, postMat);
   }
 
   private buildTrees(trees: HuangjueTreePlacement[]): void {
