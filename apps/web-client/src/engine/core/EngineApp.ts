@@ -11,8 +11,8 @@ import {
 } from '@/engine/ecs/WorldEcs';
 import { NavMeshManager } from '@/engine/navigation/NavMeshManager';
 import { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
-import { ChongqingPreviewScene } from '@/engine/world/ChongqingPreviewScene';
 import { ChunkStreamer } from '@/engine/world/ChunkStreamer';
+import { YuzhongWorldScene } from '@/engine/world/YuzhongWorldScene';
 import { InputController } from '@/game/InputController';
 import type { GraphicsBackend, HudSnapshot } from '@/game/types';
 
@@ -33,7 +33,7 @@ export class EngineApp {
   private readonly physics = new PhysicsWorld();
   private readonly navMesh = new NavMeshManager();
   private readonly chunkStreamer = new ChunkStreamer(256, 1);
-  private readonly previewScene = new ChongqingPreviewScene();
+  private readonly worldScene = new YuzhongWorldScene();
   private readonly ecs: GameEcsRegistry = createGameEcsRegistry();
 
   private cameraController!: ThirdPersonCamera;
@@ -41,6 +41,7 @@ export class EngineApp {
   private assetLoader!: AssetLoader;
 
   private mode: LocomotionMode = LocomotionMode.OnFoot;
+  private elevationDatum = 168.0;
   private running = false;
   private rafId = 0;
 
@@ -53,10 +54,8 @@ export class EngineApp {
 
   /** 物理仿真固定步长（60Hz），确保上下坡悬挂与跨步计算在不同刷新率屏幕下表现一致 */
   private static readonly FIXED_PHYSICS_DT = 1 / 60;
-  /** 渝中滨江路基准海拔（米），用于计算山城真实高程读数 */
-  private static readonly CHONGQING_BASE_ELEVATION = 180;
   /** 允许按 F 键触发开关车门的最大交互距离（米） */
-  private static readonly VEHICLE_INTERACT_RADIUS = 4.5;
+  private static readonly VEHICLE_INTERACT_RADIUS = 5.5;
 
   private readonly onResizeBound: () => void;
 
@@ -84,19 +83,30 @@ export class EngineApp {
 
     this.container.appendChild(this.renderer.domElement);
 
+    this.assetLoader = new AssetLoader(this.renderer);
+    const meta = await this.worldScene.load(this.scene, this.assetLoader);
+    this.elevationDatum = meta.elevationDatum;
+
+    const charSpawn = new THREE.Vector3(meta.spawn.x, meta.spawn.y, meta.spawn.z);
+    const vehSpawn = new THREE.Vector3(
+      meta.spawn.vehicleX,
+      meta.spawn.vehicleY,
+      meta.spawn.vehicleZ,
+    );
+
     await Promise.all([
-      this.physics.initialize(),
+      this.physics.initialize(charSpawn, vehSpawn, meta.spawn.yaw),
       this.navMesh.initialize(),
     ]);
 
-    this.assetLoader = new AssetLoader(this.renderer);
+    this.worldScene.bindPhysics(this.physics);
+    this.navMesh.buildFromWalkableMeshes(this.worldScene.roadColliderMeshes);
+
     this.cameraController = new ThirdPersonCamera(
       this.container.clientWidth / Math.max(1, this.container.clientHeight),
     );
     this.input = new InputController(this.renderer.domElement);
-
-    this.previewScene.build(this.scene, this.physics);
-    this.navMesh.buildFromWalkableMeshes(this.previewScene.walkableMeshes);
+    this.input.setCameraYaw(meta.spawn.yaw + Math.PI);
 
     window.addEventListener('resize', this.onResizeBound);
 
@@ -204,13 +214,13 @@ export class EngineApp {
 
     this.chunkStreamer.updateFocusPosition(activePosition.x, activePosition.z);
 
-    this.previewScene.syncCharacter(characterState.position, characterState.yaw, !isDriving);
-    this.previewScene.syncVehicle(
+    this.worldScene.syncCharacter(characterState.position, characterState.yaw, !isDriving);
+    this.worldScene.syncVehicle(
       vehicleState.position,
       vehicleState.quaternion,
       vehicleState.wheels,
     );
-    this.previewScene.updateAtmosphere(this.elapsedSeconds);
+    this.worldScene.updateAtmosphereAndShadowFocus(this.elapsedSeconds, activePosition);
 
     this.cameraController.update({
       dt: frameDt,
@@ -219,7 +229,7 @@ export class EngineApp {
       pitch: this.input.getCameraPitch(),
       isDriving,
       speedKmh: activeSpeedKmh,
-      occluders: this.previewScene.occluders,
+      occluders: this.worldScene.occluders,
     });
 
     this.renderer.render(this.scene, this.cameraController.camera);
@@ -227,18 +237,16 @@ export class EngineApp {
     this.hudEmitAccumulator += frameDt;
     if (this.hudEmitAccumulator >= 1 / 12) {
       this.hudEmitAccumulator = 0;
-      const districtName =
-        activePosition.z < -30
-          ? '渝中区 · 千厮门跨江大桥'
-          : activePosition.y > 6
-            ? '渝中区 · 魁星上层观景平街'
-            : '渝中区 · 嘉陵江滨江路示范段';
+      const districtName = this.worldScene.resolveDistrictName(
+        activePosition.x,
+        activePosition.z,
+      );
 
       this.onHudUpdate({
         backend: this.backendType,
         fps: Math.round(this.smoothedFps),
         mode: this.mode,
-        elevationMeters: EngineApp.CHONGQING_BASE_ELEVATION + activePosition.y,
+        elevationMeters: this.elevationDatum + activePosition.y,
         posX: activePosition.x,
         posZ: activePosition.z,
         speedKmh: activeSpeedKmh,

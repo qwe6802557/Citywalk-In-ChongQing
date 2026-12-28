@@ -72,6 +72,10 @@ export class InputController {
     this.targetElement.addEventListener('click', this.onClickBound);
   }
 
+  public setCameraYaw(yaw: number): void {
+    this.yaw = yaw;
+  }
+
   public getCameraYaw(): number {
     return this.yaw;
   }

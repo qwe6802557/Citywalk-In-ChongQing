@@ -7,18 +7,19 @@ import GameHud from '@/ui/GameHud.vue';
 
 const viewportRef = ref<HTMLDivElement | null>(null);
 const bootError = ref<string>('');
+const isBooting = ref<boolean>(true);
 
 const hudSnapshot = shallowRef<HudSnapshot>({
   backend: 'WebGPU',
   fps: 60,
   mode: LocomotionMode.OnFoot,
-  elevationMeters: 180.0,
-  posX: 0,
-  posZ: 0,
+  elevationMeters: 242.6,
+  posX: 54,
+  posZ: -25,
   speedKmh: 0,
-  canToggleVehicle: false,
+  canToggleVehicle: true,
   pointerLocked: false,
-  districtName: '渝中区 · 嘉陵江滨江路示范段',
+  districtName: '渝中区 · 洪崖洞民俗风貌区 / 沧白路',
   activeChunks: 9,
 });
 
@@ -36,6 +37,8 @@ onMounted(async () => {
     await engineInstance.start();
   } catch (err) {
     bootError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    isBooting.value = false;
   }
 });
 
@@ -50,7 +53,11 @@ onBeforeUnmount(() => {
 <template>
   <main class="game-shell">
     <div ref="viewportRef" class="viewport-canvas" />
-    <GameHud :snapshot="hudSnapshot" />
+    <div v-if="isBooting" class="boot-loading-mask">
+      <div class="boot-loading-title">正在流式载入重庆渝中半岛真实高差三维底图...</div>
+      <div class="boot-loading-sub">Meshopt 几何解码 · Rapier3D 立体路网碰撞构建 · WebGPU 管线预热</div>
+    </div>
+    <GameHud v-else :snapshot="hudSnapshot" />
     <div v-if="bootError" class="boot-error-banner">
       引擎初始化异常：{{ bootError }}
     </div>
@@ -64,6 +71,30 @@ onBeforeUnmount(() => {
   height: 100%;
   position: relative;
   overflow: hidden;
+}
+
+.boot-loading-mask {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: rgba(15, 23, 42, 0.92);
+  z-index: 25;
+}
+
+.boot-loading-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--cq-hud-text-primary);
+  letter-spacing: 0.04em;
+}
+
+.boot-loading-sub {
+  font-size: 12px;
+  color: var(--cq-hud-text-muted);
 }
 
 .boot-error-banner {

@@ -33,12 +33,17 @@ export class PhysicsWorld {
   private static readonly CAPSULE_HALF_HEIGHT = 0.55;
   private static readonly CAPSULE_RADIUS = 0.35;
 
-  public async initialize(): Promise<void> {
+  public async initialize(
+    characterSpawn: THREE.Vector3,
+    vehicleSpawn: THREE.Vector3,
+    initialYaw: number,
+  ): Promise<void> {
     await RAPIER.init();
     this.world = new RAPIER.World({ x: 0, y: PhysicsWorld.GRAVITY_Y, z: 0 });
+    this.characterYaw = initialYaw;
 
-    this.initCharacter(new THREE.Vector3(-8, 2.2, 16));
-    this.initVehicle(new THREE.Vector3(0, 1.8, 10));
+    this.initCharacter(characterSpawn);
+    this.initVehicle(vehicleSpawn, initialYaw);
   }
 
   /** 将静态盒体注册为环境刚体碰撞器 */
@@ -330,9 +335,14 @@ export class PhysicsWorld {
     this.characterController.setApplyImpulsesToDynamicBodies(true);
   }
 
-  private initVehicle(spawnPos: THREE.Vector3): void {
+  private initVehicle(spawnPos: THREE.Vector3, initialYaw: number): void {
+    const initQuat = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(0, 1, 0),
+      initialYaw,
+    );
     const chassisDesc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(spawnPos.x, spawnPos.y, spawnPos.z)
+      .setRotation({ x: initQuat.x, y: initQuat.y, z: initQuat.z, w: initQuat.w })
       .setLinearDamping(0.18)
       .setAngularDamping(0.45);
 

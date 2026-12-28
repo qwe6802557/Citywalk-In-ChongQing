@@ -19,6 +19,10 @@ Thumbs.db
 *.blend2
 blender/raw-exports/
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Rust build artifacts (Phase 4 server)
 server/target/
 

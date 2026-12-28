@@ -36,4 +36,5 @@ if (!rawInput || !rawOutput) {
   process.exit(1);
 }
 
-await optimizeGlbChunk(path.resolve(rawInput), path.resolve(rawOutput));
+const baseDir = process.env.INIT_CWD ?? process.cwd();
+await optimizeGlbChunk(path.resolve(baseDir, rawInput), path.resolve(baseDir, rawOutput));

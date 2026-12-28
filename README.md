@@ -63,7 +63,11 @@ npm run lint
 npm run build
 
 # 优化压缩 Blender 导出的城市区块 GLB
-npm run asset:optimize -- ./raw_chunk.glb ./apps/web-client/public/chunks/yuzhong_0_0.glb
+npm run asset:optimize -- ./blender/raw-exports/yuzhong_0_0_raw.glb ./apps/web-client/public/chunks/yuzhong_0_0.glb
+
+# 重新拉取并预处理重庆渝中半岛真实 DEM 高程与 OSM 路网数据
+npm run gis:fetch
+npm run gis:preprocess
 ```
 
 ## 默认操控键位（M1 山城立体灰盒示范场）

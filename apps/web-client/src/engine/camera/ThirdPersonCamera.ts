@@ -17,8 +17,8 @@ export class ThirdPersonCamera {
   private static readonly WALL_CLEARANCE_METERS = 0.42;
 
   constructor(aspect: number) {
-    this.camera = new THREE.PerspectiveCamera(60, aspect, 0.2, 1600);
-    this.camera.position.set(0, 8, 14);
+    this.camera = new THREE.PerspectiveCamera(60, aspect, 0.25, 3600);
+    this.camera.position.set(0, 80, 14);
     this.raycaster.firstHitOnly = true;
   }
 
