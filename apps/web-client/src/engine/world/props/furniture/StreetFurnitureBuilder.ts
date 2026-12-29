@@ -3,8 +3,6 @@ import type { RadarPackData } from '@/engine/minimap/RadarTypes';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 import {
   buildContinuousRailBeamGeometry,
-  buildHuangjueCanopyGeometry,
-  buildHuangjueTrunkGeometry,
   buildLampBulbGeometry,
   buildLampHaloGeometry,
   buildLampHaloTexture,
@@ -14,11 +12,19 @@ import {
 import {
   computeStreetFurnitureLayout,
   type GuardrailChain,
+  type HillsideShrubPlacement,
   type HuangjueTreePlacement,
   type StreetFurnitureLayout,
   type StreetLampPlacement,
 } from '@/engine/world/props/furniture/StreetFurnitureLayout';
 import type { LightingPreset } from '@/game/types';
+
+/** Blender 5.1 导出的高精黄桷树与山城灌木合批几何包 */
+export interface SculptedFoliageGeometries {
+  trunkGeo: THREE.BufferGeometry;
+  canopyGeo: THREE.BufferGeometry;
+  shrubGeo: THREE.BufferGeometry;
+}
 
 /**
  * 重庆全城街头烟火气 InstancedMesh 道具系统：
@@ -44,12 +50,13 @@ export class StreetFurnitureBuilder {
     viewpoints: LandmarkViewpoint[],
     sampleTerrainY: (worldX: number, worldZ: number) => number,
     initialPreset: LightingPreset,
+    foliage: SculptedFoliageGeometries,
   ): StreetFurnitureLayout {
     const layout = computeStreetFurnitureLayout(pack, viewpoints, sampleTerrainY);
     this.buildLamps(layout.lamps);
     this.buildGuardrailChains(layout.bridgeRailChains, true);
     this.buildGuardrailChains(layout.cliffRailChains, false);
-    this.buildTrees(layout.trees);
+    this.buildTreesAndShrubs(layout.trees, layout.shrubs, foliage);
     this.setupDynamicLampLightPool();
 
     scene.add(this.root);
@@ -291,64 +298,133 @@ export class StreetFurnitureBuilder {
     this.disposables.push(beamGeom, beamMat, postGeom, postMat);
   }
 
-  private buildTrees(trees: HuangjueTreePlacement[]): void {
-    if (trees.length === 0) {
-      return;
+  private loadPbrTexture(url: string, isColor: boolean): THREE.Texture {
+    const tex = new THREE.TextureLoader().load(url);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 8;
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    this.disposables.push(tex);
+    return tex;
+  }
+
+  /** 使用 Blender 5.1 雕刻的高精黄桷树（板根/气生根/多簇伞冠）与山坡灌木丛 3 次 Draw Call 合批渲染 */
+  private buildTreesAndShrubs(
+    trees: HuangjueTreePlacement[],
+    shrubs: HillsideShrubPlacement[],
+    foliage: SculptedFoliageGeometries,
+  ): void {
+    const leafMicroNormal = this.loadPbrTexture('/textures/cq_terrain_grass_normal.jpg', false);
+
+    if (trees.length > 0) {
+      const barkAlbedo = this.loadPbrTexture('/textures/cq_tree_bark_albedo.jpg', true);
+      const barkNormal = this.loadPbrTexture('/textures/cq_tree_bark_normal.jpg', false);
+      const barkRough = this.loadPbrTexture('/textures/cq_tree_bark_roughness.jpg', false);
+
+      const trunkMat = new THREE.MeshStandardMaterial({
+        color: '#b8aa99',
+        map: barkAlbedo,
+        normalMap: barkNormal,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        roughnessMap: barkRough,
+        roughness: 0.92,
+        metalness: 0.02,
+      });
+      const trunkInst = new THREE.InstancedMesh(foliage.trunkGeo, trunkMat, trees.length);
+      trunkInst.castShadow = true;
+      trunkInst.receiveShadow = true;
+      trunkInst.frustumCulled = false;
+
+      const canopyMat = new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        vertexColors: true,
+        normalMap: leafMicroNormal,
+        normalScale: new THREE.Vector2(0.42, 0.42),
+        roughness: 0.84,
+        metalness: 0.02,
+        envMapIntensity: 0.72,
+      });
+      const canopyInst = new THREE.InstancedMesh(foliage.canopyGeo, canopyMat, trees.length);
+      canopyInst.castShadow = true;
+      canopyInst.receiveShadow = true;
+      canopyInst.frustumCulled = false;
+
+      const tints = [
+        new THREE.Color('#ffffff'),
+        new THREE.Color('#eef6df'),
+        new THREE.Color('#dff2e6'),
+        new THREE.Color('#f7efd6'),
+      ];
+      const dummy = new THREE.Object3D();
+
+      for (let i = 0; i < trees.length; i += 1) {
+        const tr = trees[i];
+        dummy.position.set(tr.x, tr.y, tr.z);
+        dummy.rotation.set(0, tr.yaw, 0);
+        dummy.scale.set(tr.scaleXZ, tr.scaleY, tr.scaleXZ);
+        dummy.updateMatrix();
+
+        trunkInst.setMatrixAt(i, dummy.matrix);
+        canopyInst.setMatrixAt(i, dummy.matrix);
+        canopyInst.setColorAt(i, tints[tr.tintIndex % tints.length]);
+      }
+
+      trunkInst.instanceMatrix.needsUpdate = true;
+      canopyInst.instanceMatrix.needsUpdate = true;
+      if (canopyInst.instanceColor) {
+        canopyInst.instanceColor.needsUpdate = true;
+      }
+      trunkInst.computeBoundingSphere();
+      canopyInst.computeBoundingSphere();
+
+      this.root.add(trunkInst, canopyInst);
+      this.disposables.push(foliage.trunkGeo, trunkMat, foliage.canopyGeo, canopyMat);
     }
 
-    const trunkGeom = buildHuangjueTrunkGeometry();
-    const trunkMat = new THREE.MeshStandardMaterial({
-      color: '#5a4d42',
-      roughness: 0.92,
-      metalness: 0.02,
-    });
-    const trunkInst = new THREE.InstancedMesh(trunkGeom, trunkMat, trees.length);
-    trunkInst.castShadow = true;
-    trunkInst.receiveShadow = true;
-    trunkInst.frustumCulled = false;
+    if (shrubs.length > 0) {
+      const shrubMat = new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        vertexColors: true,
+        normalMap: leafMicroNormal,
+        normalScale: new THREE.Vector2(0.48, 0.48),
+        roughness: 0.88,
+        metalness: 0.02,
+        envMapIntensity: 0.65,
+      });
+      const shrubInst = new THREE.InstancedMesh(foliage.shrubGeo, shrubMat, shrubs.length);
+      shrubInst.castShadow = false;
+      shrubInst.receiveShadow = true;
+      shrubInst.frustumCulled = false;
 
-    const canopyGeom = buildHuangjueCanopyGeometry();
-    const canopyMat = new THREE.MeshStandardMaterial({
-      color: '#ffffff',
-      vertexColors: true,
-      roughness: 0.86,
-      metalness: 0.02,
-    });
-    const canopyInst = new THREE.InstancedMesh(canopyGeom, canopyMat, trees.length);
-    canopyInst.castShadow = true;
-    canopyInst.receiveShadow = true;
-    canopyInst.frustumCulled = false;
+      const shrubTints = [
+        new THREE.Color('#f0f8e4'),
+        new THREE.Color('#dcf0df'),
+        new THREE.Color('#eaf4d4'),
+        new THREE.Color('#d2ead8'),
+      ];
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < shrubs.length; i += 1) {
+        const sh = shrubs[i];
+        dummy.position.set(sh.x, sh.y, sh.z);
+        dummy.rotation.set(0, sh.yaw, 0);
+        dummy.scale.set(sh.scaleXZ, sh.scaleY, sh.scaleXZ);
+        dummy.updateMatrix();
 
-    const tints = [
-      new THREE.Color('#ffffff'),
-      new THREE.Color('#eef4e2'),
-      new THREE.Color('#e2f0e6'),
-      new THREE.Color('#f4eed8'),
-    ];
-    const dummy = new THREE.Object3D();
+        shrubInst.setMatrixAt(i, dummy.matrix);
+        shrubInst.setColorAt(i, shrubTints[sh.tintIndex % shrubTints.length]);
+      }
+      shrubInst.instanceMatrix.needsUpdate = true;
+      if (shrubInst.instanceColor) {
+        shrubInst.instanceColor.needsUpdate = true;
+      }
+      shrubInst.computeBoundingSphere();
 
-    for (let i = 0; i < trees.length; i += 1) {
-      const tr = trees[i];
-      dummy.position.set(tr.x, tr.y, tr.z);
-      dummy.rotation.set(0, tr.yaw, 0);
-      dummy.scale.set(tr.scaleXZ, tr.scaleY, tr.scaleXZ);
-      dummy.updateMatrix();
-
-      trunkInst.setMatrixAt(i, dummy.matrix);
-      canopyInst.setMatrixAt(i, dummy.matrix);
-      canopyInst.setColorAt(i, tints[tr.tintIndex % tints.length]);
+      this.root.add(shrubInst);
+      this.disposables.push(foliage.shrubGeo, shrubMat);
     }
-
-    trunkInst.instanceMatrix.needsUpdate = true;
-    canopyInst.instanceMatrix.needsUpdate = true;
-    if (canopyInst.instanceColor) {
-      canopyInst.instanceColor.needsUpdate = true;
-    }
-    trunkInst.computeBoundingSphere();
-    canopyInst.computeBoundingSphere();
-
-    this.root.add(trunkInst, canopyInst);
-    this.disposables.push(trunkGeom, trunkMat, canopyGeom, canopyMat);
   }
 
   private setupDynamicLampLightPool(): void {

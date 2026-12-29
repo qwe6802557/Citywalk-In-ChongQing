@@ -5,11 +5,16 @@ import {
   type FacadeTextureSet,
 } from '@/engine/world/materials/ProceduralTextureFactory';
 import {
+  createChongqingTerrainMaterial,
+  type TerrainSurfaceController,
+} from '@/engine/world/materials/TerrainMaterialBuilder';
+import {
   createAntiMoireWaterMaterial,
   type WaterSurfaceController,
 } from '@/engine/world/materials/WaterMaterialBuilder';
 import {
   applyBuildingBoxUvs,
+  applyWorldBoxUvs,
   applyWorldPlanarUvs,
 } from '@/engine/world/materials/WorldUvProjector';
 import {
@@ -45,6 +50,7 @@ export class CityMaterialUpgrader {
   private readonly flowTextures: THREE.Texture[] = [];
   private waterSurface: WaterSurfaceController | null = null;
   private wetRoadSurface: WetRoadSurfaceController | null = null;
+  private terrainSurface: TerrainSurfaceController | null = null;
 
   constructor() {
     this.textures = createCityTextureLibrary();
@@ -89,8 +95,21 @@ export class CityMaterialUpgrader {
         matNames.includes('Mat_LZB_CreamFacade')
       ) {
         applyBuildingBoxUvs(node, 22, 26);
-      } else if (matNames.includes('Mat_HYD_CliffStone')) {
-        applyBuildingBoxUvs(node, 10, 10);
+      } else if (
+        matNames.includes('Mat_HYD_CliffStone') ||
+        matNames.includes('Mat_HYD_DarkTimber') ||
+        matNames.includes('Mat_HYD_GrayTileRoof')
+      ) {
+        // 洪崖洞小青瓦斜坡屋面、巴渝漆木与崖壁条石均需展开顶面 XZ 投影，防止瓦纹被屋顶分支折叠为单像素
+        applyWorldBoxUvs(node, 6, 6);
+      } else if (
+        matNames.includes('Mat_JFB_MonumentStone') ||
+        matNames.includes('Mat_JFB_MarblePlinth')
+      ) {
+        applyWorldBoxUvs(node, 5.5, 5.5);
+      } else if (matNames.includes('Mat_LZB_MonorailGirder')) {
+        // 多材质 GLTF 拆分后的李子坝单轨梁与立柱独立子网格必须单独补齐三轴 UV，防止混凝土贴图采样全黑及 WebGPU uv 告警
+        applyWorldBoxUvs(node, 8, 8);
       } else if (
         node.name.startsWith('Vis_Roads_Yuzhong') ||
         node.name.startsWith('Vis_Bridges_Yuzhong') ||
@@ -117,7 +136,25 @@ export class CityMaterialUpgrader {
         node.name.startsWith('Vis_Terrain_Yuzhong') ||
         matNames.includes('Mat_Terrain_Yuzhong')
       ) {
-        applyWorldPlanarUvs(node, 32);
+        applyWorldPlanarUvs(node, 16);
+        if (!this.terrainSurface) {
+          this.terrainSurface = createChongqingTerrainMaterial(
+            {
+              grassAlbedo: this.loadFlowTexture('/textures/cq_terrain_grass_albedo.jpg', true),
+              grassNormal: this.loadFlowTexture('/textures/cq_terrain_grass_normal.jpg', false),
+              grassRoughness: this.loadFlowTexture('/textures/cq_terrain_grass_roughness.jpg', false),
+              cliffAlbedo: this.loadFlowTexture('/textures/cq_terrain_cliff_albedo.jpg', true),
+              cliffNormal: this.loadFlowTexture('/textures/cq_terrain_cliff_normal.jpg', false),
+              cliffRoughness: this.loadFlowTexture('/textures/cq_terrain_cliff_roughness.jpg', false),
+              plazaAlbedo: this.loadFlowTexture('/textures/cq_terrain_plaza_albedo.jpg', true),
+              plazaNormal: this.loadFlowTexture('/textures/cq_terrain_plaza_normal.jpg', false),
+              plazaRoughness: this.loadFlowTexture('/textures/cq_terrain_plaza_roughness.jpg', false),
+            },
+            initialPreset,
+          );
+        }
+        node.material = this.terrainSurface.material;
+        return;
       } else if (
         node.name.startsWith('Vis_Water_TwoRivers') ||
         matNames.includes('Mat_TwoRivers_Water')
@@ -158,11 +195,14 @@ export class CityMaterialUpgrader {
 
     this.waterSurface?.applyLightingPreset(preset);
     this.wetRoadSurface?.applyLightingPreset(preset);
+    this.terrainSurface?.applyLightingPreset(preset);
   }
 
-  /** 根据山城细雨状态实时更新道路 TSL 积水反光、青石梯坎与建筑立面湿润光泽 */
+  /** 根据山城细雨状态实时更新道路 TSL 积水反光、两江雨滴涟漪、三层地形湿润反光、青石梯坎与建筑立面湿润光泽 */
   public setWeatherState(wetness: number, rainIntensity: number): void {
     this.wetRoadSurface?.setWeatherState(wetness, rainIntensity);
+    this.waterSurface?.setWeatherState(wetness, rainIntensity);
+    this.terrainSurface?.setWeatherState(wetness, rainIntensity);
     for (const item of this.wetMaterials) {
       item.material.roughness = THREE.MathUtils.lerp(
         item.dryRoughness,
@@ -184,6 +224,8 @@ export class CityMaterialUpgrader {
     this.waterSurface = null;
     this.wetRoadSurface?.dispose();
     this.wetRoadSurface = null;
+    this.terrainSurface?.dispose();
+    this.terrainSurface = null;
     for (const tex of this.flowTextures) {
       tex.dispose();
     }
@@ -247,6 +289,111 @@ export class CityMaterialUpgrader {
         mat.envMapIntensity = 0.55;
         mat.needsUpdate = true;
         break;
+      case 'Mat_HYD_DarkTimber': {
+        const timberAlbedo = this.loadFlowTexture('/textures/cq_hyd_timber_albedo.jpg', true);
+        const timberNormal = this.loadFlowTexture('/textures/cq_hyd_timber_normal.jpg', false);
+        const timberRough = this.loadFlowTexture('/textures/cq_hyd_timber_roughness.jpg', false);
+        mat.color.set('#a88362');
+        mat.map = timberAlbedo;
+        mat.normalMap = timberNormal;
+        mat.normalScale = new THREE.Vector2(0.85, 0.85);
+        mat.roughnessMap = timberRough;
+        mat.roughness = 0.78;
+        mat.metalness = 0.06;
+        mat.envMapIntensity = 0.72;
+        mat.needsUpdate = true;
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.78,
+          wetRoughness: 0.32,
+          dryEnv: 0.72,
+          wetEnv: 1.55,
+        });
+        break;
+      }
+      case 'Mat_HYD_GrayTileRoof': {
+        const tileAlbedo = this.loadFlowTexture('/textures/cq_roof_tile_albedo.jpg', true);
+        const tileNormal = this.loadFlowTexture('/textures/cq_roof_tile_normal.jpg', false);
+        const tileRough = this.loadFlowTexture('/textures/cq_roof_tile_roughness.jpg', false);
+        mat.color.set('#5e6b7c');
+        mat.map = tileAlbedo;
+        mat.normalMap = tileNormal;
+        mat.normalScale = new THREE.Vector2(1.05, 1.05);
+        mat.roughnessMap = tileRough;
+        mat.roughness = 0.64;
+        mat.metalness = 0.12;
+        mat.envMapIntensity = 0.92;
+        mat.needsUpdate = true;
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.64,
+          wetRoughness: 0.22,
+          dryEnv: 0.92,
+          wetEnv: 1.85,
+        });
+        break;
+      }
+      case 'Mat_JFB_MonumentStone': {
+        const stoneAlbedo = this.loadFlowTexture('/textures/cq_jfb_limestone_albedo.jpg', true);
+        const stoneNormal = this.loadFlowTexture('/textures/cq_jfb_limestone_normal.jpg', false);
+        const stoneRough = this.loadFlowTexture('/textures/cq_jfb_limestone_roughness.jpg', false);
+        mat.color.set('#f4eee0');
+        mat.map = stoneAlbedo;
+        mat.normalMap = stoneNormal;
+        mat.normalScale = new THREE.Vector2(0.88, 0.88);
+        mat.roughnessMap = stoneRough;
+        mat.roughness = 0.66;
+        mat.metalness = 0.04;
+        mat.envMapIntensity = 0.82;
+        mat.needsUpdate = true;
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.66,
+          wetRoughness: 0.28,
+          dryEnv: 0.82,
+          wetEnv: 1.65,
+        });
+        break;
+      }
+      case 'Mat_JFB_MarblePlinth': {
+        const plinthNormal = this.loadFlowTexture('/textures/cq_jfb_limestone_normal.jpg', false);
+        const plinthRough = this.loadFlowTexture('/textures/cq_jfb_limestone_roughness.jpg', false);
+        mat.color.set('#dce2ec');
+        mat.normalMap = plinthNormal;
+        mat.normalScale = new THREE.Vector2(0.52, 0.52);
+        mat.roughnessMap = plinthRough;
+        mat.roughness = 0.52;
+        mat.metalness = 0.08;
+        mat.envMapIntensity = 0.95;
+        mat.needsUpdate = true;
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.52,
+          wetRoughness: 0.18,
+          dryEnv: 0.95,
+          wetEnv: 1.9,
+        });
+        break;
+      }
+      case 'Mat_LZB_MonorailGirder': {
+        const concAlbedo = this.loadFlowTexture('/textures/cq_concrete_facade_albedo.jpg', true);
+        const concNormal = this.loadFlowTexture('/textures/cq_concrete_facade_normal.jpg', false);
+        mat.color.set('#b4bcc6');
+        mat.map = concAlbedo;
+        mat.normalMap = concNormal;
+        mat.normalScale = new THREE.Vector2(0.65, 0.65);
+        mat.roughness = 0.82;
+        mat.metalness = 0.06;
+        mat.needsUpdate = true;
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.82,
+          wetRoughness: 0.36,
+          dryEnv: 0.72,
+          wetEnv: 1.45,
+        });
+        break;
+      }
       case 'Mat_HYD_CliffStone': {
         const cliffAlbedo = this.loadFlowTexture('/textures/cq_bluestone_albedo.jpg', true);
         const cliffNormal = this.loadFlowTexture('/textures/cq_bluestone_normal.jpg', false);

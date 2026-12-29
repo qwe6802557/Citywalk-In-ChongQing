@@ -24,8 +24,15 @@ import {
   RoadRetainingWallBuilder,
   type CopingSegment,
 } from '@/engine/world/props/RoadRetainingWallBuilder';
-import { StreetFurnitureBuilder } from '@/engine/world/props/furniture/StreetFurnitureBuilder';
+import {
+  StreetFurnitureBuilder,
+  type SculptedFoliageGeometries,
+} from '@/engine/world/props/furniture/StreetFurnitureBuilder';
 import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
+import {
+  RooftopEcologyBuilder,
+  type RooftopPropGeometries,
+} from '@/engine/world/props/rooftop/RooftopEcologyBuilder';
 import { ChongqingSignageBuilder } from '@/engine/world/props/signage/ChongqingSignageBuilder';
 import { RainWeatherSystem } from '@/engine/world/weather/RainWeatherSystem';
 import type { LightingPreset, WeatherPreset } from '@/game/types';
@@ -82,6 +89,7 @@ export class YuzhongWorldScene {
   private readonly roadMarkings = new RoadMarkingsBuilder();
   private readonly retainingWalls = new RoadRetainingWallBuilder();
   private readonly streetFurniture = new StreetFurnitureBuilder();
+  private readonly rooftopEcology = new RooftopEcologyBuilder();
   private readonly chongqingSignage = new ChongqingSignageBuilder();
   private readonly cableway = new YangtzeCablewaySystem();
   private readonly ferries = new RiverFerrySystem();
@@ -93,6 +101,7 @@ export class YuzhongWorldScene {
   private sunTarget!: THREE.Object3D;
   private waterNode: THREE.Object3D | null = null;
   private terrainMesh: THREE.Mesh | null = null;
+  private readonly buildingMeshes: THREE.Mesh[] = [];
   private readonly terrainNormalMatrix = new THREE.Matrix3();
   private readonly tempGroundNormal = new THREE.Vector3();
   private readonly groundRaycaster = new THREE.Raycaster();
@@ -100,6 +109,8 @@ export class YuzhongWorldScene {
   private readonly groundRayDir = new THREE.Vector3(0, -1, 0);
   private baseWaterY = -3.0;
   private chunkAsset: ParsedChunkAsset | null = null;
+  private foliageGeometries: SculptedFoliageGeometries | null = null;
+  private rooftopGeometries: RooftopPropGeometries | null = null;
   private meta!: YuzhongChunkMeta;
   private cachedViewpoints: LandmarkViewpoint[] = [];
   private currentPreset: LightingPreset = 'dusk';
@@ -121,13 +132,17 @@ export class YuzhongWorldScene {
     this.setupLighting(scene);
     this.weather = new RainWeatherSystem(scene);
 
-    const [parsed] = await Promise.all([
+    const [parsed, foliageGltf, rooftopGltf] = await Promise.all([
       assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb'),
+      assetLoader.loadModelGlb('/models/huangjue_tree.glb'),
+      assetLoader.loadModelGlb('/models/rooftop_props.glb'),
       this.heroCharacter.load(scene, assetLoader),
       this.heroVehicle.load(scene, assetLoader),
       this.cableway.load(scene, assetLoader, this.currentPreset),
       this.ferries.load(scene, assetLoader, this.baseWaterY, this.currentPreset),
     ]);
+    this.foliageGeometries = this.extractFoliageGeometries(foliageGltf.scene);
+    this.rooftopGeometries = this.extractRooftopGeometries(rooftopGltf.scene);
     this.cachedViewpoints = [...this.meta.viewpoints, this.cableway.getStationViewpoint()];
     this.chunkAsset = parsed;
     this.materialUpgrader.upgradeWorldRoot(parsed.visualRoot, this.currentPreset);
@@ -137,6 +152,7 @@ export class YuzhongWorldScene {
     this.applyLightingPreset(scene, this.currentPreset);
 
     this.groundRaycaster.firstHitOnly = true;
+    this.buildingMeshes.length = 0;
     for (const mesh of parsed.cameraOccluders) {
       if (mesh.name === 'Vis_Water_TwoRivers') {
         this.waterNode = mesh;
@@ -145,6 +161,8 @@ export class YuzhongWorldScene {
       if (mesh.name === 'Vis_Terrain_Yuzhong') {
         this.terrainMesh = mesh;
         this.terrainNormalMatrix.getNormalMatrix(mesh.matrixWorld);
+      } else if (mesh.name.startsWith('Vis_Bldg_')) {
+        this.buildingMeshes.push(mesh);
       }
       this.occluders.push(mesh);
     }
@@ -256,11 +274,22 @@ export class YuzhongWorldScene {
     if (wallResult.occluderMesh) {
       this.occluders.push(wallResult.occluderMesh);
     }
+    if (!this.foliageGeometries || !this.rooftopGeometries) {
+      throw new Error('高精黄桷树或屋顶天台套件几何资产尚未加载完成');
+    }
     const furnitureLayout = this.streetFurniture.build(
       scene,
       pack,
       this.meta.viewpoints,
       sampleTerrainY,
+      this.currentPreset,
+      this.foliageGeometries,
+    );
+    this.rooftopEcology.build(
+      scene,
+      pack,
+      this.buildingMeshes,
+      this.rooftopGeometries,
       this.currentPreset,
     );
     this.chongqingSignage.build(scene, pack, this.currentPreset, sampleTerrainY);
@@ -344,6 +373,7 @@ export class YuzhongWorldScene {
     this.roadMarkings.dispose();
     this.retainingWalls.dispose();
     this.streetFurniture.dispose();
+    this.rooftopEcology.dispose();
     this.chongqingSignage.dispose();
     this.skyBuilder?.dispose();
   }
@@ -412,6 +442,7 @@ export class YuzhongWorldScene {
 
     this.materialUpgrader.applyLightingPreset(preset);
     this.streetFurniture.applyLightingPreset(preset);
+    this.rooftopEcology.applyLightingPreset(preset);
     this.chongqingSignage.applyLightingPreset(preset);
     this.cableway.applyLightingPreset(preset);
     this.ferries.applyLightingPreset(preset);
@@ -457,5 +488,98 @@ export class YuzhongWorldScene {
     this.sunLight.shadow.bias = -0.0004;
     this.sunLight.shadow.normalBias = 0.06;
     scene.add(this.sunLight);
+  }
+
+  /** 将 Meshopt/KHR_mesh_quantization 量化后的单网格节点全属性反量化展开为 Float32Array 并烘焙世界矩阵 */
+  private extractDequantizedNode(root: THREE.Object3D, name: string): THREE.BufferGeometry {
+    const target = root.getObjectByName(name);
+    if (!(target instanceof THREE.Mesh)) {
+      throw new Error(`GLB 资产缺少必需网格节点: ${name}`);
+    }
+    target.updateMatrixWorld(true);
+    const src = target.geometry;
+    const posAttr = src.getAttribute('position');
+    if (!posAttr) {
+      throw new Error(`GLB 网格缺少顶点位置属性: ${name}`);
+    }
+
+    const tempVec = new THREE.Vector3();
+    const tempUv = new THREE.Vector2();
+    const normalMat = new THREE.Matrix3();
+
+    const positions = new Float32Array(posAttr.count * 3);
+    for (let i = 0; i < posAttr.count; i += 1) {
+      tempVec.fromBufferAttribute(posAttr, i).applyMatrix4(target.matrixWorld);
+      positions[i * 3] = tempVec.x;
+      positions[i * 3 + 1] = tempVec.y;
+      positions[i * 3 + 2] = tempVec.z;
+    }
+
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+    const normAttr = src.getAttribute('normal');
+    if (normAttr) {
+      normalMat.getNormalMatrix(target.matrixWorld);
+      const normals = new Float32Array(normAttr.count * 3);
+      for (let i = 0; i < normAttr.count; i += 1) {
+        tempVec.fromBufferAttribute(normAttr, i).applyMatrix3(normalMat).normalize();
+        normals[i * 3] = tempVec.x;
+        normals[i * 3 + 1] = tempVec.y;
+        normals[i * 3 + 2] = tempVec.z;
+      }
+      out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    } else {
+      out.computeVertexNormals();
+    }
+
+    const uvAttr = src.getAttribute('uv');
+    if (uvAttr) {
+      const uvs = new Float32Array(uvAttr.count * 2);
+      for (let i = 0; i < uvAttr.count; i += 1) {
+        tempUv.fromBufferAttribute(uvAttr, i);
+        uvs[i * 2] = tempUv.x;
+        uvs[i * 2 + 1] = tempUv.y;
+      }
+      out.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    }
+
+    const colorAttr = src.getAttribute('color');
+    if (colorAttr) {
+      const colors = new Float32Array(colorAttr.count * 3);
+      for (let i = 0; i < colorAttr.count; i += 1) {
+        colors[i * 3] = colorAttr.getX(i);
+        colors[i * 3 + 1] = colorAttr.getY(i);
+        colors[i * 3 + 2] = colorAttr.getZ(i);
+      }
+      out.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    }
+
+    if (src.index) {
+      out.setIndex(src.index.clone());
+    }
+    out.computeBoundingBox();
+    out.computeBoundingSphere();
+    return out;
+  }
+
+  private extractFoliageGeometries(root: THREE.Object3D): SculptedFoliageGeometries {
+    root.updateMatrixWorld(true);
+    return {
+      trunkGeo: this.extractDequantizedNode(root, 'Huangjue_Trunk'),
+      canopyGeo: this.extractDequantizedNode(root, 'Huangjue_Canopy'),
+      shrubGeo: this.extractDequantizedNode(root, 'Huangjue_Shrub'),
+    };
+  }
+
+  private extractRooftopGeometries(root: THREE.Object3D): RooftopPropGeometries {
+    root.updateMatrixWorld(true);
+    return {
+      waterTankGeo: this.extractDequantizedNode(root, 'Roof_WaterTank'),
+      acUnitGeo: this.extractDequantizedNode(root, 'Roof_AcUnit'),
+      penthouseGeo: this.extractDequantizedNode(root, 'Roof_Penthouse'),
+      beaconMastGeo: this.extractDequantizedNode(root, 'Roof_BeaconMast'),
+      beaconBulbGeo: this.extractDequantizedNode(root, 'Roof_BeaconBulb'),
+    };
   }
 }

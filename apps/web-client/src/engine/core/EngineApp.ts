@@ -189,7 +189,7 @@ export class EngineApp {
       this.physics.initialize(charSpawn, vehSpawn, meta.spawn.yaw),
       this.navMesh.initialize(),
       this.minimap.loadPack(),
-      this.transit.load(this.scene),
+      this.transit.load(this.scene, this.assetLoader),
     ]);
 
     const roadSegments = this.minimap.getRoads();

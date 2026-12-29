@@ -25,6 +25,8 @@ export class YangtzeCablewaySystem {
   private readonly cars: CableCarState[] = [];
   private readonly warmGlowMats: THREE.MeshStandardMaterial[] = [];
   private readonly beaconMats: THREE.MeshStandardMaterial[] = [];
+  private stationSignMat: THREE.MeshStandardMaterial | null = null;
+  private stationSignTex: THREE.CanvasTexture | null = null;
 
   private readonly startAnchor = new THREE.Vector3(465, 58.1, 420);
   private readonly midAnchor = new THREE.Vector3(585, 52.15, 485);
@@ -70,11 +72,14 @@ export class YangtzeCablewaySystem {
       throw new Error('长江索道 GLB 缺少 CableCar_Cabin / Cableway_Pylon / Cableway_Station 节点');
     }
 
-    // 新华路北岸站房（锚定高地基座，下延深埋混凝土台基防陡坡悬空，站台钢雨棚朝向长江）
+    // 新华路北岸站房（外包未缩放 Group 承载站房与高清发光招牌，避免 Meshopt 量化节点缩放污染挂件尺寸）
+    const northStationWrapper = new THREE.Group();
+    northStationWrapper.position.set(this.startAnchor.x, this.startAnchor.y - 7.1, this.startAnchor.z);
+    northStationWrapper.rotation.y = this.lineYaw;
     const northStation = this.cloneWithTrackedMaterials(stationTpl);
-    northStation.position.set(this.startAnchor.x, this.startAnchor.y - 7.1, this.startAnchor.z);
-    northStation.rotation.y = this.lineYaw;
-    this.root.add(northStation);
+    northStationWrapper.add(northStation);
+    this.mountStationSign(northStationWrapper);
+    this.root.add(northStationWrapper);
 
     const foundationMat = new THREE.MeshStandardMaterial({
       color: '#6b727d',
@@ -221,7 +226,7 @@ export class YangtzeCablewaySystem {
     }
   }
 
-  /** 按昼夜时段联动调节索道轿厢室内暖灯与支塔航空红闪障碍灯亮度 */
+  /** 按昼夜时段联动调节索道轿厢室内暖灯、北站招牌灯箱与支塔航空红闪障碍灯亮度 */
   public applyLightingPreset(preset: LightingPreset): void {
     const isDusk = preset === 'dusk';
     for (const mat of this.warmGlowMats) {
@@ -230,6 +235,9 @@ export class YangtzeCablewaySystem {
     }
     for (const mat of this.beaconMats) {
       mat.emissiveIntensity = isDusk ? 3.2 : 0.7;
+    }
+    if (this.stationSignMat) {
+      this.stationSignMat.emissiveIntensity = isDusk ? 1.25 : 0.14;
     }
   }
 
@@ -290,6 +298,9 @@ export class YangtzeCablewaySystem {
   }
 
   public dispose(): void {
+    this.stationSignTex?.dispose();
+    this.stationSignTex = null;
+    this.stationSignMat = null;
     this.root.traverse((node) => {
       if (node instanceof THREE.Mesh) {
         node.geometry.dispose();
@@ -343,20 +354,81 @@ export class YangtzeCablewaySystem {
     car.group.rotation.set(accelPitch, this.lineYaw, windSwayRoll, 'YXZ');
   }
 
+  /** 在索道北站临街正门牌匾背架挂载高清「长江索道 · 新华路北站」发光招牌 */
+  private mountStationSign(stationRoot: THREE.Object3D): void {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1024;
+    canvas.height = 192;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return;
+    }
+
+    const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+    grad.addColorStop(0, '#851814');
+    grad.addColorStop(1, '#4a0b09');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.strokeStyle = '#f2c15a';
+    ctx.lineWidth = 8;
+    ctx.strokeRect(10, 10, canvas.width - 20, canvas.height - 20);
+    ctx.strokeStyle = 'rgba(242, 193, 90, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(20, 20, canvas.width - 40, canvas.height - 40);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fff3cf';
+    ctx.font = '700 76px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.fillText('长江索道 · 新华路北站', canvas.width * 0.5, 86);
+
+    ctx.fillStyle = '#f6cc76';
+    ctx.font = '600 24px "Segoe UI", "Helvetica Neue", sans-serif';
+    ctx.fillText('YANGTZE RIVER CABLEWAY · CHONGQING AERIAL BUS', canvas.width * 0.5, 148);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 8;
+    this.stationSignTex = tex;
+
+    const signMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      map: tex,
+      emissive: '#ffffff',
+      emissiveMap: tex,
+      emissiveIntensity: 1.25,
+      roughness: 0.34,
+      metalness: 0.08,
+    });
+    this.stationSignMat = signMat;
+
+    const signMesh = new THREE.Mesh(new THREE.PlaneGeometry(10.8, 1.96), signMat);
+    // 精准贴合 Cableway_Station 临街门楣牌匾背架外立面（Blender +Y 11.15 -> Three.js -Z 11.38）
+    signMesh.position.set(0, 8.7, -11.39);
+    signMesh.rotation.y = Math.PI;
+    stationRoot.add(signMesh);
+  }
+
   private cloneWithTrackedMaterials(template: THREE.Object3D): THREE.Object3D {
     const clone = template.clone(true);
     clone.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) {
         return;
       }
-      node.castShadow = true;
-      node.receiveShadow = true;
       const rawMats = Array.isArray(node.material) ? node.material : [node.material];
+      let hasTranslucent = false;
       const clonedMats = rawMats.map((m) => {
         if (!(m instanceof THREE.MeshStandardMaterial)) {
           return m;
         }
         const copy = m.clone();
+        if (copy.transparent || copy.opacity < 0.99) {
+          hasTranslucent = true;
+          copy.transparent = true;
+          copy.depthWrite = false;
+          copy.side = THREE.DoubleSide;
+        }
         if (copy.name.includes('WarmGlow')) {
           this.warmGlowMats.push(copy);
         } else if (copy.name.includes('Beacon')) {
@@ -364,6 +436,8 @@ export class YangtzeCablewaySystem {
         }
         return copy;
       });
+      node.castShadow = !hasTranslucent;
+      node.receiveShadow = true;
       node.material = Array.isArray(node.material) ? clonedMats : clonedMats[0];
     });
     return clone;

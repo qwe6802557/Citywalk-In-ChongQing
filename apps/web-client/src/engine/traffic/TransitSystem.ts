@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { TransitAudioSource } from '@/engine/audio/TransitAudioSynth';
+import type { AssetLoader } from '@/engine/core/AssetLoader';
 import type { LightingPreset } from '@/game/types';
 
 export interface TransitLineSpec {
@@ -138,13 +139,37 @@ export class TransitSystem {
   private readonly audioSourcePool: TransitAudioSource[] = [];
   private readonly windowGlowMats: THREE.MeshStandardMaterial[] = [];
   private readonly headLightMats: THREE.MeshStandardMaterial[] = [];
+  private readonly tailLightMats: THREE.MeshStandardMaterial[] = [];
+  private readonly ledSignMats: THREE.MeshStandardMaterial[] = [];
 
-  public async load(scene: THREE.Scene, url = '/chunks/yuzhong_0_0.transit.json'): Promise<void> {
-    const res = await fetch(url);
+  public async load(
+    scene: THREE.Scene,
+    assetLoader: AssetLoader,
+    url = '/chunks/yuzhong_0_0.transit.json',
+  ): Promise<void> {
+    const [res, trainGltf] = await Promise.all([
+      fetch(url),
+      assetLoader.loadModelGlb('/models/cq_transit_trains.glb'),
+    ]);
     if (!res.ok) {
       throw new Error(`加载重庆轨道交通样条数据失败: HTTP ${res.status}`);
     }
     const pack = (await res.json()) as TransitPackFile;
+
+    const templates = {
+      monorailHead: trainGltf.scene.getObjectByName('Monorail2_Head'),
+      monorailMid: trainGltf.scene.getObjectByName('Monorail2_Mid'),
+      metroHead: trainGltf.scene.getObjectByName('Metro6_Head'),
+      metroMid: trainGltf.scene.getObjectByName('Metro6_Mid'),
+    };
+    if (
+      !templates.monorailHead ||
+      !templates.monorailMid ||
+      !templates.metroHead ||
+      !templates.metroMid
+    ) {
+      throw new Error('cq_transit_trains.glb 缺少必需的 Monorail2/Metro6 车厢节点');
+    }
 
     for (const spec of pack.lines) {
       if (spec.pts.length < 2) {
@@ -159,10 +184,13 @@ export class TransitSystem {
         ? track.projectCoordToArcLength(spec.stationStopCoord)
         : null;
 
+      const headTpl = spec.kind === 'monorail' ? templates.monorailHead : templates.metroHead;
+      const midTpl = spec.kind === 'monorail' ? templates.monorailMid : templates.metroMid;
+
       const carMeshes: THREE.Group[] = [];
       for (let c = 0; c < spec.carCount; c += 1) {
         const isEndCab = c === 0 || c === spec.carCount - 1;
-        const carGroup = this.buildCarriageMesh(spec, isEndCab, c === 0);
+        const carGroup = this.instantiateCarriage(isEndCab ? headTpl : midTpl, isEndCab && c === 0);
         scene.add(carGroup);
         carMeshes.push(carGroup);
       }
@@ -262,15 +290,21 @@ export class TransitSystem {
     return this.trains.length;
   }
 
-  /** 按昼夜时段调节轨道列车车窗内透与车头灯自发光，防止暮色过曝刺眼及日间亮黄 */
+  /** 按昼夜时段调节轨道列车车窗内透、额头 LED 路牌与车头/车尾灯自发光 */
   public applyLightingPreset(preset: LightingPreset): void {
     const isDusk = preset === 'dusk';
     for (const mat of this.windowGlowMats) {
       mat.color.set(isDusk ? '#f5e1a8' : '#263445');
-      mat.emissiveIntensity = isDusk ? 0.92 : 0.04;
+      mat.emissiveIntensity = isDusk ? 0.96 : 0.05;
     }
     for (const mat of this.headLightMats) {
-      mat.emissiveIntensity = isDusk ? 1.9 : 0.45;
+      mat.emissiveIntensity = isDusk ? 2.1 : 0.55;
+    }
+    for (const mat of this.tailLightMats) {
+      mat.emissiveIntensity = isDusk ? 2.0 : 0.45;
+    }
+    for (const mat of this.ledSignMats) {
+      mat.emissiveIntensity = isDusk ? 1.85 : 0.72;
     }
   }
 
@@ -296,11 +330,11 @@ export class TransitSystem {
       this.ridePos.z += (westZ / westLen) * 28.0;
       this.ridePos.y += 10.5;
     } else {
-      const noseClearance = tr.spec.carLength * 0.52 + 0.65;
+      const noseClearance = tr.spec.carLength * 0.5 + 1.15;
       this.ridePos
         .copy(leadMesh.position)
         .addScaledVector(this.rideFwd, noseClearance);
-      this.ridePos.y += 2.15;
+      this.ridePos.y += 2.18;
     }
 
     let statusText = '区间巡航运行中';
@@ -409,135 +443,46 @@ export class TransitSystem {
     }
   }
 
-  private buildCarriageMesh(
-    spec: TransitLineSpec,
-    isEndCab: boolean,
-    isTailEnd: boolean,
-  ): THREE.Group {
+  private instantiateCarriage(template: THREE.Object3D, isTailEnd: boolean): THREE.Group {
     const group = new THREE.Group();
-    const isMonorail = spec.kind === 'monorail';
-    const len = spec.carLength;
-    const width = isMonorail ? 2.92 : 3.02;
-    const bodyH = isMonorail ? 2.65 : 2.95;
-    const bodyCenterY = isMonorail ? 1.52 : 1.65;
-
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: isMonorail ? '#e5ecf2' : '#f8fafc',
-      roughness: 0.26,
-      metalness: 0.38,
-    });
-    const stripeMat = new THREE.MeshStandardMaterial({
-      color: spec.color,
-      roughness: 0.32,
-      metalness: 0.22,
-    });
-    const darkSkirtMat = new THREE.MeshStandardMaterial({
-      color: '#1e293b',
-      roughness: 0.65,
-      metalness: 0.35,
-    });
-    const windowGlowMat = new THREE.MeshStandardMaterial({
-      color: '#f5e1a8',
-      emissive: '#f5b95b',
-      emissiveIntensity: 0.92,
-      roughness: 0.22,
-      metalness: 0.25,
-    });
-    const headLightMat = new THREE.MeshStandardMaterial({
-      color: '#ffffff',
-      emissive: isTailEnd ? '#ef4444' : '#e0f2fe',
-      emissiveIntensity: 1.9,
-      roughness: 0.15,
-    });
-    this.windowGlowMats.push(windowGlowMat);
-    this.headLightMats.push(headLightMat);
-
-    // 车厢主壳体与流线顶部肩线
-    const hull = new THREE.Mesh(new THREE.BoxGeometry(width, bodyH, len), bodyMat);
-    hull.position.y = bodyCenterY;
-    hull.castShadow = true;
-    hull.receiveShadow = true;
-    group.add(hull);
-
-    // 线路标志性彩色腰线、车窗深灰铝框与车顶流线空调罩
-    const waist = new THREE.Mesh(new THREE.BoxGeometry(width + 0.05, 0.36, len + 0.02), stripeMat);
-    waist.position.y = bodyCenterY - 0.42;
-    group.add(waist);
-
-    const windowFrame = new THREE.Mesh(
-      new THREE.BoxGeometry(width + 0.03, 1.08, len - 1.5),
-      darkSkirtMat,
-    );
-    windowFrame.position.y = bodyCenterY + 0.34;
-    group.add(windowFrame);
-
-    const roofPod = new THREE.Mesh(new THREE.BoxGeometry(width * 0.64, 0.24, len * 0.72), stripeMat);
-    roofPod.position.y = bodyCenterY + bodyH * 0.5 + 0.12;
-    group.add(roofPod);
-
-    // 车厢两侧分格克制暖光乘客车窗阵列
-    const winCount = 5;
-    const winSpan = (len - 2.4) / winCount;
-    for (let w = 0; w < winCount; w += 1) {
-      const wz = -((len - 2.4) * 0.5) + (w + 0.5) * winSpan;
-      const winBand = new THREE.Mesh(
-        new THREE.BoxGeometry(width + 0.07, 0.84, winSpan * 0.68),
-        windowGlowMat,
-      );
-      winBand.position.set(0, bodyCenterY + 0.34, wz);
-      group.add(winBand);
+    const clone = template.clone(true);
+    if (isTailEnd) {
+      clone.rotation.y = Math.PI;
     }
 
-    if (isMonorail) {
-      for (const side of [-1, 1]) {
-        const skirt = new THREE.Mesh(
-          new THREE.BoxGeometry(0.46, 1.18, len * 0.94),
-          darkSkirtMat,
-        );
-        skirt.position.set(side * 0.98, -0.22, 0);
-        group.add(skirt);
+    clone.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) {
+        return;
       }
-    } else {
-      const bogieUnder = new THREE.Mesh(
-        new THREE.BoxGeometry(width * 0.82, 0.36, len * 0.88),
-        darkSkirtMat,
-      );
-      bogieUnder.position.y = 0.18;
-      group.add(bogieUnder);
-    }
+      node.castShadow = true;
+      node.receiveShadow = true;
+      const rawMats = Array.isArray(node.material) ? node.material : [node.material];
+      const clonedMats = rawMats.map((m) => {
+        if (!(m instanceof THREE.MeshStandardMaterial)) {
+          return m;
+        }
+        const copy = m.clone();
+        if (copy.name.includes('WindowGlow')) {
+          this.windowGlowMats.push(copy);
+        } else if (copy.name.includes('Headlight')) {
+          if (isTailEnd) {
+            copy.color.set('#fca5a5');
+            copy.emissive.set('#ef4444');
+            this.tailLightMats.push(copy);
+          } else {
+            this.headLightMats.push(copy);
+          }
+        } else if (copy.name.includes('Taillight')) {
+          this.tailLightMats.push(copy);
+        } else if (copy.name.includes('LedSign')) {
+          this.ledSignMats.push(copy);
+        }
+        return copy;
+      });
+      node.material = Array.isArray(node.material) ? clonedMats : clonedMats[0];
+    });
 
-    // 首尾流线斜鼻驾驶室、全景风挡与端面车灯
-    if (isEndCab) {
-      const noseSign = isTailEnd ? -1 : 1;
-      const noseTip = new THREE.Mesh(
-        new THREE.BoxGeometry(width * 0.92, bodyH * 0.82, 0.78),
-        bodyMat,
-      );
-      noseTip.position.set(0, bodyCenterY - 0.12, noseSign * (len * 0.5 + 0.32));
-      group.add(noseTip);
-
-      const noseStripe = new THREE.Mesh(
-        new THREE.BoxGeometry(width * 0.94, 0.32, 0.8),
-        stripeMat,
-      );
-      noseStripe.position.set(0, bodyCenterY - 0.44, noseSign * (len * 0.5 + 0.32));
-      group.add(noseStripe);
-
-      const windshield = new THREE.Mesh(
-        new THREE.BoxGeometry(width * 0.8, 1.02, 0.16),
-        darkSkirtMat,
-      );
-      windshield.position.set(0, bodyCenterY + 0.34, noseSign * (len * 0.5 + 0.68));
-      windshield.rotation.x = noseSign * -0.18;
-      group.add(windshield);
-
-      for (const lx of [-0.82, 0.82]) {
-        const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.18, 0.12), headLightMat);
-        lamp.position.set(lx, bodyCenterY - 0.62, noseSign * (len * 0.5 + 0.72));
-        group.add(lamp);
-      }
-    }
-
+    group.add(clone);
     return group;
   }
 }

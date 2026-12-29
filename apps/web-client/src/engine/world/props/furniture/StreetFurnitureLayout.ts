@@ -49,6 +49,17 @@ export interface HuangjueTreePlacement {
   tintIndex: number;
 }
 
+/** 单丛山城绿坡灌木的世界空间布设参数 */
+export interface HillsideShrubPlacement {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  scaleXZ: number;
+  scaleY: number;
+  tintIndex: number;
+}
+
 /** 全城街景道具离线布局计算结果（纯数据，便于渲染构建与空间断言复用） */
 export interface StreetFurnitureLayout {
   lamps: StreetLampPlacement[];
@@ -57,6 +68,7 @@ export interface StreetFurnitureLayout {
   bridgeRailChains: GuardrailChain[];
   cliffRailChains: GuardrailChain[];
   trees: HuangjueTreePlacement[];
+  shrubs: HillsideShrubPlacement[];
 }
 
 interface IndexedRoadSegment {
@@ -666,5 +678,118 @@ export function computeStreetFurnitureLayout(
     }
   }
 
-  return { lamps, bridgeRails, cliffRails, bridgeRailChains, cliffRailChains, trees };
+  return {
+    lamps,
+    bridgeRails,
+    cliffRails,
+    bridgeRailChains,
+    cliffRailChains,
+    trees,
+    shrubs: computeHillsideFoliage(guard, treeGrid, trees, sampleTerrainY),
+  };
+}
+
+/**
+ * 在山城绿坡、滨江缓岸与索道下方荒坡增补自然群落黄桷树与亚热带灌木带：
+ * 严格保持车行道、外侧人行道（>= 2.8m）、建筑外墙、地标视廊及长江索道净空零穿插
+ */
+function computeHillsideFoliage(
+  guard: SpatialPlacementGuard,
+  treeGrid: SpacingGrid,
+  trees: HuangjueTreePlacement[],
+  sampleTerrainY: (worldX: number, worldZ: number) => number,
+): HillsideShrubPlacement[] {
+  const shrubs: HillsideShrubPlacement[] = [];
+  const shrubGrid = new SpacingGrid(6.2);
+  const maxTotalTrees = 530;
+  const maxShrubs = 560;
+
+  // 采样区域覆盖全城主要滨江绿坡与长江索道、李子坝、江北嘴坡地
+  const step = 18;
+  for (let gx = -760; gx <= 760; gx += step) {
+    for (let gz = -860; gz <= 740; gz += step) {
+      if (shrubs.length >= maxShrubs && trees.length >= maxTotalTrees) {
+        break;
+      }
+
+      const jx = (deterministicHash(gx, gz, 11) - 0.5) * step * 0.85;
+      const jz = (deterministicHash(gx, gz, 12) - 0.5) * step * 0.85;
+      const x = gx + jx;
+      const z = gz + jz;
+
+      if (guard.isOutOfWorld(x, z)) {
+        continue;
+      }
+      const y = sampleTerrainY(x, z);
+      // 仅在低中海拔绿坡带布设（避开高海拔硬化城市广场 >48m 与水面/江滩 <3.5m）
+      if (y < 3.5 || y > 47.5 || guard.isOverWater(y, 2.5)) {
+        continue;
+      }
+
+      // 估算局部坡度，避开近垂直陡崖壁防灌木悬浮
+      const dyX = (sampleTerrainY(x + 2.5, z) - sampleTerrainY(x - 2.5, z)) * 0.2;
+      const dyZ = (sampleTerrainY(x, z + 2.5) - sampleTerrainY(x, z - 2.5)) * 0.2;
+      const slope = Math.hypot(dyX, dyZ);
+      if (slope > 0.62) {
+        continue;
+      }
+
+      // 保留李子坝观景台正对穿楼洞口的干净取景视廊
+      if (x >= -375 && x <= -305 && z >= -172 && z <= -138) {
+        continue;
+      }
+      // 避让长江索道北站至江岸支塔主索道正下方走廊
+      const { distSq: cableDistSq } = distSqPointToSegmentXZ(x, z, 465, 420, 585, 485);
+      if (cableDistSq < 15 * 15) {
+        continue;
+      }
+
+      if (
+        guard.isInsideRoadway(x, y, z, 2.8, 8.6) ||
+        guard.isInsideBuilding(x, z, 2.0) ||
+        guard.isNearViewpoint(x, z, 12.5)
+      ) {
+        continue;
+      }
+
+      const roll = deterministicHash(x, z, 19);
+      const scaleRoll = deterministicHash(x, z, 23);
+      const heightRoll = deterministicHash(x, z, 29);
+
+      // 少量点缀于大片空坡（尤其是索道南坡与江北嘴绿岸）的坡地黄桷树群落
+      if (
+        trees.length < maxTotalTrees &&
+        roll < 0.16 &&
+        slope < 0.42 &&
+        !guard.isInsideRoadway(x, y, z, 4.2, 9.5) &&
+        !guard.isInsideBuilding(x, z, 3.2) &&
+        treeGrid.tryAccept(x, y, z)
+      ) {
+        trees.push({
+          x,
+          y: y - 0.55,
+          z,
+          yaw: roll * Math.PI * 2,
+          scaleXZ: 0.88 + scaleRoll * 0.46,
+          scaleY: 0.90 + heightRoll * 0.36,
+          tintIndex: Math.floor(scaleRoll * 4),
+        });
+        continue;
+      }
+
+      if (shrubs.length < maxShrubs && roll < 0.68 && shrubGrid.tryAccept(x, y, z)) {
+        shrubs.push({
+          x,
+          y: y - 0.14,
+          z,
+          yaw: roll * Math.PI * 2,
+          scaleXZ: 0.85 + scaleRoll * 0.95,
+          scaleY: 0.72 + heightRoll * 0.68,
+          tintIndex: Math.floor(heightRoll * 4),
+        });
+      }
+    }
+  }
+
+  return shrubs;
 }

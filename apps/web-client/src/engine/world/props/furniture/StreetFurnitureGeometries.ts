@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import {
-  deterministicHash,
   LAMP_ARM_REACH,
   LAMP_HEAD_LOCAL_Y,
 } from '@/engine/world/props/furniture/StreetFurnitureLayout';
@@ -286,87 +285,4 @@ export function buildVerticalRailPostGeometry(isBridge: boolean): THREE.BufferGe
   const g = new THREE.BoxGeometry(width, height, width);
   g.translate(0, isBridge ? 0.28 : 0.22, 0);
   return g;
-}
-
-/** 构造重庆市树黄桷树的多杈粗壮树干几何体 */
-export function buildHuangjueTrunkGeometry(): THREE.BufferGeometry {
-  const stem = new THREE.CylinderGeometry(0.24, 0.44, 3.2, 7);
-  stem.translate(0, 1.25, 0);
-
-  const limbSpecs: Array<[number, number, number, number]> = [
-    [0, 0.48, 2.1, 0.14],
-    [2.1, 0.54, 1.9, 0.13],
-    [4.2, 0.5, 2.0, 0.13],
-  ];
-  const parts: Array<{ geom: THREE.BufferGeometry }> = [{ geom: stem }];
-  for (const [azim, tilt, len, rad] of limbSpecs) {
-    const limb = new THREE.CylinderGeometry(rad * 0.68, rad, len, 5);
-    limb.translate(0, len * 0.5, 0);
-    limb.rotateZ(tilt);
-    limb.rotateY(azim);
-    limb.translate(0, 2.35, 0);
-    parts.push({ geom: limb });
-  }
-
-  const merged = mergeSimpleGeometries(parts, false);
-  for (const p of parts) {
-    p.geom.dispose();
-  }
-  return merged;
-}
-
-/** 构造重庆黄桷树宽阔伞状多球簇树冠几何体，烘焙由底至顶的写实环境光遮蔽顶点色 */
-export function buildHuangjueCanopyGeometry(): THREE.BufferGeometry {
-  const lobes: Array<[number, number, number, number, number, number]> = [
-    [0.0, 5.55, 0.0, 2.45, 1.42, 2.35],
-    [1.7, 4.95, 0.45, 1.9, 1.18, 1.82],
-    [-1.6, 5.05, 0.65, 1.95, 1.2, 1.86],
-    [0.35, 5.0, -1.7, 1.86, 1.16, 1.78],
-    [-0.95, 4.78, -1.25, 1.65, 1.08, 1.62],
-    [1.1, 4.72, -1.05, 1.58, 1.05, 1.58],
-    [0.0, 6.28, -0.1, 1.7, 1.05, 1.65],
-  ];
-
-  const deepShade = new THREE.Color('#1f402c');
-  const midFoliage = new THREE.Color('#37603c');
-  const crownSun = new THREE.Color('#5a8448');
-  const tmpColor = new THREE.Color();
-
-  const parts: Array<{ geom: THREE.BufferGeometry }> = [];
-  for (const [cx, cy, cz, rx, ry, rz] of lobes) {
-    const g = new THREE.IcosahedronGeometry(1.0, 1);
-    const pos = g.getAttribute('position');
-    const colArr = new Float32Array(pos.count * 3);
-
-    for (let i = 0; i < pos.count; i += 1) {
-      const vx = pos.getX(i);
-      const vy = pos.getY(i);
-      const vz = pos.getZ(i);
-      const jitter = 0.88 + 0.24 * deterministicHash(vx * 7 + cx, vz * 7 + cz, vy * 11);
-      const px = vx * rx * jitter + cx;
-      const py = vy * ry * jitter + cy;
-      const pz = vz * rz * jitter + cz;
-      pos.setXYZ(i, px, py, pz);
-
-      const heightNorm = THREE.MathUtils.clamp((py - 3.6) / 3.5, 0, 1);
-      if (heightNorm < 0.5) {
-        tmpColor.lerpColors(deepShade, midFoliage, heightNorm * 2);
-      } else {
-        tmpColor.lerpColors(midFoliage, crownSun, (heightNorm - 0.5) * 2);
-      }
-      colArr[i * 3] = tmpColor.r;
-      colArr[i * 3 + 1] = tmpColor.g;
-      colArr[i * 3 + 2] = tmpColor.b;
-    }
-
-    g.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
-    g.computeVertexNormals();
-    parts.push({ geom: g });
-  }
-
-  const merged = mergeSimpleGeometries(parts, true);
-  for (const p of parts) {
-    p.geom.dispose();
-  }
-  return merged;
 }
