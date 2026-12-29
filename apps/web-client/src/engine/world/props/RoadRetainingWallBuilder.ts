@@ -1,5 +1,20 @@
 import * as THREE from 'three';
-import type { RadarPackData, RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import type {
+  RadarBuildingFootprint,
+  RadarPackData,
+  RadarRoadSegment,
+} from '@/engine/minimap/RadarTypes';
+
+/** 道路边沿混凝土压顶条石空间线段（供行人路径与运行时避让做零穿模检测） */
+export interface CopingSegment {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  halfWidth: number;
+}
 
 interface WallGeoAcc {
   positions: number[];
@@ -19,13 +34,42 @@ interface IndexedRoad {
   halfW: number;
 }
 
+interface IndexedBuildingBox {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  pts: Array<[number, number]>;
+}
+
 const WORLD_LIMIT = 888;
 const CELL_SIZE = 28;
 
-function roadHalfWidth(seg: RadarRoadSegment): number {
+/** 读取路段真实渲染半宽（优先采用与 Blender 桥/路网格严格同源的 width 字段） */
+export function getRoadHalfWidth(seg: RadarRoadSegment): number {
+  if (seg.width !== undefined && seg.width > 0) {
+    return seg.width * 0.5;
+  }
+  if (seg.bridge) {
+    return seg.tier === 0 ? 5.5 : 4.2;
+  }
   if (seg.tier === 0) return 5.8;
   if (seg.tier === 1) return 4.4;
   return 3.2;
+}
+
+function pointInPolyXZ(x: number, z: number, pts: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i, i += 1) {
+    const xi = pts[i][0];
+    const zi = pts[i][1];
+    const xj = pts[j][0];
+    const zj = pts[j][1];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi + 1e-9) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
 }
 
 /** 生成重庆山城青砂岩条石堡坎挡土墙程序化漫反射贴图（暖灰错缝条石 + 砖缝阴影 + 泄水孔与底部潮湿青苔） */
@@ -182,17 +226,23 @@ export class RoadRetainingWallBuilder {
     scene: THREE.Scene,
     pack: RadarPackData,
     sampleTerrainY: (worldX: number, worldZ: number) => number,
-  ): { colliderMesh: THREE.Mesh | null; occluderMesh: THREE.Mesh | null } {
+  ): {
+    colliderMesh: THREE.Mesh | null;
+    occluderMesh: THREE.Mesh | null;
+    copingSegments: CopingSegment[];
+  } {
     const roadBuckets = this.indexAllRoads(pack.roads);
+    const bldgBuckets = this.indexAllBuildings(pack.buildings);
     const masonryAcc: WallGeoAcc = { positions: [], normals: [], uvs: [], indices: [] };
     const copingAcc: WallGeoAcc = { positions: [], normals: [], uvs: [], indices: [] };
     const barrierAcc: WallGeoAcc = { positions: [], normals: [], uvs: [], indices: [] };
+    const copingSegments: CopingSegment[] = [];
 
     for (const road of pack.roads) {
       if (road.bridge || road.tier === 3 || road.name.includes('隧道') || road.pts.length < 2) {
         continue;
       }
-      const halfW = roadHalfWidth(road);
+      const halfW = getRoadHalfWidth(road);
 
       for (const side of [-1, 1] as const) {
         const topEdge = computeMiterOffsets(road.pts, side, halfW - 0.08);
@@ -225,21 +275,31 @@ export class RoadRetainingWallBuilder {
           ) {
             continue;
           }
-          const mx = (a[0] + b[0]) * 0.5;
-          const my = (a[1] + b[1]) * 0.5;
-          const mz = (a[2] + b[2]) * 0.5;
           const dropA = a[1] - Math.min(sampleTerrainY(a[0], a[2]), sampleTerrainY(toeEdge[i][0], toeEdge[i][2]));
           const dropB = b[1] - Math.min(sampleTerrainY(b[0], b[2]), sampleTerrainY(toeEdge[i + 1][0], toeEdge[i + 1][2]));
           const maxDrop = Math.max(dropA, dropB);
           if (maxDrop < 0.35) {
             continue;
           }
-          // 严禁堡坎落入同层交叉路中央或直接截断正下方立体下穿车道
-          if (
-            this.blocksOtherRoad(roadBuckets, road.id, mx, my, mz, (botHeights[i] + botHeights[i + 1]) * 0.5) ||
-            this.blocksOtherRoad(roadBuckets, road.id, a[0], a[1], a[2], botHeights[i]) ||
-            this.blocksOtherRoad(roadBuckets, road.id, b[0], b[1], b[2], botHeights[i + 1])
-          ) {
+          // 沿整段做 5 点顶缘 + 坡脚联合校验，严禁堡坎或压顶石侵入相邻交叉道路、下穿车道或建筑立面
+          let segBlocked = false;
+          for (let s = 0; s <= 4; s += 1) {
+            const f = s * 0.25;
+            const px = a[0] + (b[0] - a[0]) * f;
+            const py = a[1] + (b[1] - a[1]) * f;
+            const pz = a[2] + (b[2] - a[2]) * f;
+            const tx = toeEdge[i][0] + (toeEdge[i + 1][0] - toeEdge[i][0]) * f;
+            const tz = toeEdge[i][2] + (toeEdge[i + 1][2] - toeEdge[i][2]) * f;
+            const by = botHeights[i] + (botHeights[i + 1] - botHeights[i]) * f;
+            if (
+              this.blocksOtherRoad(roadBuckets, road.id, px, py, pz, by) ||
+              this.blocksOtherRoad(roadBuckets, road.id, tx, py, tz, by)
+            ) {
+              segBlocked = true;
+              break;
+            }
+          }
+          if (segBlocked) {
             continue;
           }
           activeSeg[i] = 1;
@@ -248,10 +308,18 @@ export class RoadRetainingWallBuilder {
         // 平滑桥接单段小洼隙，保证盘山堡坎整片连贯不出现锯齿断口
         for (let i = 1; i < segCount - 1; i += 1) {
           if (activeSeg[i] === 0 && activeSeg[i - 1] === 1 && activeSeg[i + 1] === 1) {
-            const mx = (topEdge[i][0] + topEdge[i + 1][0]) * 0.5;
-            const my = (topEdge[i][1] + topEdge[i + 1][1]) * 0.5;
-            const mz = (topEdge[i][2] + topEdge[i + 1][2]) * 0.5;
-            if (!this.blocksOtherRoad(roadBuckets, road.id, mx, my, mz, botHeights[i])) {
+            const a = topEdge[i];
+            const b = topEdge[i + 1];
+            const mx = (a[0] + b[0]) * 0.5;
+            const my = (a[1] + b[1]) * 0.5;
+            const mz = (a[2] + b[2]) * 0.5;
+            const tmx = (toeEdge[i][0] + toeEdge[i + 1][0]) * 0.5;
+            const tmz = (toeEdge[i][2] + toeEdge[i + 1][2]) * 0.5;
+            const bmy = (botHeights[i] + botHeights[i + 1]) * 0.5;
+            if (
+              !this.blocksOtherRoad(roadBuckets, road.id, mx, my, mz, bmy) &&
+              !this.blocksOtherRoad(roadBuckets, road.id, tmx, my, tmz, bmy)
+            ) {
               activeSeg[i] = 1;
             }
           }
@@ -267,11 +335,11 @@ export class RoadRetainingWallBuilder {
             continue;
           }
 
-          // 按高度比例做 1:5 重庆传统堡坎放坡，越高底脚越宽，确保与绿色山坡紧密咬合
+          // 按高度比例做 1:5 重庆传统堡坎放坡；临近其他道路或建筑时自动收窄坡脚防止侵墙侵路
           const hA = Math.max(1.1, a[1] - botHeights[i]);
           const hB = Math.max(1.1, b[1] - botHeights[i + 1]);
-          const batterA = Math.min(2.8, Math.max(0.45, hA * 0.22));
-          const batterB = Math.min(2.8, Math.max(0.45, hB * 0.22));
+          let batterA = Math.min(2.6, Math.max(0.45, hA * 0.22));
+          let batterB = Math.min(2.6, Math.max(0.45, hB * 0.22));
 
           const outDirAx = toeEdge[i][0] - a[0];
           const outDirAz = toeEdge[i][2] - a[2];
@@ -279,20 +347,37 @@ export class RoadRetainingWallBuilder {
           const outDirBx = toeEdge[i + 1][0] - b[0];
           const outDirBz = toeEdge[i + 1][2] - b[2];
           const outLenB = Math.hypot(outDirBx, outDirBz) || 1;
-          const outNx = (outDirAx / outLenA + outDirBx / outLenB) * 0.5;
-          const outNz = (outDirAz / outLenA + outDirBz / outLenB) * 0.5;
+          const oAx = outDirAx / outLenA;
+          const oAz = outDirAz / outLenA;
+          const oBx = outDirBx / outLenB;
+          const oBz = outDirBz / outLenB;
+          const outNx = (oAx + oBx) * 0.5;
+          const outNz = (oAz + oBz) * 0.5;
+
+          if (
+            this.blocksOtherRoad(roadBuckets, road.id, a[0] + oAx * batterA, a[1], a[2] + oAz * batterA, botHeights[i], 0.45) ||
+            this.isInsideBuilding(bldgBuckets, a[0] + oAx * batterA, a[2] + oAz * batterA, 0.45)
+          ) {
+            batterA = 0.25;
+          }
+          if (
+            this.blocksOtherRoad(roadBuckets, road.id, b[0] + oBx * batterB, b[1], b[2] + oBz * batterB, botHeights[i + 1], 0.45) ||
+            this.isInsideBuilding(bldgBuckets, b[0] + oBx * batterB, b[2] + oBz * batterB, 0.45)
+          ) {
+            batterB = 0.25;
+          }
 
           const topA: [number, number, number] = [a[0], a[1] + 0.04, a[2]];
           const topB: [number, number, number] = [b[0], b[1] + 0.04, b[2]];
           const botA: [number, number, number] = [
-            a[0] + (outDirAx / outLenA) * batterA,
+            a[0] + oAx * batterA,
             botHeights[i],
-            a[2] + (outDirAz / outLenA) * batterA,
+            a[2] + oAz * batterA,
           ];
           const botB: [number, number, number] = [
-            b[0] + (outDirBx / outLenB) * batterB,
+            b[0] + oBx * batterB,
             botHeights[i + 1],
-            b[2] + (outDirBz / outLenB) * batterB,
+            b[2] + oBz * batterB,
           ];
 
           const u0 = uDist * 0.18;
@@ -304,11 +389,13 @@ export class RoadRetainingWallBuilder {
           // 外侧条石堡坎主斜面（强制校准法线朝路外受光，彻底避免道路左侧壁面法线反转发黑）
           this.pushQuad(masonryAcc, topA, topB, botB, botA, u0, u1, vTop, vBotB, vBotA, outNx, 0.2, outNz);
 
-          // 同步生成一体式物理防撞碰撞面（临崖高落差段顺势向上延伸 +0.92m 对齐波形护栏防车辆飞出）
+          // 物理防撞面采用严格竖直挡墙（零斜坡法线分量），彻底消除擦碰背坡时将车辆压穿地面的向下挤压分力
           const colTopLift = Math.max(hA, hB) >= 3.2 ? 0.92 : 0.22;
           const colTopA: [number, number, number] = [a[0], a[1] + colTopLift, a[2]];
           const colTopB: [number, number, number] = [b[0], b[1] + colTopLift, b[2]];
-          this.pushQuad(barrierAcc, colTopA, colTopB, botB, botA, 0, 1, 0, 1, 1, outNx, 0, outNz);
+          const colBotA: [number, number, number] = [a[0], botHeights[i], a[2]];
+          const colBotB: [number, number, number] = [b[0], botHeights[i + 1], b[2]];
+          this.pushQuad(barrierAcc, colTopA, colTopB, colBotB, colBotA, 0, 1, 0, 1, 1, outNx, 0, outNz);
 
           // 顶缘微抬混凝土防撞路缘压顶石（+0.20m，视觉整齐且自然承托护栏立柱）
           const cInA: [number, number, number] = [copingIn[i][0], a[1] + 0.2, copingIn[i][2]];
@@ -323,6 +410,15 @@ export class RoadRetainingWallBuilder {
           this.pushQuad(copingAcc, cInA, cInB, cOutB, cOutA, u0, u1, 0, 0.2, 0.2, 0, 1, 0);
           this.pushQuad(copingAcc, cOutA, cOutB, cDropOutB, cDropOutA, u0, u1, 0, 0.15, 0.15, outNx, 0, outNz);
           this.pushQuad(copingAcc, cDropInA, cDropInB, cInB, cInA, u0, u1, 0, 0.15, 0.15, -outNx, 0, -outNz);
+          copingSegments.push({
+            ax: (copingIn[i][0] + copingOut[i][0]) * 0.5,
+            ay: a[1],
+            az: (copingIn[i][2] + copingOut[i][2]) * 0.5,
+            bx: (copingIn[i + 1][0] + copingOut[i + 1][0]) * 0.5,
+            by: b[1],
+            bz: (copingIn[i + 1][2] + copingOut[i + 1][2]) * 0.5,
+            halfWidth: 0.28,
+          });
 
           uDist += segLen;
         }
@@ -330,7 +426,7 @@ export class RoadRetainingWallBuilder {
     }
 
     if (masonryAcc.indices.length === 0) {
-      return { colliderMesh: null, occluderMesh: null };
+      return { colliderMesh: null, occluderMesh: null, copingSegments };
     }
 
     const masonryGeom = this.finalizeGeom(masonryAcc);
@@ -366,7 +462,7 @@ export class RoadRetainingWallBuilder {
     this.colliderMesh.name = 'Col_RetainingWalls_Yuzhong';
     this.colliderMesh.visible = false;
 
-    this.buildOverlandViaductPiers(pack, roadBuckets, sampleTerrainY);
+    this.buildOverlandViaductPiers(pack, roadBuckets, bldgBuckets, sampleTerrainY);
 
     scene.add(this.root);
     this.disposables.push(
@@ -377,13 +473,14 @@ export class RoadRetainingWallBuilder {
       copingMat,
       barrierGeom,
     );
-    return { colliderMesh: this.colliderMesh, occluderMesh: this.wallMesh };
+    return { colliderMesh: this.colliderMesh, occluderMesh: this.wallMesh, copingSegments };
   }
 
-  /** 为全城非跨江主桥的陆上高架与滨江立交匝道补齐等距混凝土 T 型落地桥墩（避让下穿车道） */
+  /** 为全城非跨江主桥的陆上高架与滨江立交匝道补齐等距混凝土 T 型落地桥墩（全宽盖梁 + 柱身双向避让车行道与建筑） */
   private buildOverlandViaductPiers(
     pack: RadarPackData,
     roadBuckets: Map<string, IndexedRoad[]>,
+    bldgBuckets: Map<string, IndexedBuildingBox[]>,
     sampleTerrainY: (worldX: number, worldZ: number) => number,
   ): void {
     interface PierSpec {
@@ -408,7 +505,8 @@ export class RoadRetainingWallBuilder {
       ) {
         continue;
       }
-      const capWidth = road.tier === 0 ? 6.4 : 4.6;
+      const deckW = getRoadHalfWidth(road) * 2;
+      const nominalCapWidth = Math.max(1.8, Math.min(deckW - 0.65, road.tier === 0 ? 5.2 : 4.0));
       let distAcc = 10;
 
       for (let i = 0; i < road.pts.length - 1; i += 1) {
@@ -425,6 +523,10 @@ export class RoadRetainingWallBuilder {
           continue;
         }
         const yaw = Math.atan2(dx, dz);
+        const rx = Math.cos(yaw);
+        const rz = -Math.sin(yaw);
+        const fx = Math.sin(yaw);
+        const fz = Math.cos(yaw);
         let cursor = spacing - distAcc;
         while (cursor <= segLen) {
           const t = cursor / segLen;
@@ -433,20 +535,69 @@ export class RoadRetainingWallBuilder {
           const pz = a[2] + dz * t;
           const terrY = sampleTerrainY(px, pz);
           const clearH = py - terrY;
-          if (
-            terrY > pack.waterY + 1.2 &&
-            clearH >= 2.2 &&
-            clearH <= 42 &&
-            !this.blocksOtherRoad(roadBuckets, road.id, px, py - 1.4, pz, terrY)
-          ) {
-            piers.push({
-              x: px,
-              topY: py - 1.15,
-              botY: terrY - 1.6,
-              z: pz,
-              yaw,
-              capWidth,
-            });
+          if (terrY > pack.waterY + 1.2 && clearH >= 2.5 && clearH <= 42) {
+            const topY = py - 1.1;
+            const botY = terrY - 1.6;
+            // 先校验 1.15m 方形墩柱四角是否侵入下穿道路或建筑体
+            let shaftBlocked = false;
+            for (const sx of [-0.72, 0, 0.72]) {
+              for (const sz of [-0.72, 0, 0.72]) {
+                const cx = px + rx * sx + fx * sz;
+                const cz = pz + rz * sx + fz * sz;
+                if (
+                  this.blocksOtherRoad(roadBuckets, road.id, cx, topY, cz, botY, 0.5) ||
+                  this.isInsideBuilding(bldgBuckets, cx, cz, 0.85)
+                ) {
+                  shaftBlocked = true;
+                  break;
+                }
+              }
+              if (shaftBlocked) break;
+            }
+
+            if (!shaftBlocked) {
+              // 逐档尝试全宽盖梁并做全跨度 5 点探测，严禁盖梁两端刺穿相邻并行高架护墙或侵入他路净空
+              const capCandidates = [
+                nominalCapWidth,
+                Math.min(nominalCapWidth, 3.6),
+                Math.min(nominalCapWidth, 2.4),
+                1.65,
+              ];
+              let safeCapW = 0;
+              for (const candW of capCandidates) {
+                const hw = candW * 0.5;
+                let capBlocked = false;
+                for (const lat of [-hw, -hw * 0.5, 0, hw * 0.5, hw]) {
+                  for (const fwd of [-0.75, 0.75]) {
+                    const cx = px + rx * lat + fx * fwd;
+                    const cz = pz + rz * lat + fz * fwd;
+                    if (
+                      this.blocksOtherRoad(roadBuckets, road.id, cx, topY + 0.35, cz, topY - 0.85, 0.52) ||
+                      this.isInsideBuilding(bldgBuckets, cx, cz, 0.55)
+                    ) {
+                      capBlocked = true;
+                      break;
+                    }
+                  }
+                  if (capBlocked) break;
+                }
+                if (!capBlocked) {
+                  safeCapW = candW;
+                  break;
+                }
+              }
+
+              if (safeCapW > 0) {
+                piers.push({
+                  x: px,
+                  topY,
+                  botY,
+                  z: pz,
+                  yaw,
+                  capWidth: safeCapW,
+                });
+              }
+            }
           }
           cursor += spacing;
         }
@@ -513,7 +664,7 @@ export class RoadRetainingWallBuilder {
       if (rd.tier === 3 || rd.pts.length < 2) {
         continue;
       }
-      const hw = rd.bridge ? (rd.tier === 0 ? 5.5 : 4.2) : roadHalfWidth(rd);
+      const hw = getRoadHalfWidth(rd);
       for (let i = 0; i < rd.pts.length - 1; i += 1) {
         const a = rd.pts[i];
         const b = rd.pts[i + 1];
@@ -547,7 +698,77 @@ export class RoadRetainingWallBuilder {
     return buckets;
   }
 
-  /** 判断在 (x, topY..botY, z) 砌筑竖墙是否会插入其他道路的同层车道或正下方立体下穿通道 */
+  private indexAllBuildings(
+    buildings: readonly RadarBuildingFootprint[],
+  ): Map<string, IndexedBuildingBox[]> {
+    const buckets = new Map<string, IndexedBuildingBox[]>();
+    for (const b of buildings) {
+      if (b.pts.length < 3) {
+        continue;
+      }
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const [px, pz] of b.pts) {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+      }
+      const box: IndexedBuildingBox = { minX, maxX, minZ, maxZ, pts: b.pts };
+      const pad = 2.0;
+      const minCx = Math.floor((minX - pad) / CELL_SIZE);
+      const maxCx = Math.floor((maxX + pad) / CELL_SIZE);
+      const minCz = Math.floor((minZ - pad) / CELL_SIZE);
+      const maxCz = Math.floor((maxZ + pad) / CELL_SIZE);
+      for (let cx = minCx; cx <= maxCx; cx += 1) {
+        for (let cz = minCz; cz <= maxCz; cz += 1) {
+          const key = `${cx},${cz}`;
+          let list = buckets.get(key);
+          if (!list) {
+            list = [];
+            buckets.set(key, list);
+          }
+          list.push(box);
+        }
+      }
+    }
+    return buckets;
+  }
+
+  private isInsideBuilding(
+    buckets: Map<string, IndexedBuildingBox[]>,
+    x: number,
+    z: number,
+    margin: number,
+  ): boolean {
+    const cx = Math.floor(x / CELL_SIZE);
+    const cz = Math.floor(z / CELL_SIZE);
+    const list = buckets.get(`${cx},${cz}`);
+    if (!list) {
+      return false;
+    }
+    const mSq = margin * margin;
+    for (const b of list) {
+      if (x < b.minX - margin || x > b.maxX + margin || z < b.minZ - margin || z > b.maxZ + margin) {
+        continue;
+      }
+      if (pointInPolyXZ(x, z, b.pts)) {
+        return true;
+      }
+      for (let i = 0; i < b.pts.length; i += 1) {
+        const p0 = b.pts[i];
+        const p1 = b.pts[(i + 1) % b.pts.length];
+        if (distSqToSegXZ(x, z, p0[0], p0[1], p1[0], p1[1]).distSq < mSq) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 判断在 (x, topY..botY, z) 砌筑竖墙或桥墩是否会插入其他道路的同层车道、护墙或正下方立体下穿通道 */
   private blocksOtherRoad(
     buckets: Map<string, IndexedRoad[]>,
     selfRoadId: number,
@@ -555,6 +776,7 @@ export class RoadRetainingWallBuilder {
     topY: number,
     z: number,
     botY: number,
+    extraPad = 0.35,
   ): boolean {
     const cx = Math.floor(x / CELL_SIZE);
     const cz = Math.floor(z / CELL_SIZE);
@@ -567,13 +789,12 @@ export class RoadRetainingWallBuilder {
         continue;
       }
       const { distSq, t } = distSqToSegXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
-      const lim = seg.halfW + 0.35;
+      const lim = seg.halfW + extraPad;
       if (distSq >= lim * lim) {
         continue;
       }
       const otherY = seg.ay + (seg.by - seg.ay) * t;
-      // 若其他道路恰好位于本段堡坎顶底垂向区间（含净空 3.6m）内则避免封堵下穿路面
-      if (otherY >= botY - 1.0 && otherY <= topY + 2.8) {
+      if (otherY >= botY - 1.2 && otherY <= topY + 2.8) {
         return true;
       }
     }

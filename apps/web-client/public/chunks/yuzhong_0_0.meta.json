@@ -62,13 +62,13 @@
     {
       "id": "hongyadong",
       "label": "洪崖洞吊脚楼",
-      "x": -225.0,
-      "y": 18.8,
-      "z": -193.0,
+      "x": -225.5,
+      "y": 19.2,
+      "z": -194.6,
       "yaw": -1.908,
-      "vehicleX": -218.5,
-      "vehicleY": 18.9,
-      "vehicleZ": -195.2
+      "vehicleX": -219.1,
+      "vehicleY": 19.4,
+      "vehicleZ": -196.8
     },
     {
       "id": "jiefangbei",

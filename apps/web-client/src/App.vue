@@ -2,6 +2,10 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import { LocomotionMode } from '@chongqing/protocol';
 import { EngineApp } from '@/engine/core/EngineApp';
+import {
+  DRIVABLE_VEHICLES,
+  type DrivableVehicleId,
+} from '@/engine/entities/vehicle/VehicleCatalog';
 import type { HudSnapshot } from '@/game/types';
 import GameHud from '@/ui/GameHud.vue';
 
@@ -37,6 +41,16 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   audioMuted: false,
   audioUnlocked: false,
   showTelemetry: false,
+  weatherPreset: 'clear',
+  vehicleId: DRIVABLE_VEHICLES[0].id,
+  vehicleName: DRIVABLE_VEHICLES[0].name,
+  vehicleDrivetrainLabel: DRIVABLE_VEHICLES[0].drivetrainLabel,
+  vehicleIntegrity: 100,
+  availableVehicles: DRIVABLE_VEHICLES.map((v) => ({
+    id: v.id,
+    name: v.name,
+    shortTag: v.shortTag,
+  })),
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
@@ -57,6 +71,18 @@ function handleToggleAudioMuted(): void {
 
 function handleToggleTelemetry(): void {
   engineInstance?.toggleTelemetry();
+}
+
+function handleToggleWeather(): void {
+  engineInstance?.toggleWeatherPreset();
+}
+
+function handleSelectVehicle(vehicleId: DrivableVehicleId): void {
+  void engineInstance?.selectHeroVehicle(vehicleId);
+}
+
+function handleRepairVehicle(): void {
+  engineInstance?.repairHeroVehicle();
 }
 
 function handleToggleMenu(): void {
@@ -138,6 +164,9 @@ onBeforeUnmount(() => {
       @toggle-headlights="handleToggleHeadlights"
       @toggle-audio-muted="handleToggleAudioMuted"
       @toggle-telemetry="handleToggleTelemetry"
+      @toggle-weather="handleToggleWeather"
+      @select-vehicle="handleSelectVehicle"
+      @repair-vehicle="handleRepairVehicle"
       @toggle-menu="handleToggleMenu"
       @close-menu="handleCloseMenu"
       @cycle-transit="handleCycleTransit"

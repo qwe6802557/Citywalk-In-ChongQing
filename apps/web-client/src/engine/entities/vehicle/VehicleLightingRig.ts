@@ -19,12 +19,15 @@ export class VehicleLightingRig {
     chassisGroup: THREE.Group,
     headlightRoot: THREE.Object3D,
     brakelightRoot: THREE.Object3D,
+    headlightOffsets: [number, number, number] = [0.58, -0.06, 2.24],
+    brakeLightOffset: [number, number, number] = [0, 0.24, -1.96],
   ) {
     this.headlampMats = this.extractUniqueStandardMaterials(headlightRoot);
     this.brakelightMats = this.extractUniqueStandardMaterials(brakelightRoot);
 
-    this.headSpotLeft = this.createHeadSpotLight(chassisGroup, 0.58);
-    this.headSpotRight = this.createHeadSpotLight(chassisGroup, -0.58);
+    const [hx, hy, hz] = headlightOffsets;
+    this.headSpotLeft = this.createHeadSpotLight(chassisGroup, hx, hy, hz);
+    this.headSpotRight = this.createHeadSpotLight(chassisGroup, -hx, hy, hz);
 
     // 体积感车灯半透明光束锥：起点置于前大灯外侧避免穿出车身侧翼，沿轴向二次方衰减自然融于江雾
     const coneLength = 7.2;
@@ -54,9 +57,9 @@ export class VehicleLightingRig {
       blending: THREE.AdditiveBlending,
     });
 
-    for (const sideX of [0.58, -0.58]) {
+    for (const sideX of [hx, -hx]) {
       const cone = new THREE.Mesh(coneGeo, coneMat);
-      cone.position.set(sideX, -0.06, 2.24);
+      cone.position.set(sideX, hy, hz);
       cone.rotation.x = 0.05;
       cone.renderOrder = 4;
       chassisGroup.add(cone);
@@ -64,38 +67,40 @@ export class VehicleLightingRig {
     }
 
     this.brakePointLight = new THREE.PointLight('#ff2432', 0, 7.5, 1.8);
-    this.brakePointLight.position.set(0, 0.24, -1.96);
+    this.brakePointLight.position.set(
+      brakeLightOffset[0],
+      brakeLightOffset[1],
+      brakeLightOffset[2],
+    );
     this.brakePointLight.castShadow = false;
     chassisGroup.add(this.brakePointLight);
   }
 
-  /** 根据驾驶占座、远光开关、昼夜时段与制动状态调制前后灯光，离车时自动关闭强聚光灯防画面过曝 */
+  /** 根据驾驶占座、远光开关、昼夜时段、制动状态与车头健康系数调制前后灯光 */
   public update(
     dt: number,
     headlightsOn: boolean,
     isDusk: boolean,
     isBraking: boolean,
     occupied: boolean,
+    headlightHealthMultiplier = 1,
   ): void {
-    const activeHighBeam = occupied && headlightsOn;
-    const targetSpotIntensity = activeHighBeam ? (isDusk ? 92 : 24) : 0;
+    const health = THREE.MathUtils.clamp(headlightHealthMultiplier, 0, 1);
+    const activeHighBeam = occupied && headlightsOn && health > 0.05;
+    const targetSpotIntensity = activeHighBeam ? (isDusk ? 92 : 24) * health : 0;
+    // 永久保持 SpotLight.visible = true，仅通过 intensity=0 熄灭，杜绝 WebGPU LightsNode 拓扑变动触发全城管线重编译卡顿
     this.headSpotLeft.intensity = targetSpotIntensity;
-    this.headSpotRight.intensity = targetSpotIntensity;
-    this.headSpotLeft.visible = activeHighBeam;
-    this.headSpotRight.visible = activeHighBeam;
+    this.headSpotRight.intensity =
+      activeHighBeam && health > 0.25 ? targetSpotIntensity * (health < 0.95 ? 0.35 : 1) : 0;
 
     const showFogBeam = activeHighBeam && isDusk;
-    for (const cone of this.beamCones) {
-      cone.visible = showFogBeam;
+    for (let i = 0; i < this.beamCones.length; i += 1) {
+      this.beamCones[i].visible = showFogBeam && (i === 0 || health > 0.25);
     }
 
-    const headEmissive = activeHighBeam
-      ? isDusk
-        ? 2.8
-        : 1.4
-      : isDusk && headlightsOn
-        ? 1.05
-        : 0.16;
+    const headEmissive =
+      (activeHighBeam ? (isDusk ? 2.8 : 1.4) : isDusk && headlightsOn ? 1.05 : 0.16) *
+      Math.max(0.15, health);
     for (const mat of this.headlampMats) {
       mat.emissive.set('#fff5de');
       mat.emissiveIntensity = headEmissive;
@@ -127,13 +132,19 @@ export class VehicleLightingRig {
     );
   }
 
-  private createHeadSpotLight(chassisGroup: THREE.Group, xOffset: number): THREE.SpotLight {
-    const spot = new THREE.SpotLight('#fff6e4', 92, 64, 0.52, 0.72, 1.65);
-    spot.position.set(xOffset, -0.05, 2.24);
+  private createHeadSpotLight(
+    chassisGroup: THREE.Group,
+    xOffset: number,
+    yOffset: number,
+    zOffset: number,
+  ): THREE.SpotLight {
+    const spot = new THREE.SpotLight('#fff6e4', 0, 64, 0.52, 0.72, 1.65);
+    spot.position.set(xOffset, yOffset, zOffset);
     spot.castShadow = false;
+    spot.visible = true;
 
     const target = new THREE.Object3D();
-    target.position.set(xOffset * 1.1, -1.2, 26.0);
+    target.position.set(xOffset * 1.1, yOffset - 1.15, zOffset + 24.0);
     chassisGroup.add(target);
     spot.target = target;
     chassisGroup.add(spot);

@@ -1298,11 +1298,13 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
     builder = MultiMatMeshBuilder([mat_crimson, mat_truss, mat_cable, mat_light])
     IDX_CRIMSON, IDX_TRUSS, IDX_CABLE, IDX_LIGHT = 0, 1, 2, 3
 
-    qsm_ways = [
-        rd["points"]
+    qsm_road_objs = [
+        rd
         for rd in spec.get("roads", [])
         if rd.get("bridge") and "千厮门" in rd.get("name", "") and len(rd["points"]) >= 12
     ]
+    qsm_ways = [rd["points"] for rd in qsm_road_objs]
+    qsm_deck_half_w = max((float(rd.get("width", 11.0)) * 0.5 for rd in qsm_road_objs), default=4.2)
     if not qsm_ways:
         return builder.to_object("Vis_Hero_QiansimenBridge", vis_col)
 
@@ -1319,10 +1321,10 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
         sep = (p_vec.xy - n_vec.xy).length
         if sep < 36.0:
             centerline.append(0.5 * (p_vec + n_vec))
-            outer_half_widths.append(min(12.2, max(8.2, sep * 0.5 + 5.8)))
+            outer_half_widths.append(min(12.2, max(7.2, sep * 0.5 + qsm_deck_half_w + 0.12)))
         else:
             centerline.append(p_vec)
-            outer_half_widths.append(6.0)
+            outer_half_widths.append(qsm_deck_half_w + 0.18)
 
     mid_i = len(centerline) // 2
     p_mid = centerline[mid_i]
@@ -1657,9 +1659,10 @@ def sculpt_monorail_pierce_complex(
     # 1F~5F 崖壁商住基座与滨江路仰拍观景打卡平台
     builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 0.0, base_z, bldg_w, bldg_d, tunnel_bot_z - base_z, IDX_WALL)
     builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 0.0, tunnel_bot_z - 1.1, bldg_w + 0.8, bldg_d + 0.8, 1.1, IDX_TERRA)
-    # 临江面（+v）仰拍观景露台与护栏
-    builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 14.5, 14.2, 34.0, 8.6, 3.4, IDX_CONC)
-    builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 18.6, 17.6, 34.0, 0.35, 1.05, IDX_TERRA)
+    # 临江面（+v）实心锚地观景露台与护栏（顶面 20.2m 高于斜坡草地且底脚深埋 12.5m，彻底消除红板斜插草坡）
+    builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 13.0, base_z, 36.0, 5.6, 7.7, IDX_CONC)
+    builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 15.65, 20.2, 36.0, 0.34, 0.92, IDX_CONC)
+    builder.add_local_box(origin_xy, u_ax, v_ax, 0.0, 15.65, 21.12, 36.0, 0.42, 0.16, IDX_TERRA)
 
     # 1F~5F 崖壁商住基座水平建筑腰线与结构壁柱（保留 Mat_LZB_CreamFacade 精细程序化立面窗格，绝不叠加纯色占位盒）
     for lv_low in range(1, 5):

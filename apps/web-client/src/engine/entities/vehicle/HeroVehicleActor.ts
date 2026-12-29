@@ -1,6 +1,15 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
 import {
+  DRIVABLE_VEHICLES,
+  tupleToVec3,
+  type DrivableVehicleSpec,
+} from '@/engine/entities/vehicle/VehicleCatalog';
+import {
+  VehicleDamageSystem,
+  type VehicleImpactEvent,
+} from '@/engine/entities/vehicle/VehicleDamageSystem';
+import {
   VehicleDoorRig,
   type VehicleDoorSide,
 } from '@/engine/entities/vehicle/VehicleDoorRig';
@@ -8,86 +17,94 @@ import { VehicleDriftFx } from '@/engine/entities/vehicle/VehicleDriftFx';
 import { VehicleLightingRig } from '@/engine/entities/vehicle/VehicleLightingRig';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
 
+interface MountedVehicleRig {
+  spec: DrivableVehicleSpec;
+  chassisTiltGroup: THREE.Group;
+  wheelPivots: THREE.Group[];
+  wheelSpinGroups: THREE.Group[];
+  lightingRig: VehicleLightingRig;
+  doorRig: VehicleDoorRig;
+  deformableRoots: THREE.Object3D[];
+}
+
 /**
- * 承载 Blender 5.3 导出的主角专属山城超跑实体
- * 集成四轮独立转向/悬挂旋转、真实 A 柱铰链左右车门、加减速过弯俯仰侧倾、双聚光车灯及手刹漂移胎印烟尘
+ * 承载主角可驾驶多车种实体管理器（山城超跑 / 黄色法拉利出租 / 硬派越野 SUV / 山城 461 路公交）
+ * 集成按需缓存热切换、四轮独立悬挂转向、真实 A 柱铰链车门、双聚光车灯、漂移胎印烟尘及 GTA5 级车损变形反馈
  */
 export class HeroVehicleActor {
   public readonly root = new THREE.Group();
-  private readonly chassisTiltGroup = new THREE.Group();
-  private readonly wheelPivots: THREE.Group[] = [];
-  private readonly wheelSpinGroups: THREE.Group[] = [];
-  private lightingRig: VehicleLightingRig | null = null;
-  private doorRig: VehicleDoorRig | null = null;
+
+  private readonly rigCache = new Map<string, MountedVehicleRig>();
+  private activeRig: MountedVehicleRig | null = null;
   private driftFx: VehicleDriftFx | null = null;
+  private damageSystem: VehicleDamageSystem | null = null;
 
   private prevForwardSpeedMs = 0;
   private smoothedPitch = 0;
   private smoothedRoll = 0;
 
-  public async load(scene: THREE.Scene, assetLoader: AssetLoader): Promise<void> {
-    const gltf = await assetLoader.loadModelGlb('/models/mountain_suv.glb');
-
-    gltf.scene.traverse((node) => {
-      if (node instanceof THREE.Mesh) {
-        node.castShadow = true;
-        node.receiveShadow = true;
-      }
-    });
-
-    // 多材质 glTF 网格会被 GLTFLoader 解析为 THREE.Group，且节点自身携带 Meshopt 顶点反量化变换，须按 Object3D 原样挂载
-    const chassisNode = gltf.scene.getObjectByName('Chassis_Body');
-    const doorLeftNode = gltf.scene.getObjectByName('Door_L');
-    const doorRightNode = gltf.scene.getObjectByName('Door_R');
-    const headlightNode = gltf.scene.getObjectByName('Lamp_Headlights');
-    const brakelightNode = gltf.scene.getObjectByName('Lamp_Brakelights');
-    const wheelTemplateL = gltf.scene.getObjectByName('Wheel_Unit_L');
-    const wheelTemplateR = gltf.scene.getObjectByName('Wheel_Unit_R');
-
-    if (
-      !chassisNode ||
-      !doorLeftNode ||
-      !doorRightNode ||
-      !headlightNode ||
-      !brakelightNode ||
-      !wheelTemplateL ||
-      !wheelTemplateR
-    ) {
-      throw new Error('山城超跑 GLB 缺少必需的车身、左右车门、车灯或独立车轮节点');
-    }
-
-    this.chassisTiltGroup.add(chassisNode, headlightNode, brakelightNode);
-    this.doorRig = new VehicleDoorRig(this.chassisTiltGroup, doorLeftNode, doorRightNode);
-
-    this.lightingRig = new VehicleLightingRig(
-      this.chassisTiltGroup,
-      headlightNode,
-      brakelightNode,
-    );
-    this.root.add(this.chassisTiltGroup);
-
-    // Rapier 四轮顺序：0=右前(x<0), 1=左前(x>0), 2=右后(x<0), 3=左后(x>0)
-    const wheelSides: Array<'R' | 'L'> = ['R', 'L', 'R', 'L'];
-    for (const side of wheelSides) {
-      const pivot = new THREE.Group();
-      const spinGroup = new THREE.Group();
-      const wheelClone = (side === 'L' ? wheelTemplateL : wheelTemplateR).clone(true);
-      wheelClone.traverse((child) => {
-        if (child instanceof THREE.Mesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
-        }
-      });
-
-      spinGroup.add(wheelClone);
-      pivot.add(spinGroup);
-      this.root.add(pivot);
-      this.wheelPivots.push(pivot);
-      this.wheelSpinGroups.push(spinGroup);
-    }
-
+  public async load(
+    scene: THREE.Scene,
+    assetLoader: AssetLoader,
+    initialSpec: DrivableVehicleSpec = DRIVABLE_VEHICLES[0],
+  ): Promise<void> {
     this.driftFx = new VehicleDriftFx(scene);
+    this.damageSystem = new VehicleDamageSystem(scene);
     scene.add(this.root);
+    await this.switchVehicle(initialSpec, assetLoader);
+  }
+
+  /** 热切换至指定车种（已加载车种直接复用缓存，零重复解析开销并自动重置车损与胎印） */
+  public async switchVehicle(
+    spec: DrivableVehicleSpec,
+    assetLoader: AssetLoader,
+  ): Promise<void> {
+    if (this.activeRig?.spec.id === spec.id) {
+      return;
+    }
+
+    if (this.activeRig) {
+      this.detachRig(this.activeRig);
+    }
+
+    let rig = this.rigCache.get(spec.id);
+    if (!rig) {
+      rig = await this.buildRigFromGlb(spec, assetLoader);
+      this.rigCache.set(spec.id, rig);
+    }
+
+    this.attachRig(rig);
+    this.activeRig = rig;
+    this.prevForwardSpeedMs = 0;
+    this.smoothedPitch = 0;
+    this.smoothedRoll = 0;
+    this.driftFx?.resetTrails();
+    this.damageSystem?.bindVehicleTarget(
+      this.root,
+      rig.deformableRoots,
+      spec.durabilityFactor,
+      spec.hoodSmokeLocalPos,
+    );
+  }
+
+  public getActiveSpec(): DrivableVehicleSpec {
+    return this.activeRig?.spec ?? DRIVABLE_VEHICLES[0];
+  }
+
+  public applyImpact(event: VehicleImpactEvent): void {
+    this.damageSystem?.applyImpact(event);
+  }
+
+  public repairVehicle(): void {
+    this.damageSystem?.repair();
+  }
+
+  public getIntegrity(): number {
+    return this.damageSystem?.getIntegrity() ?? 100;
+  }
+
+  public getEnginePowerMultiplier(): number {
+    return this.damageSystem?.getEnginePowerMultiplier() ?? 1.0;
   }
 
   public resetEffects(): void {
@@ -95,12 +112,12 @@ export class HeroVehicleActor {
   }
 
   public pulseBoardingDip(side: VehicleDoorSide, strength = 1): void {
-    this.doorRig?.pulseSuspensionRoll(side, strength);
+    this.activeRig?.doorRig.pulseSuspensionRoll(side, strength);
   }
 
   public getDoorWorldPosition(side: VehicleDoorSide, out: THREE.Vector3): THREE.Vector3 {
-    if (this.doorRig) {
-      return this.doorRig.getDoorWorldPosition(side, out);
+    if (this.activeRig) {
+      return this.activeRig.doorRig.getDoorWorldPosition(side, out);
     }
     return out.copy(this.root.position);
   }
@@ -108,25 +125,31 @@ export class HeroVehicleActor {
   public dispose(): void {
     this.driftFx?.dispose();
     this.driftFx = null;
+    this.damageSystem?.dispose();
+    this.damageSystem = null;
   }
 
   public update(payload: VehicleSyncPayload): void {
+    const rig = this.activeRig;
+    if (!rig) {
+      return;
+    }
+
     this.root.position.copy(payload.position);
     this.root.quaternion.copy(payload.quaternion);
 
-    for (let i = 0; i < payload.wheels.length && i < this.wheelPivots.length; i += 1) {
+    for (let i = 0; i < payload.wheels.length && i < rig.wheelPivots.length; i += 1) {
       const w = payload.wheels[i];
-      const pivot = this.wheelPivots[i];
+      const pivot = rig.wheelPivots[i];
       pivot.position.set(
         w.connection.x,
         w.connection.y - w.suspensionLength,
         w.connection.z,
       );
       pivot.rotation.y = w.steering;
-      this.wheelSpinGroups[i].rotation.x = w.rotation;
+      rig.wheelSpinGroups[i].rotation.x = w.rotation;
     }
 
-    // 依据纵向加速度与横向离心力模拟越野高悬挂车身俯仰（刹车点头/起步抬头）与过弯侧倾
     const safeDt = Math.max(0.001, payload.dt);
     const accelMs2 =
       payload.dt > 0.0005
@@ -145,21 +168,25 @@ export class HeroVehicleActor {
     const smoothAlpha = 1 - Math.exp(-10 * safeDt);
     this.smoothedPitch = THREE.MathUtils.lerp(this.smoothedPitch, targetPitch, smoothAlpha);
     this.smoothedRoll = THREE.MathUtils.lerp(this.smoothedRoll, targetRoll, smoothAlpha);
-    const doorDipRoll = this.doorRig
-      ? this.doorRig.update(safeDt, payload.doorLeftTarget, payload.doorRightTarget)
-      : 0;
-    this.chassisTiltGroup.rotation.set(
+    const doorDipRoll = rig.doorRig.update(
+      safeDt,
+      payload.doorLeftTarget,
+      payload.doorRightTarget,
+    );
+    rig.chassisTiltGroup.rotation.set(
       this.smoothedPitch,
       0,
       this.smoothedRoll + doorDipRoll,
     );
 
-    this.lightingRig?.update(
+    const headlightHealth = this.damageSystem?.getHeadlightHealthMultiplier() ?? 1;
+    rig.lightingRig.update(
       safeDt,
       payload.headlightsOn,
       payload.isDusk,
       payload.isBraking,
       payload.occupied,
+      headlightHealth,
     );
     this.driftFx?.update({
       dt: safeDt,
@@ -172,5 +199,108 @@ export class HeroVehicleActor {
       isDusk: payload.isDusk,
       cameraQuaternion: payload.cameraQuaternion,
     });
+    this.damageSystem?.update(
+      safeDt,
+      payload.position,
+      payload.quaternion,
+      payload.cameraQuaternion,
+    );
+  }
+
+  private async buildRigFromGlb(
+    spec: DrivableVehicleSpec,
+    assetLoader: AssetLoader,
+  ): Promise<MountedVehicleRig> {
+    const gltf = await assetLoader.loadModelGlb(spec.modelUrl);
+
+    gltf.scene.traverse((node) => {
+      if (node instanceof THREE.Mesh) {
+        node.castShadow = true;
+        node.receiveShadow = true;
+      }
+    });
+
+    const chassisNode = gltf.scene.getObjectByName('Chassis_Body');
+    const doorLeftNode = gltf.scene.getObjectByName('Door_L');
+    const doorRightNode = gltf.scene.getObjectByName('Door_R');
+    const headlightNode = gltf.scene.getObjectByName('Lamp_Headlights');
+    const brakelightNode = gltf.scene.getObjectByName('Lamp_Brakelights');
+    const wheelTemplateL = gltf.scene.getObjectByName('Wheel_Unit_L');
+    const wheelTemplateR = gltf.scene.getObjectByName('Wheel_Unit_R');
+
+    if (
+      !chassisNode ||
+      !doorLeftNode ||
+      !doorRightNode ||
+      !headlightNode ||
+      !brakelightNode ||
+      !wheelTemplateL ||
+      !wheelTemplateR
+    ) {
+      throw new Error(`载具 GLB (${spec.modelUrl}) 缺少必需的车身、左右车门、车灯或独立车轮节点`);
+    }
+
+    const chassisTiltGroup = new THREE.Group();
+    chassisTiltGroup.add(chassisNode, headlightNode, brakelightNode);
+
+    const doorRig = new VehicleDoorRig(
+      chassisTiltGroup,
+      doorLeftNode,
+      doorRightNode,
+      tupleToVec3(spec.doorHingeLeft),
+      tupleToVec3(spec.doorHingeRight),
+      spec.doorMaxOpenDeg,
+    );
+
+    const lightingRig = new VehicleLightingRig(
+      chassisTiltGroup,
+      headlightNode,
+      brakelightNode,
+      spec.headlightOffsets,
+      spec.brakeLightOffset,
+    );
+
+    const wheelPivots: THREE.Group[] = [];
+    const wheelSpinGroups: THREE.Group[] = [];
+    const wheelSides: Array<'R' | 'L'> = ['R', 'L', 'R', 'L'];
+    for (const side of wheelSides) {
+      const pivot = new THREE.Group();
+      const spinGroup = new THREE.Group();
+      const wheelClone = (side === 'L' ? wheelTemplateL : wheelTemplateR).clone(true);
+      wheelClone.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.castShadow = true;
+          child.receiveShadow = true;
+        }
+      });
+      spinGroup.add(wheelClone);
+      pivot.add(spinGroup);
+      wheelPivots.push(pivot);
+      wheelSpinGroups.push(spinGroup);
+    }
+
+    return {
+      spec,
+      chassisTiltGroup,
+      wheelPivots,
+      wheelSpinGroups,
+      lightingRig,
+      doorRig,
+      deformableRoots: [chassisNode, doorLeftNode, doorRightNode],
+    };
+  }
+
+  private attachRig(rig: MountedVehicleRig): void {
+    this.root.add(rig.chassisTiltGroup);
+    for (const pivot of rig.wheelPivots) {
+      this.root.add(pivot);
+    }
+  }
+
+  private detachRig(rig: MountedVehicleRig): void {
+    this.root.remove(rig.chassisTiltGroup);
+    for (const pivot of rig.wheelPivots) {
+      this.root.remove(pivot);
+    }
   }
 }

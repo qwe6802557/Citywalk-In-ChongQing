@@ -1,7 +1,16 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import type { PlayerInputCommand } from '@chongqing/protocol';
+import {
+  DRIVABLE_VEHICLES,
+  type DrivableVehicleSpec,
+} from '@/engine/entities/vehicle/VehicleCatalog';
+import type {
+  VehicleDamageZone,
+  VehicleImpactEvent,
+} from '@/engine/entities/vehicle/VehicleDamageSystem';
 import type { TrafficColliderPose } from '@/engine/traffic/CityTrafficSystem';
+import { TerrainElevationField } from '@/engine/physics/TerrainElevationField';
 
 /** 单个车轮同步至渲染层的世界空间姿态参数 */
 export interface WheelVisualState {
@@ -51,9 +60,12 @@ export class PhysicsWorld {
   private vehicleController!: RAPIER.DynamicRayCastVehicleController;
   private chassisBody!: RAPIER.RigidBody;
   private chassisCollider!: RAPIER.Collider;
+  private activeVehicleSpec: DrivableVehicleSpec = DRIVABLE_VEHICLES[0];
 
   private readonly trafficBodies: RAPIER.RigidBody[] = [];
   private readonly trafficColliders: RAPIER.Collider[] = [];
+  private readonly busTrafficBodies: RAPIER.RigidBody[] = [];
+  private readonly busTrafficColliders: RAPIER.Collider[] = [];
   private readonly trafficColliderHandles = new Set<number>();
 
   private characterVerticalVelocity = 0;
@@ -71,11 +83,21 @@ export class PhysicsWorld {
   private wheelRotationAngles = [0, 0, 0, 0];
   private readonly prevChassisPos = new THREE.Vector3();
   private hasPrevChassisPos = false;
+  private readonly prevVehicleLinvel = new THREE.Vector3();
+  private hasPrevVehicleLinvel = false;
+  private impactCooldownSec = 0;
+  private readonly pendingImpacts: VehicleImpactEvent[] = [];
+  private roadWetness = 0;
+  private vehiclePowerMultiplier = 1;
+  private terrainField: TerrainElevationField | null = null;
+  private readonly earthCheckQuat = new THREE.Quaternion();
+  private readonly earthCheckCorner = new THREE.Vector3();
 
   private static readonly GRAVITY_Y = -18.5;
   private static readonly CAPSULE_HALF_HEIGHT = 0.55;
   private static readonly CAPSULE_RADIUS = 0.35;
   private static readonly TRAFFIC_POOL_SIZE = 16;
+  private static readonly BUS_TRAFFIC_POOL_SIZE = 4;
   private static readonly ZERO_VEC = { x: 0, y: 0, z: 0 };
   private static readonly WHEEL_ROLL_DEADZONE_METERS = 0.0018;
 
@@ -90,8 +112,54 @@ export class PhysicsWorld {
 
     this.initWorldBoundaryColliders();
     this.initCharacter(characterSpawn);
-    this.initVehicle(vehicleSpawn, initialYaw);
+    this.initVehicle(vehicleSpawn, initialYaw, this.activeVehicleSpec);
     this.initTrafficColliderPool();
+  }
+
+  /** 动态更新路面湿润度（0 干燥 .. 1 积水湿滑），降低轮胎抓地滑移系数还原雨夜漂移手感 */
+  public setRoadWetness(wetness: number): void {
+    this.roadWetness = THREE.MathUtils.clamp(wetness, 0, 1);
+  }
+
+  /** 按车损耐久度设置引擎动力输出倍率 */
+  public setVehiclePowerMultiplier(multiplier: number): void {
+    this.vehiclePowerMultiplier = THREE.MathUtils.clamp(multiplier, 0.5, 1.0);
+  }
+
+  /** 在当前停放坐标与朝向原地重构 Rapier 载具底盘、四轮轴距与悬挂参数，支持多车种热切换 */
+  public reconfigureVehicle(spec: DrivableVehicleSpec): void {
+    const tr = this.chassisBody.translation();
+    const rot = this.chassisBody.rotation();
+    const quat = new THREE.Quaternion(rot.x, rot.y, rot.z, rot.w);
+    const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(quat);
+    const headingYaw = Math.atan2(fwd.x, fwd.z);
+    const extraLenLift = Math.max(0, spec.colliderHalfExtents[2] - 2.24) * 0.45;
+    const respawnPos = new THREE.Vector3(tr.x, tr.y + 0.55 + extraLenLift, tr.z);
+
+    this.vehicleController.free();
+    this.world.removeRigidBody(this.chassisBody);
+
+    this.activeVehicleSpec = spec;
+    this.currentSteering = 0;
+    this.lastThrottleInput = 0;
+    this.lastVehicleBraking = false;
+    this.lastVehicleHandbraking = false;
+    this.lastEffectiveForwardMs = 0;
+    this.wheelRotationAngles = [0, 0, 0, 0];
+    this.hasPrevVehicleLinvel = false;
+    this.pendingImpacts.length = 0;
+    this.initVehicle(respawnPos, headingYaw, spec);
+  }
+
+  /** 消费本帧累计的载具碰撞冲击事件列表 */
+  public drainVehicleImpacts(out: VehicleImpactEvent[]): number {
+    const count = this.pendingImpacts.length;
+    for (let i = 0; i < count; i += 1) {
+      out[i] = this.pendingImpacts[i];
+    }
+    out.length = count;
+    this.pendingImpacts.length = 0;
+    return count;
   }
 
   /** 将静态盒体注册为环境刚体碰撞器 */
@@ -118,8 +186,8 @@ export class PhysicsWorld {
     return this.world.createCollider(colDesc, body);
   }
 
-  /** 从 Three.js 网格提取世界空间顶点与索引并构建精确三维三角网格碰撞器（适配立体匝道与桥面） */
-  public addStaticTrimeshFromMesh(mesh: THREE.Mesh): RAPIER.Collider {
+  /** 从 Three.js 网格提取世界空间顶点与索引并构建精确三维三角网格碰撞器（启用内边修复杜绝接缝卡顿） */
+  public addStaticTrimeshFromMesh(mesh: THREE.Mesh, isTerrain = false): RAPIER.Collider {
     mesh.updateMatrixWorld(true);
     const geom = mesh.geometry;
     const posAttr = geom.getAttribute('position');
@@ -143,8 +211,14 @@ export class PhysicsWorld {
       }
     }
 
+    if (isTerrain) {
+      this.terrainField = TerrainElevationField.fromWorldVertices(vertices);
+    }
+
     const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
-    const colDesc = RAPIER.ColliderDesc.trimesh(vertices, indices).setFriction(0.95);
+    const flags =
+      RAPIER.TriMeshFlags.FIX_INTERNAL_EDGES | RAPIER.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES;
+    const colDesc = RAPIER.ColliderDesc.trimesh(vertices, indices, flags).setFriction(0.95);
     return this.world.createCollider(colDesc, body);
   }
 
@@ -290,8 +364,12 @@ export class PhysicsWorld {
           rawLinvel.y * preForwardVec.y +
           rawLinvel.z * preForwardVec.z;
 
+      const spec = this.activeVehicleSpec;
+      const normalSlip = THREE.MathUtils.lerp(2.8, 2.02, this.roadWetness);
+      const handbrakeSlip = THREE.MathUtils.lerp(1.35, 0.86, this.roadWetness);
+
       if (occupied) {
-        const maxSteer = 0.52 / (1 + Math.abs(signedForwardSpeed) * 0.035);
+        const maxSteer = spec.maxSteerRad / (1 + Math.abs(signedForwardSpeed) * 0.035);
         const targetSteer = -cmd.right * maxSteer;
         this.currentSteering = THREE.MathUtils.lerp(
           this.currentSteering,
@@ -308,35 +386,38 @@ export class PhysicsWorld {
 
         if (cmd.forward > 0) {
           if (signedForwardSpeed < -1.0) {
-            frontBrake = 44;
-            rearBrake = 32;
+            frontBrake = spec.brakeForce;
+            rearBrake = spec.brakeForce * 0.72;
             serviceBraking = true;
           } else {
-            engineForce = cmd.sprint ? 5600 : 4200;
+            const rawForce = cmd.sprint ? spec.engineForceSprint : spec.engineForceNormal;
+            engineForce = rawForce * this.vehiclePowerMultiplier;
           }
         } else if (cmd.forward < 0) {
           if (signedForwardSpeed > 1.0) {
-            frontBrake = 48;
-            rearBrake = 34;
+            frontBrake = spec.brakeForce;
+            rearBrake = spec.brakeForce * 0.72;
             serviceBraking = true;
           } else {
-            engineForce = -2600;
+            engineForce = -spec.reverseForce * this.vehiclePowerMultiplier;
           }
         } else if (Math.abs(signedForwardSpeed) < 0.65) {
-          frontBrake = 52;
-          rearBrake = 52;
+          frontBrake = spec.brakeForce * 1.1;
+          rearBrake = spec.brakeForce * 1.1;
         } else {
           frontBrake = 3.5;
           rearBrake = 3.5;
         }
 
+        this.vehicleController.setWheelFrictionSlip(0, normalSlip);
+        this.vehicleController.setWheelFrictionSlip(1, normalSlip);
         if (cmd.jumpOrHandbrake) {
-          rearBrake = 85;
-          this.vehicleController.setWheelFrictionSlip(2, 1.35);
-          this.vehicleController.setWheelFrictionSlip(3, 1.35);
+          rearBrake = spec.brakeForce * 1.85;
+          this.vehicleController.setWheelFrictionSlip(2, handbrakeSlip);
+          this.vehicleController.setWheelFrictionSlip(3, handbrakeSlip);
         } else {
-          this.vehicleController.setWheelFrictionSlip(2, 2.8);
-          this.vehicleController.setWheelFrictionSlip(3, 2.8);
+          this.vehicleController.setWheelFrictionSlip(2, normalSlip);
+          this.vehicleController.setWheelFrictionSlip(3, normalSlip);
         }
 
         this.lastVehicleBraking = serviceBraking || cmd.jumpOrHandbrake;
@@ -469,12 +550,12 @@ export class PhysicsWorld {
     return hit !== null && hit.timeOfImpact > 0.35;
   }
 
-  /** 上车时挂起角色胶囊碰撞并置于车身位置，下车时在指定侧安全车门空位恢复角色 */
+  /** 上车时挂起角色胶囊碰撞并置于车身位置，下车时在指定侧安全车门空位恢复角色并返回落地坐标 */
   public setDrivingMode(
     enteringVehicle: boolean,
     exitSideSign: 1 | -1 = 1,
     exitYaw?: number,
-  ): void {
+  ): THREE.Vector3 | null {
     this.charVelX = 0;
     this.charVelZ = 0;
     this.lastCharacterSpeedKmh = 0;
@@ -483,26 +564,39 @@ export class PhysicsWorld {
     this.lastVehicleHandbraking = false;
     if (enteringVehicle) {
       this.characterCollider.setEnabled(false);
-      return;
+      return null;
     }
 
     const vPos = this.chassisBody.translation();
     const vRot = this.chassisBody.rotation();
     const quat = new THREE.Quaternion(vRot.x, vRot.y, vRot.z, vRot.w);
-    const exitOffset = new THREE.Vector3(exitSideSign * 2.15, 0.72, -0.08).applyQuaternion(quat);
+    const sideOffset = this.activeVehicleSpec.exitSideOffsetMeters;
+    const exitOffset = new THREE.Vector3(exitSideSign * sideOffset, 0.36, -0.08).applyQuaternion(
+      quat,
+    );
 
     const dropPos = {
       x: vPos.x + exitOffset.x,
       y: vPos.y + exitOffset.y,
       z: vPos.z + exitOffset.z,
     };
+    // 陡坡侧向开门下车时强制校验实体地表净空，防止高坡侧将主角直接传送至地形下方
+    if (this.terrainField) {
+      const groundY = this.terrainField.sampleY(dropPos.x, dropPos.z);
+      const minCharY = groundY + PhysicsWorld.CAPSULE_HALF_HEIGHT + PhysicsWorld.CAPSULE_RADIUS + 0.14;
+      if (dropPos.y < minCharY) {
+        dropPos.y = minCharY;
+      }
+    }
     this.characterBody.setTranslation(dropPos, true);
     this.characterBody.setNextKinematicTranslation(dropPos);
     if (exitYaw !== undefined) {
       this.characterYaw = exitYaw;
     }
     this.characterVerticalVelocity = 0;
+    this.lastCharacterGrounded = true;
     this.characterCollider.setEnabled(true);
+    return new THREE.Vector3(dropPos.x, dropPos.y, dropPos.z);
   }
 
   /** 将主角与载具瞬移重置至指定地标道路观景点并清零残余惯性 */
@@ -511,6 +605,7 @@ export class PhysicsWorld {
     vehiclePos: THREE.Vector3,
     yaw: number,
     isDriving: boolean,
+    vehicleYaw = yaw,
   ): void {
     const zeroVec = { x: 0, y: 0, z: 0 };
     this.characterYaw = yaw;
@@ -528,6 +623,8 @@ export class PhysicsWorld {
     this.wheelRotationAngles = [0, 0, 0, 0];
     this.prevChassisPos.copy(vehiclePos);
     this.hasPrevChassisPos = false;
+    this.hasPrevVehicleLinvel = false;
+    this.pendingImpacts.length = 0;
     this.vehicleController.setWheelSteering(0, 0);
     this.vehicleController.setWheelSteering(1, 0);
 
@@ -536,7 +633,7 @@ export class PhysicsWorld {
     this.characterBody.setNextKinematicTranslation(charTarget);
     this.characterCollider.setEnabled(!isDriving);
 
-    const vehQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+    const vehQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), vehicleYaw);
     this.chassisBody.setTranslation({ x: vehiclePos.x, y: vehiclePos.y, z: vehiclePos.z }, true);
     this.chassisBody.setRotation({ x: vehQuat.x, y: vehQuat.y, z: vehQuat.z, w: vehQuat.w }, true);
     this.chassisBody.setLinvel(zeroVec, true);
@@ -548,12 +645,41 @@ export class PhysicsWorld {
    * 实现零动态内存分配的真实撞车与行人阻挡物理反馈，远处 AI 车辆保持 0 物理开销
    */
   public syncTrafficColliderPool(poses: TrafficColliderPose[]): void {
-    for (let i = 0; i < PhysicsWorld.TRAFFIC_POOL_SIZE; i += 1) {
-      const body = this.trafficBodies[i];
-      const col = this.trafficColliders[i];
-      if (i < poses.length) {
-        const p = poses[i];
+    let carSlot = 0;
+    let busSlot = 0;
+    const heroPos = this.chassisBody.translation();
+
+    for (const p of poses) {
+      if (p.isBus) {
+        if (busSlot < PhysicsWorld.BUS_TRAFFIC_POOL_SIZE) {
+          const body = this.busTrafficBodies[busSlot];
+          const col = this.busTrafficColliders[busSlot];
+          if (!col.isEnabled()) {
+            const overlapsHero =
+              Math.hypot(p.x - heroPos.x, p.z - heroPos.z) < 5.8 &&
+              Math.abs(p.y + 0.85 - heroPos.y) < 2.6;
+            if (overlapsHero) {
+              continue;
+            }
+            col.setEnabled(true);
+            body.setTranslation({ x: p.x, y: p.y + 0.85, z: p.z }, false);
+            body.setRotation({ x: p.qx, y: p.qy, z: p.qz, w: p.qw }, false);
+          } else {
+            body.setNextKinematicTranslation({ x: p.x, y: p.y + 0.85, z: p.z });
+            body.setNextKinematicRotation({ x: p.qx, y: p.qy, z: p.qz, w: p.qw });
+          }
+          busSlot += 1;
+        }
+      } else if (carSlot < PhysicsWorld.TRAFFIC_POOL_SIZE) {
+        const body = this.trafficBodies[carSlot];
+        const col = this.trafficColliders[carSlot];
         if (!col.isEnabled()) {
+          const overlapsHero =
+            Math.hypot(p.x - heroPos.x, p.z - heroPos.z) < 3.4 &&
+            Math.abs(p.y - heroPos.y) < 2.2;
+          if (overlapsHero) {
+            continue;
+          }
           col.setEnabled(true);
           body.setTranslation({ x: p.x, y: p.y, z: p.z }, false);
           body.setRotation({ x: p.qx, y: p.qy, z: p.qz, w: p.qw }, false);
@@ -561,9 +687,20 @@ export class PhysicsWorld {
           body.setNextKinematicTranslation({ x: p.x, y: p.y, z: p.z });
           body.setNextKinematicRotation({ x: p.qx, y: p.qy, z: p.qz, w: p.qw });
         }
-      } else if (col.isEnabled()) {
-        col.setEnabled(false);
-        body.setTranslation({ x: 0, y: -500, z: 0 }, false);
+        carSlot += 1;
+      }
+    }
+
+    for (let i = carSlot; i < PhysicsWorld.TRAFFIC_POOL_SIZE; i += 1) {
+      if (this.trafficColliders[i].isEnabled()) {
+        this.trafficColliders[i].setEnabled(false);
+        this.trafficBodies[i].setTranslation({ x: 0, y: -500, z: 0 }, false);
+      }
+    }
+    for (let i = busSlot; i < PhysicsWorld.BUS_TRAFFIC_POOL_SIZE; i += 1) {
+      if (this.busTrafficColliders[i].isEnabled()) {
+        this.busTrafficColliders[i].setEnabled(false);
+        this.busTrafficBodies[i].setTranslation({ x: 0, y: -500, z: 0 }, false);
       }
     }
   }
@@ -571,6 +708,138 @@ export class PhysicsWorld {
   public step(dt: number): void {
     this.world.timestep = dt;
     this.world.step();
+    this.enforceSolidEarthBounds();
+
+    if (this.impactCooldownSec > 0) {
+      this.impactCooldownSec = Math.max(0, this.impactCooldownSec - dt);
+    }
+
+    const sleeping = this.chassisBody.isSleeping();
+    const lv = this.chassisBody.linvel();
+    if (!sleeping && this.hasPrevVehicleLinvel) {
+      const dvx = lv.x - this.prevVehicleLinvel.x;
+      const dvz = lv.z - this.prevVehicleLinvel.z;
+      const horizontalShock = Math.hypot(dvx, dvz);
+      if (horizontalShock >= 4.2 && this.impactCooldownSec <= 0) {
+        this.recordVehicleImpact(dvx, dvz, horizontalShock);
+        this.impactCooldownSec = 0.26;
+      }
+    }
+    if (!sleeping) {
+      this.prevVehicleLinvel.set(lv.x, lv.y, lv.z);
+      this.hasPrevVehicleLinvel = true;
+    } else {
+      this.prevVehicleLinvel.set(0, 0, 0);
+      this.hasPrevVehicleLinvel = false;
+    }
+  }
+
+  private recordVehicleImpact(dvx: number, dvz: number, horizontalShock: number): void {
+    const tr = this.chassisBody.translation();
+    const rot = this.chassisBody.rotation();
+    const quat = new THREE.Quaternion(rot.x, rot.y, rot.z, rot.w);
+    const invQuat = quat.clone().invert();
+    // 撞击方位与速度突变矢量反向（若车头撞墙，速度向 -Z 骤减，故撞击点位于车体 +Z 前端）
+    const localHitDir = new THREE.Vector3(-dvx, 0, -dvz).applyQuaternion(invQuat);
+    const absX = Math.abs(localHitDir.x);
+    const absZ = Math.abs(localHitDir.z);
+    const [hx, hy, hz] = this.activeVehicleSpec.colliderHalfExtents;
+    const [ox, oy, oz] = this.activeVehicleSpec.colliderOffset;
+
+    let zone: VehicleDamageZone;
+    const localPoint = new THREE.Vector3(ox, oy + hy * 0.2, oz);
+    if (absZ >= absX) {
+      zone = localHitDir.z >= 0 ? 'front' : 'rear';
+      localPoint.z = oz + (localHitDir.z >= 0 ? hz : -hz);
+      localPoint.x = ox + THREE.MathUtils.clamp(localHitDir.x * 0.12, -hx * 0.65, hx * 0.65);
+    } else {
+      zone = localHitDir.x >= 0 ? 'left' : 'right';
+      localPoint.x = ox + (localHitDir.x >= 0 ? hx : -hx);
+      localPoint.z = oz + THREE.MathUtils.clamp(localHitDir.z * 0.14, -hz * 0.65, hz * 0.65);
+    }
+
+    const worldPoint = localPoint.clone().applyQuaternion(quat).add(new THREE.Vector3(tr.x, tr.y, tr.z));
+    const intensity = THREE.MathUtils.clamp((horizontalShock - 3.2) / 14.5, 0.16, 1.0);
+    this.pendingImpacts.push({ intensity, worldPoint, localPoint, zone });
+  }
+
+  /**
+   * 实体地层半空间约束：Vis_Terrain_Yuzhong 以下皆为实心山体岩层，
+   * 即使高速撞击、翻滚或遭运动学 AI 车辆/斜墙夹挤，也不允许载具底盘或步行胶囊被压穿零厚度三角网格
+   */
+  private enforceSolidEarthBounds(): void {
+    const field = this.terrainField;
+    if (!field) {
+      return;
+    }
+
+    const vPos = this.chassisBody.translation();
+    const vRot = this.chassisBody.rotation();
+    this.earthCheckQuat.set(vRot.x, vRot.y, vRot.z, vRot.w);
+    const [hx, hy, hz] = this.activeVehicleSpec.colliderHalfExtents;
+    const [ox, oy, oz] = this.activeVehicleSpec.colliderOffset;
+    const bottomLocalY = oy - hy;
+    const topLocalY = oy + hy;
+
+    let maxPenetration = 0;
+    const centerGroundY = field.sampleY(vPos.x, vPos.z);
+    const centerMinY = centerGroundY + Math.max(0.38, hy - oy);
+    if (vPos.y < centerMinY - 0.06) {
+      maxPenetration = Math.max(maxPenetration, centerMinY - vPos.y);
+    }
+
+    // 同步检测底盘下缘与车顶四角（翻车时顶角贴地同样不得钻入山体岩层）
+    const cornerSigns: ReadonlyArray<[number, number, number]> = [
+      [-1, bottomLocalY, -1],
+      [1, bottomLocalY, -1],
+      [-1, bottomLocalY, 1],
+      [1, bottomLocalY, 1],
+      [-1, topLocalY, -1],
+      [1, topLocalY, -1],
+      [-1, topLocalY, 1],
+      [1, topLocalY, 1],
+    ];
+    for (let i = 0; i < cornerSigns.length; i += 1) {
+      const [sx, ly, sz] = cornerSigns[i];
+      this.earthCheckCorner
+        .set(ox + sx * hx, ly, oz + sz * hz)
+        .applyQuaternion(this.earthCheckQuat);
+      const wx = vPos.x + this.earthCheckCorner.x;
+      const wy = vPos.y + this.earthCheckCorner.y;
+      const wz = vPos.z + this.earthCheckCorner.z;
+      const groundY = field.sampleY(wx, wz);
+      if (wy < groundY - 0.05) {
+        maxPenetration = Math.max(maxPenetration, groundY - wy);
+      }
+    }
+
+    if (maxPenetration > 0) {
+      const lift = maxPenetration + 0.03;
+      this.chassisBody.setTranslation({ x: vPos.x, y: vPos.y + lift, z: vPos.z }, true);
+      const lv = this.chassisBody.linvel();
+      if (lv.y < 0) {
+        this.chassisBody.setLinvel({ x: lv.x * 0.92, y: 0, z: lv.z * 0.92 }, false);
+      }
+      if (maxPenetration > 0.16) {
+        const av = this.chassisBody.angvel();
+        this.chassisBody.setAngvel({ x: av.x * 0.65, y: av.y * 0.8, z: av.z * 0.65 }, false);
+      }
+    }
+
+    if (this.characterCollider.isEnabled()) {
+      const cPos = this.characterBody.translation();
+      const charGroundY = field.sampleY(cPos.x, cPos.z);
+      const minCharY = charGroundY + PhysicsWorld.CAPSULE_HALF_HEIGHT + PhysicsWorld.CAPSULE_RADIUS - 0.04;
+      if (cPos.y < minCharY) {
+        const clamped = { x: cPos.x, y: minCharY + 0.04, z: cPos.z };
+        this.characterBody.setTranslation(clamped, true);
+        this.characterBody.setNextKinematicTranslation(clamped);
+        if (this.characterVerticalVelocity < 0) {
+          this.characterVerticalVelocity = 0;
+        }
+        this.lastCharacterGrounded = true;
+      }
+    }
   }
 
   public dispose(): void {
@@ -612,7 +881,11 @@ export class PhysicsWorld {
     this.characterController.setApplyImpulsesToDynamicBodies(true);
   }
 
-  private initVehicle(spawnPos: THREE.Vector3, initialYaw: number): void {
+  private initVehicle(
+    spawnPos: THREE.Vector3,
+    initialYaw: number,
+    spec: DrivableVehicleSpec,
+  ): void {
     const initQuat = new THREE.Quaternion().setFromAxisAngle(
       new THREE.Vector3(0, 1, 0),
       initialYaw,
@@ -626,10 +899,11 @@ export class PhysicsWorld {
 
     this.chassisBody = this.world.createRigidBody(chassisDesc);
 
-    // 精准包裹 Khronos 流线跑车前鼻 (+2.38m) 与车尾 (-2.10m)，配合 CCD 防止高速穿模撞进墙体或 AI 车辆
-    const colliderDesc = RAPIER.ColliderDesc.cuboid(1.04, 0.42, 2.24)
-      .setTranslation(0, 0.02, 0.14)
-      .setMass(1380)
+    const [hx, hy, hz] = spec.colliderHalfExtents;
+    const [ox, oy, oz] = spec.colliderOffset;
+    const colliderDesc = RAPIER.ColliderDesc.cuboid(hx, hy, hz)
+      .setTranslation(ox, oy, oz)
+      .setMass(spec.massKg)
       .setFriction(0.6);
     this.chassisCollider = this.world.createCollider(colliderDesc, this.chassisBody);
 
@@ -637,23 +911,23 @@ export class PhysicsWorld {
     this.vehicleController.indexUpAxis = 1;
     this.vehicleController.setIndexForwardAxis = 2;
 
-    const wheelPositions = [
-      { x: -0.92, y: -0.05, z: 1.42 },
-      { x: 0.92, y: -0.05, z: 1.42 },
-      { x: -0.92, y: -0.05, z: -1.38 },
-      { x: 0.92, y: -0.05, z: -1.38 },
-    ];
     const suspensionDir = { x: 0, y: -1, z: 0 };
     // 右手系下 axle(-X) × suspension(-Y) = +Z，严格对齐车头朝向
     const axleDir = { x: -1, y: 0, z: 0 };
 
-    wheelPositions.forEach((pos, index) => {
-      this.vehicleController.addWheel(pos, suspensionDir, axleDir, 0.36, 0.42);
-      this.vehicleController.setWheelSuspensionStiffness(index, 36);
-      this.vehicleController.setWheelSuspensionCompression(index, 4.2);
-      this.vehicleController.setWheelSuspensionRelaxation(index, 4.8);
-      this.vehicleController.setWheelMaxSuspensionTravel(index, 0.26);
-      this.vehicleController.setWheelMaxSuspensionForce(index, 18000);
+    spec.wheelPositions.forEach((pos, index) => {
+      this.vehicleController.addWheel(
+        pos,
+        suspensionDir,
+        axleDir,
+        spec.suspensionRestLength,
+        spec.wheelRadius,
+      );
+      this.vehicleController.setWheelSuspensionStiffness(index, spec.suspensionStiffness);
+      this.vehicleController.setWheelSuspensionCompression(index, spec.suspensionCompression);
+      this.vehicleController.setWheelSuspensionRelaxation(index, spec.suspensionRelaxation);
+      this.vehicleController.setWheelMaxSuspensionTravel(index, spec.maxSuspensionTravel);
+      this.vehicleController.setWheelMaxSuspensionForce(index, spec.maxSuspensionForce);
       this.vehicleController.setWheelFrictionSlip(index, 2.8);
       this.vehicleController.setWheelSideFrictionStiffness(index, 1.9);
     });
@@ -720,6 +994,18 @@ export class PhysicsWorld {
 
       this.trafficBodies.push(body);
       this.trafficColliders.push(collider);
+      this.trafficColliderHandles.add(collider.handle);
+    }
+
+    for (let i = 0; i < PhysicsWorld.BUS_TRAFFIC_POOL_SIZE; i += 1) {
+      const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(0, -500, 0);
+      const body = this.world.createRigidBody(bodyDesc);
+      const colDesc = RAPIER.ColliderDesc.cuboid(1.24, 1.38, 4.76).setFriction(0.55);
+      const collider = this.world.createCollider(colDesc, body);
+      collider.setEnabled(false);
+
+      this.busTrafficBodies.push(body);
+      this.busTrafficColliders.push(collider);
       this.trafficColliderHandles.add(collider.handle);
     }
   }

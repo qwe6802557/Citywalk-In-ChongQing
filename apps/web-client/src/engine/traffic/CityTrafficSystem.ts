@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
 import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import { getRoadHalfWidth } from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { TrafficLaneDescriptor } from '@/engine/traffic/signals/IntersectionDetector';
 import type { TrafficSignalQuery } from '@/engine/traffic/signals/TrafficSignalSystem';
 import type { LightingPreset } from '@/game/types';
@@ -16,7 +17,11 @@ interface DirectedLane {
 
 interface AiVehicleAgent {
   id: number;
+  kind: 'car' | 'bus';
+  batchIndex: number;
   isTaxi: boolean;
+  lengthMeters: number;
+  wheelRadius: number;
   laneId: number;
   nextLaneId: number;
   s: number;
@@ -38,6 +43,7 @@ export interface TrafficColliderPose {
   qy: number;
   qz: number;
   qw: number;
+  isBus?: boolean;
 }
 
 /** 投递给 3D 小地图雷达的近距动态车流光点契约 */
@@ -46,6 +52,7 @@ export interface RadarTrafficDot {
   y: number;
   z: number;
   isTaxi: boolean;
+  isBus?: boolean;
 }
 
 /**
@@ -67,9 +74,16 @@ export class CityTrafficSystem {
   private wheelMesh!: THREE.InstancedMesh;
   private headLightMesh!: THREE.InstancedMesh;
   private tailLightMesh!: THREE.InstancedMesh;
+  private busHullMesh!: THREE.InstancedMesh;
+  private busGlassMesh!: THREE.InstancedMesh;
+  private busStripeMesh!: THREE.InstancedMesh;
+  private busHeadLightMesh!: THREE.InstancedMesh;
+  private busTailLightMesh!: THREE.InstancedMesh;
+  private busWheelMesh!: THREE.InstancedMesh;
   private taxiSignMat: THREE.MeshStandardMaterial | null = null;
   private headLightMat: THREE.MeshStandardMaterial | null = null;
   private tailLightMat: THREE.MeshStandardMaterial | null = null;
+  private busStripeMat: THREE.MeshStandardMaterial | null = null;
 
   private readonly dummyMatrix = new THREE.Matrix4();
   private readonly dummyPos = new THREE.Vector3();
@@ -88,12 +102,19 @@ export class CityTrafficSystem {
   private readonly colorBrakeDim = new THREE.Color('#7f1d1d');
 
   private static readonly VEHICLE_COUNT = 48;
+  private static readonly BUS_COUNT = 8;
   private static readonly LANE_RIGHT_OFFSET = 2.05;
   private static readonly WHEEL_OFFSETS: ReadonlyArray<[number, number, number]> = [
     [-0.84, 0.36, 1.34],
     [0.84, 0.36, 1.34],
     [-0.84, 0.36, -1.29],
     [0.84, 0.36, -1.29],
+  ];
+  private static readonly BUS_WHEEL_OFFSETS: ReadonlyArray<[number, number, number]> = [
+    [-1.08, 0.5, 2.85],
+    [1.08, 0.5, 2.85],
+    [-1.08, 0.5, -2.85],
+    [1.08, 0.5, -2.85],
   ];
 
   public async initialize(
@@ -148,19 +169,21 @@ export class CityTrafficSystem {
       let minGap = Infinity;
       let leadSpeed = ag.desiredSpeedMs;
 
-      // 检测同车道前车净距
+      // 检测同车道前车净距（动态兼顾轿车与 9.6m 山城公交车长）
       if (myIdx >= 0 && myIdx < sameLaneList.length - 1) {
         const ahead = sameLaneList[myIdx + 1];
-        minGap = ahead.s - ag.s - 4.8;
+        const combinedHalf = (ag.lengthMeters + ahead.lengthMeters) * 0.5 + 0.55;
+        minGap = ahead.s - ag.s - combinedHalf;
         leadSpeed = ahead.speedMs;
       } else if (ag.nextLaneId >= 0) {
         // 接近路口末端时提前探测下一连接车道尾部车辆，防止路口重叠
         const remainOnCurrent = lane.totalLength - ag.s;
-        if (remainOnCurrent < 20) {
+        if (remainOnCurrent < 24) {
           const nextList = laneOccupancy.get(ag.nextLaneId);
           if (nextList && nextList.length > 0) {
             const firstNext = nextList[0];
-            minGap = remainOnCurrent + firstNext.s - 4.8;
+            const combinedHalf = (ag.lengthMeters + firstNext.lengthMeters) * 0.5 + 0.55;
+            minGap = remainOnCurrent + firstNext.s - combinedHalf;
             leadSpeed = firstNext.speedMs;
           }
         }
@@ -213,8 +236,8 @@ export class CityTrafficSystem {
       // 路口红绿灯停止线虚拟静止前车并入 IDM 纵向跟车模型，实现自然减速亮刹车灯排队
       if (this.signalQuery) {
         const stopDist = this.signalQuery.getStopDistanceForLane(ag.laneId, ag.s);
-        if (stopDist < 28) {
-          const signalGap = Math.max(0, stopDist - 2.35);
+        if (stopDist < 30) {
+          const signalGap = Math.max(0, stopDist - ag.lengthMeters * 0.5);
           if (signalGap < minGap) {
             minGap = signalGap;
             leadSpeed = 0;
@@ -248,7 +271,7 @@ export class CityTrafficSystem {
       ag.braking = accel < -1.1 || (ag.speedMs < 0.6 && minGap < 8.5);
       ag.s += ag.speedMs * dt;
       if (ag.speedMs > 0.08) {
-        ag.wheelAngle += (ag.speedMs / 0.36) * dt;
+        ag.wheelAngle += (ag.speedMs / ag.wheelRadius) * dt;
       }
 
       if (ag.s >= lane.totalLength) {
@@ -310,6 +333,7 @@ export class CityTrafficSystem {
         qy: ag.quaternion.y,
         qz: ag.quaternion.z,
         qw: ag.quaternion.w,
+        isBus: ag.kind === 'bus',
       });
     }
     return out;
@@ -326,6 +350,7 @@ export class CityTrafficSystem {
           y: ag.position.y,
           z: ag.position.z,
           isTaxi: ag.isTaxi,
+          isBus: ag.kind === 'bus',
         });
       }
     }
@@ -343,6 +368,9 @@ export class CityTrafficSystem {
     }
     if (this.taxiSignMat) {
       this.taxiSignMat.emissiveIntensity = isDusk ? 1.75 : 0.24;
+    }
+    if (this.busStripeMat) {
+      this.busStripeMat.emissiveIntensity = isDusk ? 1.65 : 0.32;
     }
   }
 
@@ -365,18 +393,20 @@ export class CityTrafficSystem {
       const featured = rd.name.includes('千厮门') || rd.name.includes('滨江');
       const basePts = clipped.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
 
-      // 千厮门大桥为单向分幅桥面，地面双向干道按靠右行驶规则偏移 ±2.05m 生成上下行双车道
-      if (rd.bridge && rd.name.includes('千厮门')) {
+      // 千厮门与单向窄高架直接沿顺行中心线成单向车流，地面双向干道按真实宽度安全内收生成上下行双车道
+      const halfW = getRoadHalfWidth(rd);
+      if (rd.oneway && (rd.bridge || halfW <= 3.8)) {
         rawChains.push({ pts: basePts, speedLimitMs: speedMs, featured });
       } else {
+        const laneOff = Math.min(CityTrafficSystem.LANE_RIGHT_OFFSET, Math.max(1.2, halfW - 1.65));
         rawChains.push({
-          pts: this.offsetPolylineRight(basePts, CityTrafficSystem.LANE_RIGHT_OFFSET),
+          pts: this.offsetPolylineRight(basePts, laneOff),
           speedLimitMs: speedMs,
           featured,
         });
         const revPts = [...basePts].reverse();
         rawChains.push({
-          pts: this.offsetPolylineRight(revPts, CityTrafficSystem.LANE_RIGHT_OFFSET),
+          pts: this.offsetPolylineRight(revPts, laneOff),
           speedLimitMs: speedMs,
           featured,
         });
@@ -510,8 +540,12 @@ export class CityTrafficSystem {
     assetLoader: AssetLoader,
   ): Promise<void> {
     const n = CityTrafficSystem.VEHICLE_COUNT;
-    const gltf = await assetLoader.loadModelGlb('/models/ai_chongqing_car.glb');
+    const [gltf, busGltf] = await Promise.all([
+      assetLoader.loadModelGlb('/models/ai_chongqing_car.glb'),
+      assetLoader.loadModelGlb('/models/ai_cq_bus.glb'),
+    ]);
     gltf.scene.updateMatrixWorld(true);
+    busGltf.scene.updateMatrixWorld(true);
 
     const hullGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Body');
     const hullMat = new THREE.MeshStandardMaterial({
@@ -577,6 +611,44 @@ export class CityTrafficSystem {
     this.wheelMesh = new THREE.InstancedMesh(wheelGeo, wheelMat, n * 4);
     this.wheelMesh.frustumCulled = false;
 
+    const b = CityTrafficSystem.BUS_COUNT;
+    const busHullGeo = this.extractBakedGeometry(busGltf.scene, 'AI_Bus_Body');
+    const busHullMat = new THREE.MeshStandardMaterial({
+      color: '#1e64a8',
+      roughness: 0.28,
+      metalness: 0.34,
+    });
+    this.busHullMesh = new THREE.InstancedMesh(busHullGeo, busHullMat, b);
+    this.busHullMesh.castShadow = true;
+    this.busHullMesh.receiveShadow = true;
+    this.busHullMesh.frustumCulled = false;
+
+    const busGlassGeo = this.extractBakedGeometry(busGltf.scene, 'AI_Bus_Glass');
+    this.busGlassMesh = new THREE.InstancedMesh(busGlassGeo, cabinMat, b);
+    this.busGlassMesh.frustumCulled = false;
+
+    const busStripeGeo = this.extractBakedGeometry(busGltf.scene, 'AI_Bus_Stripe');
+    this.busStripeMat = new THREE.MeshStandardMaterial({
+      color: '#f59e0b',
+      emissive: '#f59e0b',
+      emissiveIntensity: 1.65,
+      roughness: 0.26,
+    });
+    this.busStripeMesh = new THREE.InstancedMesh(busStripeGeo, this.busStripeMat, b);
+    this.busStripeMesh.frustumCulled = false;
+
+    const busHeadGeo = this.extractBakedGeometry(busGltf.scene, 'AI_Bus_Headlights');
+    this.busHeadLightMesh = new THREE.InstancedMesh(busHeadGeo, headMat, b);
+    this.busHeadLightMesh.frustumCulled = false;
+
+    const busTailGeo = this.extractBakedGeometry(busGltf.scene, 'AI_Bus_Taillights');
+    this.busTailLightMesh = new THREE.InstancedMesh(busTailGeo, tailMat, b);
+    this.busTailLightMesh.frustumCulled = false;
+
+    const busWheelGeo = this.extractBakedGeometry(busGltf.scene, 'AI_Bus_Wheel');
+    this.busWheelMesh = new THREE.InstancedMesh(busWheelGeo, wheelMat, b * 4);
+    this.busWheelMesh.frustumCulled = false;
+
     scene.add(
       this.hullMesh,
       this.cabinMesh,
@@ -584,6 +656,12 @@ export class CityTrafficSystem {
       this.headLightMesh,
       this.tailLightMesh,
       this.wheelMesh,
+      this.busHullMesh,
+      this.busGlassMesh,
+      this.busStripeMesh,
+      this.busHeadLightMesh,
+      this.busTailLightMesh,
+      this.busWheelMesh,
     );
   }
 
@@ -616,7 +694,11 @@ export class CityTrafficSystem {
 
       const agent: AiVehicleAgent = {
         id: i,
+        kind: 'car',
+        batchIndex: i,
         isTaxi,
+        lengthMeters: 4.5,
+        wheelRadius: 0.36,
         laneId,
         nextLaneId: this.pickNextLaneId(lane, i),
         s,
@@ -639,11 +721,58 @@ export class CityTrafficSystem {
       this.tailLightMesh.setColorAt(i, this.colorBrakeDim);
     }
 
+    // 在主干道与千厮门跨江干道投放 8 辆重庆山城双色观光公交
+    const busPalette = ['#1d63a8', '#0f766e', '#2563eb', '#0284c7'];
+    for (let bi = 0; bi < CityTrafficSystem.BUS_COUNT; bi += 1) {
+      const useFeatured = bi < 4 && this.featuredBridgeLaneIds.length > 0;
+      const laneId = useFeatured
+        ? this.featuredBridgeLaneIds[bi % this.featuredBridgeLaneIds.length]
+        : this.entryLaneIds[(bi * 13 + 3) % this.entryLaneIds.length];
+      const lane = this.lanes[laneId];
+      const frac = ((bi * 0.29 + 0.16) % 0.74) + 0.12;
+      const s = lane.totalLength * frac;
+
+      const pos = new THREE.Vector3();
+      const fwd = new THREE.Vector3();
+      this.sampleLanePose(lane, s, pos, fwd);
+      this.lookMat.lookAt(pos, this.tempDiff.copy(pos).sub(fwd), this.upVec);
+      const quat = new THREE.Quaternion().setFromRotationMatrix(this.lookMat);
+
+      this.agents.push({
+        id: CityTrafficSystem.VEHICLE_COUNT + bi,
+        kind: 'bus',
+        batchIndex: bi,
+        isTaxi: false,
+        lengthMeters: 9.8,
+        wheelRadius: 0.5,
+        laneId,
+        nextLaneId: this.pickNextLaneId(lane, bi + 9),
+        s,
+        speedMs: lane.speedLimitMs * 0.56,
+        desiredSpeedMs: 10.6 + (bi % 3) * 0.75,
+        wheelAngle: 0,
+        braking: false,
+        position: pos,
+        quaternion: quat,
+        forward: fwd,
+      });
+
+      paintColor.set(busPalette[bi % busPalette.length]);
+      this.busHullMesh.setColorAt(bi, paintColor);
+      this.busTailLightMesh.setColorAt(bi, this.colorBrakeDim);
+    }
+
     if (this.hullMesh.instanceColor) {
       this.hullMesh.instanceColor.needsUpdate = true;
     }
     if (this.tailLightMesh.instanceColor) {
       this.tailLightMesh.instanceColor.needsUpdate = true;
+    }
+    if (this.busHullMesh.instanceColor) {
+      this.busHullMesh.instanceColor.needsUpdate = true;
+    }
+    if (this.busTailLightMesh.instanceColor) {
+      this.busTailLightMesh.instanceColor.needsUpdate = true;
     }
   }
 
@@ -702,32 +831,52 @@ export class CityTrafficSystem {
   private updateInstancedBuffers(): void {
     for (let i = 0; i < this.agents.length; i += 1) {
       const ag = this.agents[i];
+      const idx = ag.batchIndex;
       this.dummyMatrix.compose(ag.position, ag.quaternion, this.dummyScale);
-      this.hullMesh.setMatrixAt(i, this.dummyMatrix);
-      this.cabinMesh.setMatrixAt(i, this.dummyMatrix);
-      this.headLightMesh.setMatrixAt(i, this.dummyMatrix);
-      this.tailLightMesh.setMatrixAt(i, this.dummyMatrix);
+      this.wheelSpinQuat.setFromAxisAngle(this.xAxis, ag.wheelAngle);
+      this.wheelWorldQuat.multiplyQuaternions(ag.quaternion, this.wheelSpinQuat);
+
+      if (ag.kind === 'bus') {
+        this.busHullMesh.setMatrixAt(idx, this.dummyMatrix);
+        this.busGlassMesh.setMatrixAt(idx, this.dummyMatrix);
+        this.busStripeMesh.setMatrixAt(idx, this.dummyMatrix);
+        this.busHeadLightMesh.setMatrixAt(idx, this.dummyMatrix);
+        this.busTailLightMesh.setMatrixAt(idx, this.dummyMatrix);
+        this.busTailLightMesh.setColorAt(
+          idx,
+          ag.braking ? this.colorBrakeOn : this.colorBrakeDim,
+        );
+        for (let w = 0; w < 4; w += 1) {
+          const [wx, wy, wz] = CityTrafficSystem.BUS_WHEEL_OFFSETS[w];
+          this.dummyPos.set(wx, wy, wz).applyQuaternion(ag.quaternion).add(ag.position);
+          this.dummyMatrix.compose(this.dummyPos, this.wheelWorldQuat, this.dummyScale);
+          this.busWheelMesh.setMatrixAt(idx * 4 + w, this.dummyMatrix);
+        }
+        continue;
+      }
+
+      this.hullMesh.setMatrixAt(idx, this.dummyMatrix);
+      this.cabinMesh.setMatrixAt(idx, this.dummyMatrix);
+      this.headLightMesh.setMatrixAt(idx, this.dummyMatrix);
+      this.tailLightMesh.setMatrixAt(idx, this.dummyMatrix);
 
       if (ag.isTaxi) {
-        this.taxiSignMesh.setMatrixAt(i, this.dummyMatrix);
+        this.taxiSignMesh.setMatrixAt(idx, this.dummyMatrix);
       } else {
         this.dummyMatrix.compose(ag.position, ag.quaternion, this.zeroScale);
-        this.taxiSignMesh.setMatrixAt(i, this.dummyMatrix);
+        this.taxiSignMesh.setMatrixAt(idx, this.dummyMatrix);
       }
 
       this.tailLightMesh.setColorAt(
-        i,
+        idx,
         ag.braking ? this.colorBrakeOn : this.colorBrakeDim,
       );
-
-      this.wheelSpinQuat.setFromAxisAngle(this.xAxis, ag.wheelAngle);
-      this.wheelWorldQuat.multiplyQuaternions(ag.quaternion, this.wheelSpinQuat);
 
       for (let w = 0; w < 4; w += 1) {
         const [wx, wy, wz] = CityTrafficSystem.WHEEL_OFFSETS[w];
         this.dummyPos.set(wx, wy, wz).applyQuaternion(ag.quaternion).add(ag.position);
         this.dummyMatrix.compose(this.dummyPos, this.wheelWorldQuat, this.dummyScale);
-        this.wheelMesh.setMatrixAt(i * 4 + w, this.dummyMatrix);
+        this.wheelMesh.setMatrixAt(idx * 4 + w, this.dummyMatrix);
       }
     }
 
@@ -737,8 +886,17 @@ export class CityTrafficSystem {
     this.headLightMesh.instanceMatrix.needsUpdate = true;
     this.tailLightMesh.instanceMatrix.needsUpdate = true;
     this.wheelMesh.instanceMatrix.needsUpdate = true;
+    this.busHullMesh.instanceMatrix.needsUpdate = true;
+    this.busGlassMesh.instanceMatrix.needsUpdate = true;
+    this.busStripeMesh.instanceMatrix.needsUpdate = true;
+    this.busHeadLightMesh.instanceMatrix.needsUpdate = true;
+    this.busTailLightMesh.instanceMatrix.needsUpdate = true;
+    this.busWheelMesh.instanceMatrix.needsUpdate = true;
     if (this.tailLightMesh.instanceColor) {
       this.tailLightMesh.instanceColor.needsUpdate = true;
+    }
+    if (this.busTailLightMesh.instanceColor) {
+      this.busTailLightMesh.instanceColor.needsUpdate = true;
     }
   }
 }

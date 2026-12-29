@@ -15,6 +15,13 @@ import {
   BoardingController,
   type BoardingCallbacks,
 } from '@/engine/entities/boarding/BoardingController';
+import {
+  DRIVABLE_VEHICLES,
+  getNextVehicleSpec,
+  getVehicleSpec,
+  type DrivableVehicleId,
+} from '@/engine/entities/vehicle/VehicleCatalog';
+import type { VehicleImpactEvent } from '@/engine/entities/vehicle/VehicleDamageSystem';
 import { MinimapRenderer } from '@/engine/minimap/MinimapRenderer';
 import { NavMeshManager } from '@/engine/navigation/NavMeshManager';
 import { CityPedestrianSystem } from '@/engine/pedestrians/CityPedestrianSystem';
@@ -94,9 +101,12 @@ export class EngineApp {
   private readonly renderVehPos = new THREE.Vector3();
   private readonly renderVehQuat = new THREE.Quaternion();
   private readonly vehicleForwardVec = new THREE.Vector3(0, 0, 1);
+  private readonly cameraForwardScratch = new THREE.Vector3(0, 0, 1);
   private readonly footWorldPos = new THREE.Vector3();
   private readonly doorSfxPos = new THREE.Vector3();
   private readonly footstepEventBuffer: FootstepEventKind[] = [];
+  private readonly impactEventBuffer: VehicleImpactEvent[] = [];
+  private switchingVehicle = false;
   private interpolationPrimed = false;
   private readonly boardingCallbacks: BoardingCallbacks = {
     onDoorSound: (action, side) => {
@@ -109,12 +119,16 @@ export class EngineApp {
     onEnterPhysicsCommit: () => {
       this.mode = LocomotionMode.Driving;
       this.physics.setDrivingMode(true);
-      this.interpolationPrimed = false;
     },
-    onExitPhysicsCommit: (exitSideSign, _worldPos, yaw) => {
+    onExitPhysicsCommit: (exitSideSign, worldPos, yaw) => {
       this.mode = LocomotionMode.OnFoot;
-      this.physics.setDrivingMode(false, exitSideSign, yaw);
-      this.interpolationPrimed = false;
+      const committedPos = this.physics.setDrivingMode(false, exitSideSign, yaw) ?? worldPos;
+      // 下车交接当帧同步双缓冲坐标，彻底消除 1 帧闪回旧停车位导致的镜头与角色跳变
+      this.prevCharPos.copy(committedPos);
+      this.currCharPos.copy(committedPos);
+      this.renderCharPos.copy(committedPos);
+      this.prevCharYaw = yaw;
+      this.currCharYaw = yaw;
     },
   };
 
@@ -153,10 +167,21 @@ export class EngineApp {
     const meta = await this.worldScene.load(this.scene, this.assetLoader, this.renderer);
     this.elevationDatum = meta.elevationDatum;
 
-    const charSpawn = new THREE.Vector3(meta.spawn.x, meta.spawn.y, meta.spawn.z);
+    const spawnCharGround = this.worldScene.sampleVisualGroundSurface(meta.spawn.x, meta.spawn.z);
+    const spawnVehGround = this.worldScene.sampleVisualGroundSurface(
+      meta.spawn.vehicleX,
+      meta.spawn.vehicleZ,
+    );
+    const charSpawn = new THREE.Vector3(
+      meta.spawn.x,
+      spawnCharGround ? Math.max(meta.spawn.y, spawnCharGround.y + 1.15) : meta.spawn.y,
+      meta.spawn.z,
+    );
     const vehSpawn = new THREE.Vector3(
       meta.spawn.vehicleX,
-      meta.spawn.vehicleY,
+      spawnVehGround
+        ? Math.max(meta.spawn.vehicleY, spawnVehGround.y + 1.25)
+        : meta.spawn.vehicleY,
       meta.spawn.vehicleZ,
     );
 
@@ -171,11 +196,11 @@ export class EngineApp {
     this.groundSurface.indexRoads(roadSegments);
     this.worldScene.buildRoadMarkings(this.scene, roadSegments);
     const radarPack = this.minimap.getRadarPack();
-    if (radarPack) {
-      this.worldScene.buildStreetLifeAndSignage(this.scene, radarPack, (x, z) =>
-        this.minimap.sampleTerrainHeight(x, z),
-      );
-    }
+    const streetObstacles = radarPack
+      ? this.worldScene.buildStreetLifeAndSignage(this.scene, radarPack, (x, z) =>
+          this.minimap.sampleTerrainHeight(x, z),
+        )
+      : null;
     await this.traffic.initialize(this.scene, roadSegments, this.assetLoader);
     this.trafficSignals.build(
       this.scene,
@@ -196,6 +221,14 @@ export class EngineApp {
         (x, z) => this.minimap.sampleTerrainHeight(x, z),
         this.assetLoader,
         this.trafficSignals,
+        streetObstacles
+          ? {
+              copingSegments: streetObstacles.copingSegments,
+              furnitureLayout: streetObstacles.furnitureLayout,
+              signalPoles: this.trafficSignals.getPolePlacements(),
+            }
+          : undefined,
+        (x, z) => this.worldScene.sampleVisualGroundSurface(x, z),
       );
     }
     this.transit.applyLightingPreset(this.worldScene.getLightingPreset());
@@ -269,6 +302,43 @@ export class EngineApp {
     this.showTelemetry = !this.showTelemetry;
   }
 
+  /** 切换山城晴朗微雾与动态细雨湿滑反光天气 */
+  public toggleWeatherPreset(): void {
+    this.worldScene.toggleWeatherPreset();
+  }
+
+  /** 一键满血修复主角当前载具的所有钣金凹陷与车灯损伤 */
+  public repairHeroVehicle(): void {
+    this.worldScene.repairHeroVehicle();
+  }
+
+  /** 车库循环切换下一款重庆可驾驶特色载具 */
+  public cycleHeroVehicle(): void {
+    const nextSpec = getNextVehicleSpec(this.worldScene.getActiveVehicleSpec().id);
+    void this.selectHeroVehicle(nextSpec.id);
+  }
+
+  /** 热切换至指定型号的可驾驶载具，原地重构物理底盘与外观并平滑续接视角 */
+  public async selectHeroVehicle(vehicleId: DrivableVehicleId): Promise<void> {
+    if (this.switchingVehicle) {
+      return;
+    }
+    const current = this.worldScene.getActiveVehicleSpec();
+    if (current.id === vehicleId) {
+      return;
+    }
+    this.switchingVehicle = true;
+    try {
+      const nextSpec = getVehicleSpec(vehicleId);
+      this.boarding.cancelImmediate();
+      await this.worldScene.switchHeroVehicle(nextSpec, this.assetLoader);
+      this.physics.reconfigureVehicle(nextSpec);
+      this.interpolationPrimed = false;
+    } finally {
+      this.switchingVehicle = false;
+    }
+  }
+
   /** 开关 [Tab] 山城战术导览与系统菜单 */
   public setTacticalMenuOpen(open: boolean): void {
     this.menuOpen = open;
@@ -292,11 +362,36 @@ export class EngineApp {
     this.setTacticalMenuOpen(false);
     // vp.yaw 为相机偏航角，相机看向 (-sin(yaw), -cos(yaw))，故实体朝向取 vp.yaw + PI 即可面朝核心地标
     const facingLandmarkYaw = vp.yaw + Math.PI;
+    // 长轴距车型（如 9.6m 山城公交）按半车长差值顺沿车位向量外推，防止车尾覆盖主角与相机臂
+    const activeSpec = this.worldScene.getActiveVehicleSpec();
+    const extraHalfLen = Math.max(0, activeSpec.colliderHalfExtents[2] - 2.24);
+    let vx = vp.vehicleX;
+    let vz = vp.vehicleZ;
+    if (extraHalfLen > 0.1) {
+      const dx = vp.vehicleX - vp.x;
+      const dz = vp.vehicleZ - vp.z;
+      const len = Math.hypot(dx, dz) || 1;
+      const push = extraHalfLen + 1.4;
+      vx += (dx / len) * push;
+      vz += (dz / len) * push;
+    }
+    // 洪崖洞单幅滨江高架桥面较窄，载具按道路切向顺向停放避免起步擦碰两侧护栏
+    const vehicleYaw =
+      vp.id === 'hongyadong'
+        ? Math.atan2(vp.vehicleX - vp.x, vp.vehicleZ - vp.z)
+        : facingLandmarkYaw;
+    // 坡道地标及长轴距外推车位按实时视觉地形抬升净空，防止载具或主角生成于地表下方
+    const charGround = this.worldScene.sampleVisualGroundSurface(vp.x, vp.z);
+    const vehGround = this.worldScene.sampleVisualGroundSurface(vx, vz);
+    const safeCharY = charGround ? Math.max(vp.y, charGround.y + 1.15) : vp.y;
+    const baseVehY = vp.vehicleY + (extraHalfLen > 0.5 ? 0.35 : 0);
+    const safeVehY = vehGround ? Math.max(baseVehY, vehGround.y + 1.25) : baseVehY;
     this.physics.teleportEntities(
-      new THREE.Vector3(vp.x, vp.y, vp.z),
-      new THREE.Vector3(vp.vehicleX, vp.vehicleY, vp.vehicleZ),
+      new THREE.Vector3(vp.x, safeCharY, vp.z),
+      new THREE.Vector3(vx, safeVehY, vz),
       facingLandmarkYaw,
       false,
+      vehicleYaw,
     );
     this.worldScene.resetVehicleEffects();
     this.interpolationPrimed = false;
@@ -307,14 +402,15 @@ export class EngineApp {
       raffles: -0.12,
       qiansimen: -0.1,
       liziba_pierce: -0.26,
+      yangtze_cableway: -0.06,
     };
     this.input.setCameraPitch(pitchByLandmark[vp.id] ?? 0.04);
   }
 
-  /** 循环切换重庆轨道交通乘车观景模式（漫游 -> 2号线穿楼单轨 -> 6号线千厮门跨江线 -> 漫游） */
+  /** 循环切换重庆立体公共交通观景模式（漫游 -> 2号线穿楼单轨 -> 6号线千厮门 -> 长江索道飞渡 -> 两江夜游渡轮 -> 漫游） */
   public cycleTransitRide(): void {
-    const lineCount = this.transit.getLineCount();
-    if (lineCount === 0) {
+    const totalRides = this.transit.getLineCount() + 2;
+    if (totalRides === 0) {
       return;
     }
     if (this.mode !== LocomotionMode.Transit) {
@@ -324,7 +420,7 @@ export class EngineApp {
       }
       this.activeTransitLineIndex = 0;
       this.mode = LocomotionMode.Transit;
-    } else if (this.activeTransitLineIndex + 1 < lineCount) {
+    } else if (this.activeTransitLineIndex + 1 < totalRides) {
       this.activeTransitLineIndex += 1;
     } else {
       this.activeTransitLineIndex = -1;
@@ -332,15 +428,37 @@ export class EngineApp {
       return;
     }
 
-    const view = this.transit.getRideView(this.activeTransitLineIndex);
+    const view = this.resolveActiveTransitRideView();
     if (view) {
       const baseYaw = Math.atan2(-view.forward.x, -view.forward.z);
       const isLine6 = view.lineId === 'line6_qiansimen';
-      // 6 号线位于大桥西侧江面高空，视角微微向桥身内侧微偏以将列车、红塔与江面同框
+      const isCableway = view.lineId === 'yangtze_cableway';
+      const isFerry = view.lineId.startsWith('ferry_');
       const inwardOffset = view.forward.z < 0 ? -0.36 : 0.36;
-      this.input.setCameraYaw(isLine6 ? baseYaw + inwardOffset : baseYaw);
-      this.input.setCameraPitch(isLine6 ? 0.14 : 0.04);
+      const yawOffset = isLine6
+        ? inwardOffset
+        : isCableway
+          ? 0.34
+          : isFerry
+            ? -0.36
+            : 0;
+      this.input.setCameraYaw(baseYaw + yawOffset);
+      this.input.setCameraPitch(isLine6 ? 0.14 : isCableway ? 0.1 : isFerry ? 0.16 : 0.04);
     }
+  }
+
+  private resolveActiveTransitRideView() {
+    const railCount = this.transit.getLineCount();
+    if (this.activeTransitLineIndex < 0) {
+      return null;
+    }
+    if (this.activeTransitLineIndex < railCount) {
+      return this.transit.getRideView(this.activeTransitLineIndex);
+    }
+    if (this.activeTransitLineIndex === railCount) {
+      return this.worldScene.getCablewayRideView();
+    }
+    return this.worldScene.getFerryRideView();
   }
 
   /** 绑定或解绑左下角 GTA 立体小地图 Canvas 元素，由渲染主循环 60/120 FPS 直接驱动 */
@@ -443,6 +561,15 @@ export class EngineApp {
     if (this.input.consumeTelemetryToggle()) {
       this.toggleTelemetry();
     }
+    if (this.input.consumeWeatherToggle()) {
+      this.toggleWeatherPreset();
+    }
+    if (this.input.consumeVehicleCycle()) {
+      this.cycleHeroVehicle();
+    }
+    if (this.input.consumeVehicleRepair()) {
+      this.repairHeroVehicle();
+    }
     const jumpIdx = this.input.consumeLandmarkJumpIndex();
     if (jumpIdx >= 0) {
       this.jumpToLandmark(jumpIdx);
@@ -485,9 +612,13 @@ export class EngineApp {
         : [vehicleState.position];
     this.traffic.update(frameDt, activeTrafficObstacles, focusForLod);
     this.vehicleForwardVec.set(0, 0, 1).applyQuaternion(this.currVehQuat);
+    const cameraForwardVec = this.cameraController.camera.getWorldDirection(
+      this.cameraForwardScratch,
+    );
     this.pedestrians.update({
       dt: frameDt,
       focusPos: focusForLod,
+      cameraForward: cameraForwardVec,
       playerPos: this.currCharPos,
       vehiclePos: this.currVehPos,
       vehicleForward: this.vehicleForwardVec,
@@ -497,11 +628,15 @@ export class EngineApp {
       this.traffic.collectNearbyColliders(focusForLod, 65, 16),
     );
 
+    const activeVehicleSpec = this.worldScene.getActiveVehicleSpec();
+    const interactRadius = Math.max(
+      EngineApp.VEHICLE_INTERACT_RADIUS,
+      activeVehicleSpec.colliderHalfExtents[2] + 3.8,
+    );
     const distToVehicle = characterState.position.distanceTo(vehicleState.position);
     const canToggleVehicle =
       this.mode === LocomotionMode.Driving ||
-      (this.mode === LocomotionMode.OnFoot &&
-        distToVehicle <= EngineApp.VEHICLE_INTERACT_RADIUS);
+      (this.mode === LocomotionMode.OnFoot && distToVehicle <= interactRadius);
 
     if (cmd.interactPressed) {
       if (this.mode === LocomotionMode.Transit) {
@@ -540,6 +675,9 @@ export class EngineApp {
         }
       : cmd;
 
+    this.physics.setRoadWetness(this.worldScene.getWetness());
+    this.physics.setVehiclePowerMultiplier(this.worldScene.getVehiclePowerMultiplier());
+
     while (this.physicsAccumulator >= EngineApp.FIXED_PHYSICS_DT) {
       this.prevCharPos.copy(this.currCharPos);
       this.prevCharYaw = this.currCharYaw;
@@ -563,6 +701,14 @@ export class EngineApp {
       this.currVehPos.copy(vehicleState.position);
       this.currVehQuat.copy(vehicleState.quaternion);
       this.physicsAccumulator -= EngineApp.FIXED_PHYSICS_DT;
+    }
+
+    const impactCount = this.physics.drainVehicleImpacts(this.impactEventBuffer);
+    for (let i = 0; i < impactCount; i += 1) {
+      const ev = this.impactEventBuffer[i];
+      this.worldScene.applyVehicleImpact(ev);
+      this.cameraController.addImpactShake(ev.intensity);
+      this.spatialAudio.triggerVehicleImpact(ev.intensity, ev.worldPoint);
     }
 
     if (!this.interpolationPrimed) {
@@ -594,7 +740,7 @@ export class EngineApp {
 
     const isDriving = this.mode === LocomotionMode.Driving;
     const isTransit = this.mode === LocomotionMode.Transit;
-    const rideView = isTransit ? this.transit.getRideView(this.activeTransitLineIndex) : null;
+    const rideView = isTransit ? this.resolveActiveTransitRideView() : null;
 
     const boardingOut = this.boarding.update(
       frameDt,
@@ -604,6 +750,7 @@ export class EngineApp {
       this.renderVehPos,
       this.renderVehQuat,
       vehicleState.yaw,
+      activeVehicleSpec.exitSideOffsetMeters,
       this.boardingCallbacks,
     );
 
@@ -693,9 +840,17 @@ export class EngineApp {
       doorRightTarget: boardingOut.doorRightTarget,
       cameraQuaternion: this.cameraController.camera.quaternion,
     });
-    this.worldScene.updateAtmosphereAndShadowFocus(this.elapsedSeconds, activePosition);
+    this.worldScene.updateAtmosphereAndShadowFocus(
+      this.scene,
+      this.elapsedSeconds,
+      frameDt,
+      this.cameraController.camera.position,
+      activePosition,
+      (x, z) => this.minimap.sampleTerrainHeight(x, z),
+      isTransit,
+    );
     const navRoute = this.minimap.getNavRouteSnapshot();
-    this.gpsGuide?.update(this.elapsedSeconds, navRoute.target, navRoute.path);
+    this.gpsGuide?.update(this.elapsedSeconds, navRoute.target);
 
     this.cameraController.update({
       dt: frameDt,
@@ -706,12 +861,15 @@ export class EngineApp {
       driveBlend: boardingOut.cameraDriveBlend,
       isTransit,
       speedKmh: activeSpeedKmh,
+      vehicleArmExtra: activeVehicleSpec.cameraArmExtra,
+      vehicleHeightOffset: activeVehicleSpec.cameraHeightOffset,
       occluders: isTransit ? [] : this.worldScene.occluders,
     });
 
     const groundY = this.minimap.sampleTerrainHeight(activePosition.x, activePosition.z);
     const waterY = this.worldScene.getBaseWaterY();
     const riverProximity = THREE.MathUtils.clamp(1 - (groundY - waterY) / 28, 0, 1);
+    const nearestFerry = this.worldScene.getNearestFerryPosition(activePosition);
     this.spatialAudio.update({
       dt: frameDt,
       camera: this.cameraController.camera,
@@ -724,6 +882,7 @@ export class EngineApp {
         isBraking: vehicleState.isBraking,
         isHandbraking: vehicleState.isHandbraking,
         occupied: isDriving,
+        enginePitchScale: activeVehicleSpec.enginePitchScale,
       },
       transitSources: this.transit.getAudioSources(this.cameraController.camera.position),
       ambient: {
@@ -731,6 +890,9 @@ export class EngineApp {
         riverProximity,
         speedKmh: activeSpeedKmh,
         lightingPreset: this.worldScene.getLightingPreset(),
+        rainIntensity: this.worldScene.getRainIntensity(),
+        insideCabin: isDriving || isTransit,
+        nearestFerryPos: nearestFerry,
       },
     });
 
@@ -775,8 +937,7 @@ export class EngineApp {
         canToggleVehicle:
           !this.boarding.isActive() &&
           (this.mode === LocomotionMode.Driving ||
-            characterState.position.distanceTo(vehicleState.position) <=
-              EngineApp.VEHICLE_INTERACT_RADIUS),
+            characterState.position.distanceTo(vehicleState.position) <= interactRadius),
         pointerLocked: this.input.isPointerLocked(),
         districtName,
         activeChunks: this.chunkStreamer.getActiveChunkCount(),
@@ -793,6 +954,16 @@ export class EngineApp {
         audioMuted: this.spatialAudio.isMuted(),
         audioUnlocked: this.spatialAudio.isUnlocked(),
         showTelemetry: this.showTelemetry,
+        weatherPreset: this.worldScene.getWeatherPreset(),
+        vehicleId: activeVehicleSpec.id,
+        vehicleName: activeVehicleSpec.name,
+        vehicleDrivetrainLabel: activeVehicleSpec.drivetrainLabel,
+        vehicleIntegrity: this.worldScene.getVehicleIntegrity(),
+        availableVehicles: DRIVABLE_VEHICLES.map((v) => ({
+          id: v.id,
+          name: v.name,
+          shortTag: v.shortTag,
+        })),
       });
     }
   }

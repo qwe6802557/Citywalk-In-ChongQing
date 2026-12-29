@@ -1,38 +1,82 @@
 import * as THREE from 'three';
+import type { AssetLoader } from '@/engine/core/AssetLoader';
 
-/** 重庆都市行人穿搭共享色盘（近距骨骼 LOD 与中远距分体实例 LOD 严格共享同一配色表，确保无缝过渡） */
-export const NPC_JACKET_PALETTE: readonly string[] = [
-  '#e2e8f0',
-  '#334155',
-  '#3b6c94',
-  '#9c5a44',
-  '#475c4b',
-  '#c7b299',
-  '#7f2f3c',
-  '#1f2937',
-  '#64748b',
-  '#b48a64',
-  '#3e5c76',
-  '#d6d3d1',
+export type PedestrianGender = 'male' | 'female';
+export type PedestrianWalkStyle = 'primary' | 'relaxed';
+export type PedestrianIdleStyle = 'wait' | 'phone';
+
+/** 重庆现代都市男装外套色盘（沉稳克制的高级灰/藏青/军绿/驼色系，近远景共享） */
+export const NPC_MALE_JACKET_PALETTE: readonly string[] = [
+  '#28303d',
+  '#23374d',
+  '#3f5870',
+  '#455447',
+  '#9e8266',
+  '#4d3e37',
+  '#56616e',
+  '#63353d',
+  '#1f242c',
+  '#b5a896',
 ];
 
+/** 重庆现代都市女装风衣/外套色盘（米白/干枯玫瑰/驼色/雾霾蓝/鼠尾草绿等时尚低饱和色） */
+export const NPC_FEMALE_JACKET_PALETTE: readonly string[] = [
+  '#ddd6cb',
+  '#a66e78',
+  '#b89675',
+  '#6b88a3',
+  '#718275',
+  '#783344',
+  '#96887d',
+  '#252932',
+  '#848096',
+  '#a86550',
+];
+
+/** 现代都市内搭针织/T恤色盘 */
+export const NPC_INNER_SHIRT_PALETTE: readonly string[] = [
+  '#eef0f2',
+  '#ebe4d8',
+  '#b8bec7',
+  '#2f3540',
+  '#ddd3c5',
+];
+
+/** 现代都市牛仔/西裤下装色盘 */
 export const NPC_PANTS_PALETTE: readonly string[] = [
-  '#1e2430',
-  '#2c384b',
-  '#333942',
-  '#4a453f',
-  '#243040',
-  '#181c24',
+  '#222e42',
+  '#232730',
+  '#3a4659',
+  '#4b443c',
+  '#191d24',
+  '#686259',
 ];
 
+/** 现代都市近景自然发色盘 */
 export const NPC_HAIR_PALETTE: readonly string[] = [
-  '#18191e',
-  '#26201c',
-  '#1e2028',
-  '#33261f',
+  '#17181c',
+  '#241c18',
+  '#382820',
+  '#1e1f24',
 ];
 
-/** 中远距分体关节行人合批几何体集合（共 6 批 InstancedMesh，肩/髋关节精确归心至局部原点） */
+/** 远景头模轻量肤色/光感微调色盘（与 Blender 烘焙的肤色/深发顶点色相乘，杜绝漆黑火柴人头） */
+export const NPC_FAR_HEAD_TINT_PALETTE: readonly string[] = [
+  '#ffffff',
+  '#faf4ef',
+  '#f3eae2',
+  '#fcf7f2',
+];
+
+/** 同源低模远景四肢在 Three.js Y-Up 1.72m 基准身高下的精确肩/髋旋转枢纽 */
+export const FAR_ARM_PIVOT = { x: 0.152, y: 1.381, z: -0.035 } as const;
+export const FAR_LEG_PIVOT = { x: 0.087, y: 0.943, z: 0.006 } as const;
+
+export function getJacketPalette(gender: PedestrianGender): readonly string[] {
+  return gender === 'female' ? NPC_FEMALE_JACKET_PALETTE : NPC_MALE_JACKET_PALETTE;
+}
+
+/** 中远距分体关节行人合批几何体集合（同源于 Blender 真实现代人体切分，共 6 批 InstancedMesh） */
 export interface ArticulatedPedestrianGeometries {
   torso: THREE.BufferGeometry;
   head: THREE.BufferGeometry;
@@ -42,101 +86,96 @@ export interface ArticulatedPedestrianGeometries {
   legRight: THREE.BufferGeometry;
 }
 
-function mergeBufferGeos(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
-  let totalVerts = 0;
-  let totalIndices = 0;
-  for (const g of geos) {
-    totalVerts += g.getAttribute('position').count;
-    totalIndices += g.index ? g.index.count : g.getAttribute('position').count;
-  }
+/** 将经 Meshopt 量化的 Int16 网格安全解包为精确米制 Float32 BufferGeometry（烘焙节点缩放与位移并保留顶点色） */
+function bakeQuantizedMeshGeometry(mesh: THREE.Mesh): THREE.BufferGeometry {
+  const src = mesh.geometry;
+  const posAttr = src.getAttribute('position');
+  const normAttr = src.getAttribute('normal');
+  const colAttr = src.getAttribute('color');
+  const count = posAttr.count;
 
-  const positions = new Float32Array(totalVerts * 3);
-  const normals = new Float32Array(totalVerts * 3);
-  const indices = new Uint32Array(totalIndices);
+  const positions = new Float32Array(count * 3);
+  const normals = new Float32Array(count * 3);
+  const v = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  const normalMat = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
 
-  let vOff = 0;
-  let iOff = 0;
-  for (const g of geos) {
-    if (!g.getAttribute('normal')) {
-      g.computeVertexNormals();
+  for (let i = 0; i < count; i += 1) {
+    v.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+    const o = i * 3;
+    positions[o] = v.x;
+    positions[o + 1] = v.y;
+    positions[o + 2] = v.z;
+
+    if (normAttr) {
+      n.fromBufferAttribute(normAttr, i).applyMatrix3(normalMat).normalize();
+      normals[o] = n.x;
+      normals[o + 1] = n.y;
+      normals[o + 2] = n.z;
     }
-    const pos = g.getAttribute('position');
-    const norm = g.getAttribute('normal');
-    for (let i = 0; i < pos.count; i += 1) {
-      const d = (vOff + i) * 3;
-      positions[d] = pos.getX(i);
-      positions[d + 1] = pos.getY(i);
-      positions[d + 2] = pos.getZ(i);
-      normals[d] = norm.getX(i);
-      normals[d + 1] = norm.getY(i);
-      normals[d + 2] = norm.getZ(i);
-    }
-    if (g.index) {
-      for (let i = 0; i < g.index.count; i += 1) {
-        indices[iOff + i] = g.index.getX(i) + vOff;
-      }
-      iOff += g.index.count;
-    } else {
-      for (let i = 0; i < pos.count; i += 1) {
-        indices[iOff + i] = vOff + i;
-      }
-      iOff += pos.count;
-    }
-    vOff += pos.count;
-    g.dispose();
   }
 
   const out = new THREE.BufferGeometry();
   out.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  out.setIndex(new THREE.BufferAttribute(indices, 1));
+  if (normAttr) {
+    out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  } else {
+    out.computeVertexNormals();
+  }
+
+  if (colAttr) {
+    const itemSize = colAttr.itemSize;
+    const colors = new Float32Array(count * itemSize);
+    for (let i = 0; i < count; i += 1) {
+      const o = i * itemSize;
+      colors[o] = colAttr.getX(i);
+      colors[o + 1] = colAttr.getY(i);
+      colors[o + 2] = colAttr.getZ(i);
+      if (itemSize === 4) {
+        colors[o + 3] = colAttr.getW(i);
+      }
+    }
+    out.setAttribute('color', new THREE.BufferAttribute(colors, itemSize));
+  }
+
+  if (src.index) {
+    out.setIndex(src.index.clone());
+  }
   out.computeBoundingSphere();
   return out;
 }
 
-/** 构建圆润都市比例（基准身高 1.72m）的分体关节行人几何体，彻底摒弃僵硬方块感 */
-export function buildArticulatedPedestrianGeometries(): ArticulatedPedestrianGeometries {
-  // 合身外套/卫衣躯干 + 柔和肩线与衣领（中心在足底原点上方 y ∈ [0.80, 1.44]）
-  const chest = new THREE.CapsuleGeometry(0.165, 0.34, 5, 10);
-  chest.scale(1.18, 1.0, 0.72);
-  chest.translate(0, 1.13, 0);
+/** 从 Blender 导出的同源远景低模 GLB 提取 6 组带顶点色的真实人体分体几何体 */
+export async function loadFarHumanPedestrianGeometries(
+  assetLoader: AssetLoader,
+): Promise<ArticulatedPedestrianGeometries> {
+  const gltf = await assetLoader.loadModelGlb('/models/npc_far_parts.glb');
+  gltf.scene.updateMatrixWorld(true);
+  const byName = new Map<string, THREE.BufferGeometry>();
 
-  const collar = new THREE.CylinderGeometry(0.085, 0.11, 0.08, 10);
-  collar.translate(0, 1.43, 0);
-  const torso = mergeBufferGeos([chest, collar]);
+  gltf.scene.traverse((node) => {
+    if (node instanceof THREE.Mesh && node.geometry instanceof THREE.BufferGeometry) {
+      const baseName = node.name.split('.')[0];
+      if (!byName.has(baseName)) {
+        byName.set(baseName, bakeQuantizedMeshGeometry(node));
+      }
+    }
+  });
 
-  // 圆润头部轮廓 + 顶部发冠（整体略向前倾自然仪态，y ∈ [1.47, 1.73]）
-  const cranium = new THREE.SphereGeometry(0.118, 10, 8);
-  cranium.scale(0.92, 1.08, 0.98);
-  cranium.translate(0, 1.59, 0.01);
-
-  const neck = new THREE.CylinderGeometry(0.052, 0.06, 0.09, 8);
-  neck.translate(0, 1.47, 0);
-  const head = mergeBufferGeos([cranium, neck]);
-
-  // 左右手臂几何体（局部原点在肩关节，自然下垂 0.56m）
-  const makeArm = (sideSign: 1 | -1): THREE.BufferGeometry => {
-    const sleeve = new THREE.CapsuleGeometry(0.056, 0.42, 4, 8);
-    sleeve.translate(sideSign * 0.015, -0.26, 0);
-    return sleeve;
-  };
-
-  // 左右腿部几何体（局部原点在髋关节，自然下垂 0.84m，底部含流线鞋廓）
-  const makeLeg = (): THREE.BufferGeometry => {
-    const leg = new THREE.CapsuleGeometry(0.072, 0.64, 4, 8);
-    leg.translate(0, -0.39, 0);
-
-    const shoe = new THREE.BoxGeometry(0.11, 0.085, 0.22);
-    shoe.translate(0, -0.78, 0.045);
-    return mergeBufferGeos([leg, shoe]);
+  const requireGeo = (name: string): THREE.BufferGeometry => {
+    const g = byName.get(name);
+    if (!g) {
+      throw new Error(`远景人体低模资产 npc_far_parts.glb 缺少必需部件: ${name}`);
+    }
+    return g;
   };
 
   return {
-    torso,
-    head,
-    armLeft: makeArm(1),
-    armRight: makeArm(-1),
-    legLeft: makeLeg(),
-    legRight: makeLeg(),
+    torso: requireGeo('Far_Torso'),
+    head: requireGeo('Far_Head'),
+    armLeft: requireGeo('Far_ArmL'),
+    armRight: requireGeo('Far_ArmR'),
+    legLeft: requireGeo('Far_LegL'),
+    legRight: requireGeo('Far_LegR'),
   };
 }

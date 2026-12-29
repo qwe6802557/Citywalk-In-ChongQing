@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { LocomotionMode } from '@chongqing/protocol';
+import type { DrivableVehicleId } from '@/engine/entities/vehicle/VehicleCatalog';
 import type { HudSnapshot } from '@/game/types';
 import DistrictBanner from '@/ui/DistrictBanner.vue';
 import MinimapRadar from '@/ui/MinimapRadar.vue';
@@ -15,6 +16,9 @@ const emit = defineEmits<{
   toggleHeadlights: [];
   toggleAudioMuted: [];
   toggleTelemetry: [];
+  toggleWeather: [];
+  selectVehicle: [vehicleId: DrivableVehicleId];
+  repairVehicle: [];
   toggleMenu: [];
   closeMenu: [];
   cycleTransit: [];
@@ -28,12 +32,26 @@ const emit = defineEmits<{
 
 const centerInteractHint = computed(() => {
   if (props.snapshot.mode === LocomotionMode.Transit) {
-    return `${props.snapshot.transitRideLabel} · [T] 换乘 · [F] 下车`;
+    return `${props.snapshot.transitRideLabel} · [T] 换乘 · [F] 返回`;
   }
   if (props.snapshot.mode === LocomotionMode.OnFoot && props.snapshot.canToggleVehicle) {
-    return '[F] 驾驶山城超跑座驾';
+    return `[F] 驾驶${props.snapshot.vehicleName} · [G] 换车`;
   }
   return '';
+});
+
+const showDamageStrip = computed(
+  () => props.snapshot.vehicleIntegrity < 100 && props.snapshot.mode !== LocomotionMode.Transit,
+);
+
+const integrityBarColor = computed(() => {
+  if (props.snapshot.vehicleIntegrity >= 60) {
+    return '#10b981';
+  }
+  if (props.snapshot.vehicleIntegrity >= 30) {
+    return '#f59e0b';
+  }
+  return '#ef4444';
 });
 
 const showSpeedometer = computed(
@@ -92,8 +110,30 @@ const showSpeedometer = computed(
         点击画面自由环视 · 按 <kbd>Tab</kbd> 打开地标巡礼与昼夜控制
       </div>
 
-      <div class="speed-cluster" :class="{ 'is-hidden': !showSpeedometer }">
+      <div class="speed-cluster" :class="{ 'is-hidden': !showSpeedometer && !showDamageStrip }">
+        <div v-if="showDamageStrip" class="integrity-strip">
+          <span class="integrity-label">车体 {{ snapshot.vehicleIntegrity }}% · [K] 修复</span>
+          <div class="integrity-track">
+            <div
+              class="integrity-fill"
+              :style="{
+                width: `${snapshot.vehicleIntegrity}%`,
+                backgroundColor: integrityBarColor,
+              }"
+            />
+          </div>
+        </div>
+
         <div class="vehicle-indicators">
+          <span
+            v-if="snapshot.weatherPreset === 'rain'"
+            class="indicator-tag is-rain"
+            title="山城细雨中 [R]"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M12 3.5l4.8 6.8a5.8 5.8 0 1 1-9.6 0L12 3.5z" stroke-linejoin="round" />
+            </svg>
+          </span>
           <span
             v-if="snapshot.mode === LocomotionMode.Driving"
             class="exit-vehicle-tag"
@@ -110,8 +150,10 @@ const showSpeedometer = computed(
               <path d="M13 6c3.5 0 6 2.5 6 6s-2.5 6-6 6h-2V6h2zM3 9h5M3 12h5M3 15h5" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </span>
-          <span v-if="snapshot.mode === LocomotionMode.Driving" class="drive-tag">4WD</span>
-          <span v-else-if="snapshot.mode === LocomotionMode.Transit" class="drive-tag is-rail">RAIL</span>
+          <span v-if="snapshot.mode === LocomotionMode.Driving" class="drive-tag">
+            {{ snapshot.vehicleDrivetrainLabel }}
+          </span>
+          <span v-else-if="snapshot.mode === LocomotionMode.Transit" class="drive-tag is-rail">VIEW</span>
         </div>
 
         <div class="speed-readout">
@@ -129,6 +171,9 @@ const showSpeedometer = computed(
         @toggle-lighting="emit('toggleLighting')"
         @toggle-headlights="emit('toggleHeadlights')"
         @toggle-audio-muted="emit('toggleAudioMuted')"
+        @toggle-weather="emit('toggleWeather')"
+        @select-vehicle="(id) => emit('selectVehicle', id)"
+        @repair-vehicle="emit('repairVehicle')"
         @cycle-transit="emit('cycleTransit')"
         @toggle-radar-zoom="emit('toggleRadarZoom')"
         @toggle-telemetry="emit('toggleTelemetry')"
@@ -301,6 +346,40 @@ const showSpeedometer = computed(
 .indicator-tag.is-lit {
   color: var(--cq-accent-amber);
   filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.55));
+}
+
+.indicator-tag.is-rain {
+  color: #7dd3fc;
+}
+
+.integrity-strip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  width: 100%;
+  margin-bottom: 2px;
+}
+
+.integrity-label {
+  font-family: var(--cq-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: rgba(241, 245, 249, 0.85);
+}
+
+.integrity-track {
+  width: 122px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.26);
+  overflow: hidden;
+}
+
+.integrity-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 160ms ease, background-color 180ms ease;
 }
 
 .drive-tag {

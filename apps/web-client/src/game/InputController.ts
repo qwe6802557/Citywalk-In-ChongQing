@@ -13,6 +13,9 @@ export class InputController {
   private menuToggleQueued = false;
   private audioMuteToggleQueued = false;
   private telemetryToggleQueued = false;
+  private weatherToggleQueued = false;
+  private vehicleCycleQueued = false;
+  private vehicleRepairQueued = false;
   private landmarkIndexQueued = -1;
   private pointerLocked = false;
   private menuOpen = false;
@@ -70,9 +73,18 @@ export class InputController {
       if (event.code === 'KeyP' && !event.repeat) {
         this.telemetryToggleQueued = true;
       }
+      if (event.code === 'KeyR' && !event.repeat) {
+        this.weatherToggleQueued = true;
+      }
+      if (event.code === 'KeyG' && !event.repeat) {
+        this.vehicleCycleQueued = true;
+      }
+      if (event.code === 'KeyK' && !event.repeat) {
+        this.vehicleRepairQueued = true;
+      }
       if (!event.repeat && event.code.startsWith('Digit')) {
         const idx = Number(event.code.slice(5)) - 1;
-        if (idx >= 0 && idx <= 4) {
+        if (idx >= 0 && idx <= 5) {
           this.landmarkIndexQueued = idx;
         }
       }
@@ -186,7 +198,28 @@ export class InputController {
     return triggered;
   }
 
-  /** 消费一次性数字键 1–5 地标巡礼瞬移请求 */
+  /** 消费一次性 R 键山城动态细雨天气切换请求 */
+  public consumeWeatherToggle(): boolean {
+    const triggered = this.weatherToggleQueued;
+    this.weatherToggleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 G 键车库多车种循环切换请求 */
+  public consumeVehicleCycle(): boolean {
+    const triggered = this.vehicleCycleQueued;
+    this.vehicleCycleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 K 键载具一键修复请求 */
+  public consumeVehicleRepair(): boolean {
+    const triggered = this.vehicleRepairQueued;
+    this.vehicleRepairQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性数字键 1–6 地标巡礼瞬移请求 */
   public consumeLandmarkJumpIndex(): number {
     const idx = this.landmarkIndexQueued;
     this.landmarkIndexQueued = -1;

@@ -3,6 +3,7 @@ import type {
   RadarBuildingFootprint,
   RadarRoadSegment,
 } from '@/engine/minimap/RadarTypes';
+import { getRoadHalfWidth } from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 
 /** 交叉口正交相位轴组：A 为主干轴，B 为相交次轴 */
@@ -178,16 +179,7 @@ function isInsideAnyRoadway(
     if (rd.tier === 3 || rd.pts.length < 2) {
       continue;
     }
-    const hw =
-      (rd.bridge
-        ? rd.tier === 0
-          ? 5.5
-          : 4.2
-        : rd.tier === 0
-          ? 5.8
-          : rd.tier === 1
-            ? 4.4
-            : 3.2) + extraPad;
+    const hw = getRoadHalfWidth(rd) + extraPad;
     const hwSq = hw * hw;
     for (let i = 0; i < rd.pts.length - 1; i += 1) {
       const a = rd.pts[i];

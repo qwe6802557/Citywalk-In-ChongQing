@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import { getRoadHalfWidth } from '@/engine/world/props/RoadRetainingWallBuilder';
 
 interface RibbonAccumulator {
   positions: number[];
@@ -36,6 +37,8 @@ export class RoadMarkingsBuilder {
       const isQiansimen = seg.bridge && seg.name.includes('千厮门');
       const isMajor = seg.tier === 0;
       const isSecondary = seg.tier === 1;
+      const halfW = getRoadHalfWidth(seg);
+      const isNarrowOneway = Boolean(seg.oneway && (seg.bridge || halfW <= 4.3));
       let distAcc = 0;
 
       for (let i = 0; i < seg.pts.length - 1; i += 1) {
@@ -66,24 +69,34 @@ export class RoadMarkingsBuilder {
         rightVec.normalize();
 
         if (isQiansimen) {
-          // 千厮门单向双幅公轨桥面：每幅居中白色车道虚线 + 左侧内缘单黄线 + 右侧外缘白边线（杜绝双套双黄实线拼接）
-          this.appendQuad(yellowAcc, p0, p1, rightVec, -4.15, 0.11);
-          this.appendQuad(whiteAcc, p0, p1, rightVec, 4.45, 0.11);
+          // 千厮门单向双幅公轨桥面：按实际桥宽内收绘制左侧单黄边线、居中白虚线与右侧白边线
+          const edgeOff = Math.max(2.6, halfW - 0.82);
+          this.appendQuad(yellowAcc, p0, p1, rightVec, -edgeOff, 0.11);
+          this.appendQuad(whiteAcc, p0, p1, rightVec, edgeOff, 0.11);
           this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, 0, 0.11, 4.4, 5.6, distAcc);
+        } else if (isNarrowOneway && (isMajor || isSecondary)) {
+          // 单向双幅高架与单向匝道严禁绘制双向双黄线，严格按真实半宽内收双侧白边线与居中白虚线
+          const edgeOff = Math.max(1.65, halfW - 0.68);
+          this.appendQuad(whiteAcc, p0, p1, rightVec, -edgeOff, 0.1);
+          this.appendQuad(whiteAcc, p0, p1, rightVec, edgeOff, 0.1);
+          if (halfW >= 2.65) {
+            this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, 0, 0.1, 3.8, 5.0, distAcc);
+          }
         } else if (isMajor) {
-          // 主干道与宽体跨江大桥：双黄中线 + 车道虚线 + 内收安全白边线
+          // 双向主干道：双黄中线 + 车道虚线 + 内收安全白边线
           this.appendQuad(yellowAcc, p0, p1, rightVec, -0.14, 0.09);
           this.appendQuad(yellowAcc, p0, p1, rightVec, 0.14, 0.09);
 
-          const edgeOff = seg.bridge ? 4.65 : 4.25;
+          const edgeOff = Math.min(seg.bridge ? 4.65 : 4.25, Math.max(2.6, halfW - 0.78));
+          const laneOff = Math.min(2.15, edgeOff * 0.5);
           this.appendQuad(whiteAcc, p0, p1, rightVec, -edgeOff, 0.11);
           this.appendQuad(whiteAcc, p0, p1, rightVec, edgeOff, 0.11);
 
-          this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, -2.15, 0.11, 4.2, 5.4, distAcc);
-          this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, 2.15, 0.11, 4.2, 5.4, distAcc);
+          this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, -laneOff, 0.11, 4.2, 5.4, distAcc);
+          this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, laneOff, 0.11, 4.2, 5.4, distAcc);
         } else if (isSecondary) {
-          // 次干道与立交窄匝道：居中白虚线 + 贴合窄桥面宽度的双侧白边线（杜绝悬出匝道护栏）
-          const edgeOff = seg.bridge ? 2.85 : 3.2;
+          // 双向次干道与宽匝道：居中白虚线 + 贴合真实宽度的双侧白边线（杜绝悬出护栏）
+          const edgeOff = Math.min(seg.bridge ? 2.85 : 3.2, Math.max(1.8, halfW - 0.7));
           this.appendQuad(whiteAcc, p0, p1, rightVec, -edgeOff, 0.1);
           this.appendQuad(whiteAcc, p0, p1, rightVec, edgeOff, 0.1);
           this.appendDashedLine(whiteAcc, p0, segDir, segLen, rightVec, 0, 0.11, 3.6, 4.8, distAcc);

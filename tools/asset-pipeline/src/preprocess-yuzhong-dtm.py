@@ -397,7 +397,9 @@ def main() -> None:
         "steps": 3.2,
     }
     roads_out = []
+    road_meta: list[dict] = []
     monorails_out = []
+    water_rel_z = WATER_SURFACE_ELEV - ELEVATION_DATUM
 
     for wid, w in ways.items():
         tags = w.get("tags", {})
@@ -409,15 +411,20 @@ def main() -> None:
         if hw not in road_widths and rw != "monorail":
             continue
 
-        raw_pts = [nodes[nid] for nid in w.get("nodes", []) if nid in nodes]
-        clipped = [
-            pt for pt in raw_pts
+        raw_pairs = [(nid, nodes[nid]) for nid in w.get("nodes", []) if nid in nodes]
+        clipped_pairs = [
+            (nid, pt) for nid, pt in raw_pairs
             if abs(pt[0]) <= HALF_EXTENT - 4.0 and abs(pt[1]) <= HALF_EXTENT - 4.0
         ]
-        if len(clipped) < 2:
+        if len(clipped_pairs) < 2:
             continue
 
+        clipped = [pt for _, pt in clipped_pairs]
+        start_nid = clipped_pairs[0][0]
+        end_nid = clipped_pairs[-1][0]
+
         is_bridge = tags.get("bridge") in ("yes", "viaduct")
+        is_oneway = str(tags.get("oneway", "")).lower() in ("yes", "1", "-1")
         name = tags.get("name", "")
         layer = max(0, int(str(tags.get("layer", "0")).split(";")[0].strip() or "0"))
 
@@ -431,6 +438,18 @@ def main() -> None:
             for s in range(1, n_sub + 1):
                 t = s / n_sub
                 subdivided.append((ax + (bx - ax) * t, ay + (by - ay) * t))
+
+        # 依据真实单向分幅车道数收束桥面宽度，彻底杜绝并行双幅高架横向重叠穿模
+        width_m = road_widths[hw] if hw in road_widths else 6.0
+        if is_bridge and is_oneway and hw != "steps":
+            if "千厮门" in name or "东水门" in name:
+                width_m = 8.4
+            elif hw in ("motorway", "trunk", "primary"):
+                width_m = 6.4
+            elif hw == "secondary":
+                width_m = 5.6
+            elif hw and hw.endswith("_link"):
+                width_m = 5.6
 
         pts_3d: list[list[float]] = []
         if is_bridge and "千厮门" in name:
@@ -459,8 +478,48 @@ def main() -> None:
                 ground_z = sample_dtm_grid(dtm, px, py)
                 z_val = max(ground_z + 0.45, z_start * (1.0 - t) + z_end * t + arch)
                 pts_3d.append([round(px, 2), round(py, 2), round(z_val, 2)])
+        elif is_bridge and hw != "steps":
+            # 普通层高架与滨江引桥剔除江岸河床下切坑洞，按干地包络与平滑纵坡生成桥面高程
+            offset_z = 0.48 + max(1, layer) * 4.5
+            raw_g = [sample_dtm_grid(dtm, px, py) for px, py in subdivided]
+            dry_floor = water_rel_z + 6.5
+            dry_indices = [idx for idx, g in enumerate(raw_g) if g >= dry_floor]
+            cleaned_g = raw_g[:]
+            if dry_indices:
+                for idx in range(len(cleaned_g)):
+                    if cleaned_g[idx] < dry_floor:
+                        left_i = max((d for d in dry_indices if d <= idx), default=dry_indices[0])
+                        right_i = min((d for d in dry_indices if d >= idx), default=dry_indices[-1])
+                        if left_i == right_i:
+                            cleaned_g[idx] = raw_g[left_i]
+                        else:
+                            frac = (idx - left_i) / (right_i - left_i)
+                            cleaned_g[idx] = raw_g[left_i] * (1.0 - frac) + raw_g[right_i] * frac
+            else:
+                cleaned_g = [max(g, water_rel_z + 8.0) for g in raw_g]
+
+            zs = [g + offset_z for g in cleaned_g]
+            # 填平跨度内局部 V 字洼坑并做 8 轮纵向拉普拉斯光顺，消除高架过山车式陡降
+            n_z = len(zs)
+            for _ in range(3):
+                for i in range(1, n_z - 1):
+                    for span in (1, 2, 3):
+                        li = max(0, i - span)
+                        ri = min(n_z - 1, i + span)
+                        if ri > li:
+                            chord = zs[li] + (zs[ri] - zs[li]) * ((i - li) / (ri - li))
+                            if chord - zs[i] > 0.55:
+                                zs[i] = chord
+            for _ in range(8):
+                nxt_z = zs[:]
+                for i in range(1, n_z - 1):
+                    nxt_z[i] = max(raw_g[i] + 0.65, 0.25 * zs[i - 1] + 0.5 * zs[i] + 0.25 * zs[i + 1])
+                zs = nxt_z
+
+            for (px, py), zv in zip(subdivided, zs):
+                pts_3d.append([round(px, 2), round(py, 2), round(zv, 2)])
         else:
-            offset_z = 7.5 if rw == "monorail" else (0.48 + layer * 4.5 if is_bridge else 0.55)
+            offset_z = 7.5 if rw == "monorail" else 0.55
             for px, py in subdivided:
                 z_val = sample_dtm_grid(dtm, px, py) + offset_z
                 pts_3d.append([round(px, 2), round(py, 2), round(z_val, 2)])
@@ -473,9 +532,250 @@ def main() -> None:
                 "name": name,
                 "kind": hw,
                 "bridge": is_bridge,
-                "width": road_widths[hw],
+                "oneway": is_oneway,
+                "width": round(width_m, 2),
                 "points": pts_3d,
             })
+            road_meta.append({
+                "layer": layer,
+                "start_nid": start_nid,
+                "end_nid": end_nid,
+            })
+
+    def seg_dir_2d(pts_list: list[list[float]], idx: int) -> tuple[float, float]:
+        i0 = max(0, idx - 1)
+        i1 = min(len(pts_list) - 1, idx + 1)
+        dx = pts_list[i1][0] - pts_list[i0][0]
+        dy = pts_list[i1][1] - pts_list[i0][1]
+        l = math.hypot(dx, dy) or 1.0
+        return dx / l, dy / l
+
+    def nearest_point_on_road(px: float, py: float, target_pts: list[list[float]]) -> tuple[float, float, tuple[float, float]]:
+        best_d = 1e9
+        best_z = target_pts[0][2]
+        best_dir = (1.0, 0.0)
+        for k in range(len(target_pts) - 1):
+            a = target_pts[k]
+            b = target_pts[k + 1]
+            vx, vy = b[0] - a[0], b[1] - a[1]
+            lsq = vx * vx + vy * vy
+            t = 0.0 if lsq <= 1e-8 else max(0.0, min(1.0, ((px - a[0]) * vx + (py - a[1]) * vy) / lsq))
+            qx, qy = a[0] + vx * t, a[1] + vy * t
+            d = math.hypot(px - qx, py - qy)
+            if d < best_d:
+                best_d = d
+                best_z = a[2] + (b[2] - a[2]) * t
+                l = math.sqrt(lsq) or 1.0
+                best_dir = (vx / l, vy / l)
+        return best_d, best_z, best_dir
+
+    # 对齐全城同层并行双幅高架（如嘉陵江滨江路、朝天门隧道、东水门大桥）至统一平齐标高，杜绝高差错位互插
+    bridge_indices = [
+        idx for idx, rd in enumerate(roads_out)
+        if rd["bridge"] and rd["kind"] != "steps" and "千厮门" not in rd["name"] and len(rd["points"]) >= 2
+    ]
+    for _ in range(2):
+        target_z_acc: dict[int, list[float]] = {
+            idx: [p[2] for p in roads_out[idx]["points"]] for idx in bridge_indices
+        }
+        for ai in range(len(bridge_indices)):
+            idx_a = bridge_indices[ai]
+            rd_a = roads_out[idx_a]
+            lay_a = road_meta[idx_a]["layer"]
+            for bi in range(ai + 1, len(bridge_indices)):
+                idx_b = bridge_indices[bi]
+                rd_b = roads_out[idx_b]
+                lay_b = road_meta[idx_b]["layer"]
+                if lay_a != lay_b:
+                    continue
+                same_corridor = (rd_a["name"] != "" and rd_a["name"] == rd_b["name"])
+                if not same_corridor and not (rd_a["oneway"] and rd_b["oneway"]):
+                    continue
+                matched_a: list[tuple[int, float]] = []
+                matched_b: list[tuple[int, float]] = []
+                for pi, p in enumerate(rd_a["points"]):
+                    d, zb, dvec = nearest_point_on_road(p[0], p[1], rd_b["points"])
+                    if d <= 12.5:
+                        da = seg_dir_2d(rd_a["points"], pi)
+                        if abs(da[0] * dvec[0] + da[1] * dvec[1]) >= 0.72:
+                            matched_a.append((pi, max(p[2], zb)))
+                for pi, p in enumerate(rd_b["points"]):
+                    d, za, dvec = nearest_point_on_road(p[0], p[1], rd_a["points"])
+                    if d <= 12.5:
+                        db = seg_dir_2d(rd_b["points"], pi)
+                        if abs(db[0] * dvec[0] + db[1] * dvec[1]) >= 0.72:
+                            matched_b.append((pi, max(p[2], za)))
+                if len(matched_a) >= 2 and len(matched_b) >= 2:
+                    for pi, z_hi in matched_a:
+                        target_z_acc[idx_a][pi] = max(target_z_acc[idx_a][pi], z_hi)
+                    for pi, z_hi in matched_b:
+                        target_z_acc[idx_b][pi] = max(target_z_acc[idx_b][pi], z_hi)
+
+        for idx in bridge_indices:
+            zs = target_z_acc[idx]
+            n_z = len(zs)
+            for _ in range(6):
+                nxt = zs[:]
+                for i in range(1, n_z - 1):
+                    nxt[i] = 0.25 * zs[i - 1] + 0.5 * zs[i] + 0.25 * zs[i + 1]
+                zs = nxt
+            for i, zv in enumerate(zs):
+                roads_out[idx]["points"][i][2] = round(zv, 2)
+
+    # 连续衔接共享 OSM 端点的同层高架段与立交匝道（消除匝道端点悬空与高架接口台阶断层）
+    node_endpoints: dict[int, list[tuple[int, int]]] = {}
+    for idx, meta in enumerate(road_meta):
+        if roads_out[idx]["kind"] == "steps":
+            continue
+        node_endpoints.setdefault(meta["start_nid"], []).append((idx, 0))
+        node_endpoints.setdefault(meta["end_nid"], []).append((idx, len(roads_out[idx]["points"]) - 1))
+
+    for nid, refs in node_endpoints.items():
+        if len(refs) < 2:
+            continue
+        bridge_refs = [r for r in refs if roads_out[r[0]]["bridge"] and not roads_out[r[0]]["kind"].endswith("_link")]
+        if len(bridge_refs) >= 2:
+            # 同一路径连续高架首尾相接（且同层或相邻层）平滑统一接口高程
+            z_vals = [roads_out[r[0]]["points"][r[1]][2] for r in bridge_refs]
+            if max(z_vals) - min(z_vals) <= 9.0:
+                z_join = round(sum(z_vals) / len(z_vals), 2)
+                for r_idx, p_idx in bridge_refs:
+                    pts = roads_out[r_idx]["points"]
+                    delta = z_join - pts[p_idx][2]
+                    n_p = len(pts)
+                    blend_span = min(4, n_p - 1)
+                    for k in range(blend_span + 1):
+                        ti = p_idx + k if p_idx == 0 else p_idx - k
+                        if 0 <= ti < n_p:
+                            w_fade = 1.0 - (k / max(1, blend_span + 1))
+                            pts[ti][2] = round(pts[ti][2] + delta * w_fade, 2)
+        elif len(bridge_refs) == 1:
+            # 同名引桥接入地面道路的共享节点平滑落地衔接，消除 3~4m 断崖台阶
+            b_idx, b_pi = bridge_refs[0]
+            b_name = roads_out[b_idx]["name"]
+            if b_name:
+                surf_ref = next(
+                    (
+                        r for r in refs
+                        if r[0] != b_idx and not roads_out[r[0]]["bridge"] and roads_out[r[0]]["name"] == b_name
+                    ),
+                    None,
+                )
+                if surf_ref is not None:
+                    s_idx, s_pi = surf_ref
+                    z_surf = roads_out[s_idx]["points"][s_pi][2]
+                    pts = roads_out[b_idx]["points"]
+                    delta = z_surf - pts[b_pi][2]
+                    if abs(delta) <= 7.5:
+                        n_p = len(pts)
+                        blend_span = min(4, n_p - 1)
+                        for k in range(blend_span + 1):
+                            ti = b_pi + k if b_pi == 0 else b_pi - k
+                            if 0 <= ti < n_p:
+                                w_fade = 1.0 - (k / max(1, blend_span + 1))
+                                pts[ti][2] = round(pts[ti][2] + delta * w_fade, 2)
+
+    for idx, rd in enumerate(roads_out):
+        if not (rd["bridge"] and rd["kind"].endswith("_link")):
+            continue
+        pts = rd["points"]
+        if len(pts) < 2:
+            continue
+        meta = road_meta[idx]
+        z0 = pts[0][2]
+        z1 = pts[-1][2]
+        anchor0 = False
+        anchor1 = False
+        for o_idx, o_pi in node_endpoints.get(meta["start_nid"], []):
+            if o_idx != idx and not roads_out[o_idx]["kind"].endswith("_link"):
+                z0 = roads_out[o_idx]["points"][o_pi][2]
+                anchor0 = True
+                break
+        for o_idx, o_pi in node_endpoints.get(meta["end_nid"], []):
+            if o_idx != idx and not roads_out[o_idx]["kind"].endswith("_link"):
+                z1 = roads_out[o_idx]["points"][o_pi][2]
+                anchor1 = True
+                break
+        # 若匝道端点未在 OSM 共享节点，吸附到 6m 内最近的目标主路高程避免端头悬空
+        if not anchor0:
+            for o_idx, o_rd in enumerate(roads_out):
+                if o_idx == idx or o_rd["kind"] == "steps" or o_rd["kind"].endswith("_link"):
+                    continue
+                d, oz, _ = nearest_point_on_road(pts[0][0], pts[0][1], o_rd["points"])
+                if d <= 6.5 and abs(oz - z0) <= 14.0:
+                    z0 = oz
+                    anchor0 = True
+                    break
+        if not anchor1:
+            for o_idx, o_rd in enumerate(roads_out):
+                if o_idx == idx or o_rd["kind"] == "steps" or o_rd["kind"].endswith("_link"):
+                    continue
+                d, oz, _ = nearest_point_on_road(pts[-1][0], pts[-1][1], o_rd["points"])
+                if d <= 6.5 and abs(oz - z1) <= 14.0:
+                    z1 = oz
+                    anchor1 = True
+                    break
+        if anchor0 or anchor1:
+            tot_len = sum(
+                math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+                for k in range(len(pts) - 1)
+            )
+            acc = 0.0
+            for k in range(len(pts)):
+                if k > 0:
+                    acc += math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1])
+                frac = acc / max(1.0, tot_len)
+                gz = sample_dtm_grid(dtm, pts[k][0], pts[k][1])
+                pts[k][2] = round(max(gz + 0.55, z0 * (1.0 - frac) + z1 * frac), 2)
+
+    # 保障上下叠层步行天桥净空 >= 5.2m 且桥面平顺，避免人行桥面压入下层步道或出现 V 形深坑
+    for idx, rd in enumerate(roads_out):
+        if rd["bridge"] and rd["kind"] == "pedestrian":
+            pts = rd["points"]
+            for p in pts:
+                for o_idx, o_rd in enumerate(roads_out):
+                    if o_idx == idx or o_rd["bridge"] or o_rd["kind"] == "steps":
+                        continue
+                    d, oz, _ = nearest_point_on_road(p[0], p[1], o_rd["points"])
+                    if d < 4.0 and -4.0 < (p[2] - oz) < 5.2:
+                        p[2] = round(oz + 5.2, 2)
+            z_max_ped = max(p[2] for p in pts)
+            z_min_ped = min(p[2] for p in pts)
+            if z_max_ped - z_min_ped > 2.0 and len(pts) >= 3:
+                for i in range(1, len(pts) - 1):
+                    frac = i / (len(pts) - 1)
+                    chord = pts[0][2] * (1.0 - frac) + pts[-1][2] * frac
+                    pts[i][2] = round(max(pts[i][2], chord), 2)
+
+    # 全城并行道路/高架动态防重叠宽度限幅（严格保证相邻同层双幅桥面与并行路之间零横向互穿）
+    non_step_indices = [idx for idx, rd in enumerate(roads_out) if rd["kind"] != "steps" and len(rd["points"]) >= 2]
+    for ai in range(len(non_step_indices)):
+        idx_a = non_step_indices[ai]
+        rd_a = roads_out[idx_a]
+        for bi in range(ai + 1, len(non_step_indices)):
+            idx_b = non_step_indices[bi]
+            rd_b = roads_out[idx_b]
+            if not rd_a["bridge"] and not rd_b["bridge"]:
+                continue
+            min_d = 1e9
+            parallel_hits = 0
+            for pi, p in enumerate(rd_a["points"]):
+                d, zb, dvec = nearest_point_on_road(p[0], p[1], rd_b["points"])
+                if d < 0.5 * (rd_a["width"] + rd_b["width"]) and abs(p[2] - zb) < 4.6:
+                    da = seg_dir_2d(rd_a["points"], pi)
+                    if abs(da[0] * dvec[0] + da[1] * dvec[1]) >= 0.72:
+                        parallel_hits += 1
+                        if d < min_d:
+                            min_d = d
+            if parallel_hits >= 2 and min_d > 2.2:
+                max_sum_half = min_d - 0.25
+                cur_sum_half = 0.5 * (rd_a["width"] + rd_b["width"])
+                if cur_sum_half > max_sum_half:
+                    scale = max_sum_half / cur_sum_half
+                    min_a = 3.4 if rd_a["kind"] == "pedestrian" else 4.4
+                    min_b = 3.4 if rd_b["kind"] == "pedestrian" else 4.4
+                    rd_a["width"] = round(max(min_a, rd_a["width"] * scale), 2)
+                    rd_b["width"] = round(max(min_b, rd_b["width"] * scale), 2)
 
     # 由 Blender 精细化地标雕刻模块接管的 OSM 建筑 ID（从通用粗模合批中剔除，杜绝面片重叠）
     hero_building_ids = {
@@ -497,11 +797,18 @@ def main() -> None:
         809713509,   # 嘉陵江畔轻轨穿楼 15 层商住大楼精雕接管位
     }
 
+    # OSM 误标为 building 的开放广场/下穿交通枢纽（避免被挤出为实心楼块压穿滨江主干道）
+    excluded_non_building_ids = {
+        230583762,   # 朝天门广场开放台地（与长江滨江路、朝千路立体叠合）
+    }
+
     hero_footprints: dict[int, dict] = {}
 
     # 提取并分类真实建筑轮廓（基底自动向下延伸 5m 嵌入山体斜坡防止悬空）
     buildings_out = []
     for wid, w in ways.items():
+        if wid in excluded_non_building_ids:
+            continue
         tags = w.get("tags", {})
         if not tags.get("building"):
             continue
@@ -781,6 +1088,8 @@ def main() -> None:
                 "name": rd["name"],
                 "tier": tier_map.get(rd["kind"], 2),
                 "bridge": bool(rd["bridge"]),
+                "oneway": bool(rd.get("oneway", False)),
+                "width": round(float(rd["width"]), 1),
                 "avgY": avg_y,
                 "pts": pts_three,
             })

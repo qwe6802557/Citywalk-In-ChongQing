@@ -315,6 +315,10 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
     return this.intersections.length;
   }
 
+  public getPolePlacements(): readonly SignalPolePlacement[] {
+    return this.poles;
+  }
+
   public dispose(): void {
     for (const item of this.disposables) {
       item.dispose();

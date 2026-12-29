@@ -147,6 +147,7 @@ export class BoardingController {
     vehPos: THREE.Vector3,
     vehQuat: THREE.Quaternion,
     vehYaw: number,
+    exitSideOffsetMeters: number,
     callbacks: BoardingCallbacks,
   ): BoardingFrameOutput {
     const out = this.output;
@@ -165,9 +166,10 @@ export class BoardingController {
     }
 
     const sideSign: 1 | -1 = this.side === 'L' ? 1 : -1;
-    this.localEntryPos.set(sideSign * 1.56, 0.14, -0.06);
-    this.localSeatPos.set(sideSign * 0.36, 0.12, -0.14);
-    this.localExitPos.set(sideSign * 2.15, 0.22, -0.08);
+    const entrySide = Math.max(1.52, exitSideOffsetMeters - 0.55);
+    this.localEntryPos.set(sideSign * entrySide, 0.28, -0.06);
+    this.localSeatPos.set(sideSign * 0.36, 0.24, -0.14);
+    this.localExitPos.set(sideSign * exitSideOffsetMeters, 0.36, -0.08);
 
     this.worldEntryPos.copy(this.localEntryPos).applyQuaternion(vehQuat).add(vehPos);
     this.worldSeatPos.copy(this.localSeatPos).applyQuaternion(vehQuat).add(vehPos);

@@ -13,6 +13,8 @@ export interface RadarRoadSegment {
   name: string;
   tier: RadarRoadTier;
   bridge: boolean;
+  oneway?: boolean;
+  width?: number;
   avgY: number;
   pts: Array<[number, number, number]>;
 }

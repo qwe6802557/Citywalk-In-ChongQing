@@ -126,6 +126,14 @@ export class SpatialAudioEngine {
     this.doorSynth?.trigger(action, worldPos);
   }
 
+  /** 触发一次空间定位的载具碰撞金属冲击与碎裂声 */
+  public triggerVehicleImpact(intensity: number, worldPos: THREE.Vector3): void {
+    if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {
+      return;
+    }
+    this.vehicleSynth?.triggerCollisionImpact(intensity, worldPos);
+  }
+
   /** 每帧同步相机三维听觉姿态并驱动载具、轨道列车与两江环境声景 */
   public update(payload: SpatialAudioFramePayload): void {
     if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {

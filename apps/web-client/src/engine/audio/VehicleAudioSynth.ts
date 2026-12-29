@@ -10,6 +10,8 @@ export interface VehicleAudioFrame {
   isBraking: boolean;
   isHandbraking: boolean;
   occupied: boolean;
+  /** 不同车种的发动机声学基频倍率（超跑 1.0 / 越野 0.76 / 公交柴油 0.54） */
+  enginePitchScale?: number;
 }
 
 const GEAR_THRESHOLDS_KMH = [32, 58, 86, 118, 154, 220];
@@ -46,6 +48,8 @@ export function computeVehicleEngineRpm(speedKmh: number, throttleInput: number)
  */
 export class VehicleAudioSynth {
   private readonly ctx: AudioContext;
+  private readonly destination: AudioNode;
+  private readonly noiseBuffer: AudioBuffer;
   private readonly panner: PannerNode;
   private readonly busGain: GainNode;
 
@@ -68,6 +72,8 @@ export class VehicleAudioSynth {
 
   constructor(ctx: AudioContext, destination: AudioNode, noiseBuffer: AudioBuffer) {
     this.ctx = ctx;
+    this.destination = destination;
+    this.noiseBuffer = noiseBuffer;
 
     this.panner = ctx.createPanner();
     this.panner.panningModel = 'HRTF';
@@ -174,8 +180,9 @@ export class VehicleAudioSynth {
     const lerpRate = 1 - Math.exp(-9.5 * Math.max(0.001, dt));
     this.smoothedRpm += (targetRpm - this.smoothedRpm) * lerpRate;
 
-    // 6 缸跑车点火基频映射（RPM / 20）
-    const baseHz = Math.max(36, this.smoothedRpm / 16.5);
+    // 依据车种声学基频倍率映射发动机音色（超跑高转咆哮 / 公交低沉柴油轰鸣）
+    const pitchScale = frame.enginePitchScale ?? 1.0;
+    const baseHz = Math.max(24, (this.smoothedRpm / 16.5) * pitchScale);
     this.oscPrimary.frequency.setTargetAtTime(baseHz, now, smooth);
     this.oscSub.frequency.setTargetAtTime(baseHz * 0.5, now, smooth);
     this.oscHarmonic.frequency.setTargetAtTime(baseHz * 1.498, now, smooth);
@@ -217,6 +224,61 @@ export class VehicleAudioSynth {
     this.tireBandLow.frequency.setTargetAtTime(1060 + speedFactor * 260, now, 0.06);
     this.tireBandHigh.frequency.setTargetAtTime(2180 + speedFactor * 420, now, 0.06);
     this.tireGain.gain.setTargetAtTime(Math.max(0.0001, skidIntensity), now, 0.045);
+  }
+
+  /** 触发一次空间定位的载具碰撞金属闷响与碎玻璃高频冲击声 */
+  public triggerCollisionImpact(intensity: number, worldPos: THREE.Vector3): void {
+    const now = this.ctx.currentTime;
+    const clamped = Math.max(0.15, Math.min(1, intensity));
+
+    const panner = this.ctx.createPanner();
+    panner.panningModel = 'HRTF';
+    panner.refDistance = 6;
+    panner.maxDistance = 120;
+    panner.positionX.value = worldPos.x;
+    panner.positionY.value = worldPos.y;
+    panner.positionZ.value = worldPos.z;
+    panner.connect(this.destination);
+
+    // 低频车身钣金沉重撞击闷响
+    const thudOsc = this.ctx.createOscillator();
+    thudOsc.type = 'triangle';
+    thudOsc.frequency.setValueAtTime(115 + clamped * 45, now);
+    thudOsc.frequency.exponentialRampToValueAtTime(34, now + 0.24);
+    const thudGain = this.ctx.createGain();
+    thudGain.gain.setValueAtTime(0.001, now);
+    thudGain.gain.linearRampToValueAtTime(0.45 * clamped, now + 0.012);
+    thudGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
+    thudOsc.connect(thudGain);
+    thudGain.connect(panner);
+
+    // 高频金属刮擦与碎玻璃爆裂噪声
+    const crunchSrc = this.ctx.createBufferSource();
+    crunchSrc.buffer = this.noiseBuffer;
+    const crunchFilter = this.ctx.createBiquadFilter();
+    crunchFilter.type = 'bandpass';
+    crunchFilter.frequency.setValueAtTime(1450 + clamped * 1200, now);
+    crunchFilter.Q.setValueAtTime(1.4, now);
+    const crunchGain = this.ctx.createGain();
+    crunchGain.gain.setValueAtTime(0.001, now);
+    crunchGain.gain.linearRampToValueAtTime(0.38 * clamped, now + 0.01);
+    crunchGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22 + clamped * 0.2);
+    crunchSrc.connect(crunchFilter);
+    crunchFilter.connect(crunchGain);
+    crunchGain.connect(panner);
+
+    thudOsc.start(now);
+    thudOsc.stop(now + 0.36);
+    crunchSrc.start(now);
+    crunchSrc.stop(now + 0.45);
+    crunchSrc.onended = () => {
+      thudOsc.disconnect();
+      thudGain.disconnect();
+      crunchSrc.disconnect();
+      crunchFilter.disconnect();
+      crunchGain.disconnect();
+      panner.disconnect();
+    };
   }
 
   public dispose(): void {

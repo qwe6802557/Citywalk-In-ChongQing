@@ -8,17 +8,27 @@ import type {
 } from '@/engine/entities/character/CharacterTypes';
 import { HeroCharacterActor } from '@/engine/entities/character/HeroCharacterActor';
 import { HeroVehicleActor } from '@/engine/entities/vehicle/HeroVehicleActor';
+import type { DrivableVehicleSpec } from '@/engine/entities/vehicle/VehicleCatalog';
+import type { VehicleImpactEvent } from '@/engine/entities/vehicle/VehicleDamageSystem';
 import type { VehicleDoorSide } from '@/engine/entities/vehicle/VehicleDoorRig';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
 import type { RadarPackData, RadarRoadSegment } from '@/engine/minimap/RadarTypes';
 import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
+import { RiverFerrySystem } from '@/engine/traffic/RiverFerrySystem';
+import type { TransitRideView } from '@/engine/traffic/TransitSystem';
 import { ChongqingSkyBuilder } from '@/engine/world/atmosphere/ChongqingSkyBuilder';
+import { YangtzeCablewaySystem } from '@/engine/world/landmarks/YangtzeCablewaySystem';
 import { CityMaterialUpgrader } from '@/engine/world/materials/CityMaterialUpgrader';
 import { RoadMarkingsBuilder } from '@/engine/world/materials/RoadMarkingsBuilder';
-import { RoadRetainingWallBuilder } from '@/engine/world/props/RoadRetainingWallBuilder';
+import {
+  RoadRetainingWallBuilder,
+  type CopingSegment,
+} from '@/engine/world/props/RoadRetainingWallBuilder';
 import { StreetFurnitureBuilder } from '@/engine/world/props/furniture/StreetFurnitureBuilder';
+import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
 import { ChongqingSignageBuilder } from '@/engine/world/props/signage/ChongqingSignageBuilder';
-import type { LightingPreset } from '@/game/types';
+import { RainWeatherSystem } from '@/engine/world/weather/RainWeatherSystem';
+import type { LightingPreset, WeatherPreset } from '@/game/types';
 
 /** 地标巡礼观景点空间姿态契约 */
 export interface LandmarkViewpoint {
@@ -73,15 +83,25 @@ export class YuzhongWorldScene {
   private readonly retainingWalls = new RoadRetainingWallBuilder();
   private readonly streetFurniture = new StreetFurnitureBuilder();
   private readonly chongqingSignage = new ChongqingSignageBuilder();
+  private readonly cableway = new YangtzeCablewaySystem();
+  private readonly ferries = new RiverFerrySystem();
+  private weather: RainWeatherSystem | null = null;
   private retainingWallColliderMesh: THREE.Mesh | null = null;
   private skyBuilder: ChongqingSkyBuilder | null = null;
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
   private sunTarget!: THREE.Object3D;
   private waterNode: THREE.Object3D | null = null;
+  private terrainMesh: THREE.Mesh | null = null;
+  private readonly terrainNormalMatrix = new THREE.Matrix3();
+  private readonly tempGroundNormal = new THREE.Vector3();
+  private readonly groundRaycaster = new THREE.Raycaster();
+  private readonly groundRayOrigin = new THREE.Vector3();
+  private readonly groundRayDir = new THREE.Vector3(0, -1, 0);
   private baseWaterY = -3.0;
   private chunkAsset: ParsedChunkAsset | null = null;
   private meta!: YuzhongChunkMeta;
+  private cachedViewpoints: LandmarkViewpoint[] = [];
   private currentPreset: LightingPreset = 'dusk';
 
   /** 加载渝中半岛区块元数据、PMREM 光学环境天空、Meshopt 区块 GLB 及程序化全城材质升级 */
@@ -99,22 +119,32 @@ export class YuzhongWorldScene {
 
     this.skyBuilder = new ChongqingSkyBuilder(renderer);
     this.setupLighting(scene);
+    this.weather = new RainWeatherSystem(scene);
 
     const [parsed] = await Promise.all([
       assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb'),
       this.heroCharacter.load(scene, assetLoader),
       this.heroVehicle.load(scene, assetLoader),
+      this.cableway.load(scene, assetLoader, this.currentPreset),
+      this.ferries.load(scene, assetLoader, this.baseWaterY, this.currentPreset),
     ]);
+    this.cachedViewpoints = [...this.meta.viewpoints, this.cableway.getStationViewpoint()];
     this.chunkAsset = parsed;
     this.materialUpgrader.upgradeWorldRoot(parsed.visualRoot, this.currentPreset);
     scene.add(parsed.visualRoot);
+    parsed.visualRoot.updateMatrixWorld(true);
 
     this.applyLightingPreset(scene, this.currentPreset);
 
+    this.groundRaycaster.firstHitOnly = true;
     for (const mesh of parsed.cameraOccluders) {
       if (mesh.name === 'Vis_Water_TwoRivers') {
         this.waterNode = mesh;
         continue;
+      }
+      if (mesh.name === 'Vis_Terrain_Yuzhong') {
+        this.terrainMesh = mesh;
+        this.terrainNormalMatrix.getNormalMatrix(mesh.matrixWorld);
       }
       this.occluders.push(mesh);
     }
@@ -128,7 +158,7 @@ export class YuzhongWorldScene {
     return this.meta;
   }
 
-  /** 将区块内的 Col_* 独立低面碰撞体批量注册至 Rapier3D 物理引擎并回传语义句柄 */
+  /** 将区块内的静态碰撞网格注册至 Rapier3D 物理引擎；地形直接复用高精度 Vis_Terrain_Yuzhong 消除降采样高差导致的车/人沉地 */
   public bindPhysics(
     physics: PhysicsWorld,
     onColliderRegistered?: (handle: number, meshName: string) => void,
@@ -136,14 +166,46 @@ export class YuzhongWorldScene {
     if (!this.chunkAsset) {
       throw new Error('区块资产尚未加载，无法绑定物理碰撞网格');
     }
+    if (!this.terrainMesh) {
+      throw new Error('区块缺少 Vis_Terrain_Yuzhong，无法绑定高精度地形碰撞网格');
+    }
     for (const colMesh of this.chunkAsset.colliderMeshes) {
-      const collider = physics.addStaticTrimeshFromMesh(colMesh);
+      const isTerrain = colMesh.name === 'Col_Terrain_Yuzhong';
+      const physicsMesh = isTerrain ? this.terrainMesh : colMesh;
+      const collider = physics.addStaticTrimeshFromMesh(physicsMesh, isTerrain);
       onColliderRegistered?.(collider.handle, colMesh.name);
     }
     if (this.retainingWallColliderMesh) {
       const wallCol = physics.addStaticTrimeshFromMesh(this.retainingWallColliderMesh);
       onColliderRegistered?.(wallCol.handle, this.retainingWallColliderMesh.name);
     }
+  }
+
+  /** 利用 Vis_Terrain_Yuzhong 预建 BVH 射线毫米级采样路边人行道真实视觉地面高程与坡度法线 */
+  public sampleVisualGroundSurface(
+    worldX: number,
+    worldZ: number,
+  ): { y: number; normalY: number } | null {
+    if (!this.terrainMesh) {
+      return null;
+    }
+    this.groundRayOrigin.set(worldX, 320, worldZ);
+    this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
+    this.groundRaycaster.far = 480;
+    const hits = this.groundRaycaster.intersectObject(this.terrainMesh, false);
+    if (hits.length === 0) {
+      return null;
+    }
+    const hit = hits[0];
+    let normalY = 1;
+    if (hit.face) {
+      this.tempGroundNormal
+        .copy(hit.face.normal)
+        .applyMatrix3(this.terrainNormalMatrix)
+        .normalize();
+      normalY = Math.abs(this.tempGroundNormal.y);
+    }
+    return { y: hit.point.y, normalY };
   }
 
   /** 根据玩家平面坐标匹配当前所处的重庆真实地标片区 */
@@ -188,24 +250,80 @@ export class YuzhongWorldScene {
     scene: THREE.Scene,
     pack: RadarPackData,
     sampleTerrainY: (worldX: number, worldZ: number) => number,
-  ): void {
+  ): { copingSegments: CopingSegment[]; furnitureLayout: StreetFurnitureLayout } {
     const wallResult = this.retainingWalls.build(scene, pack, sampleTerrainY);
     this.retainingWallColliderMesh = wallResult.colliderMesh;
     if (wallResult.occluderMesh) {
       this.occluders.push(wallResult.occluderMesh);
     }
-    this.streetFurniture.build(
+    const furnitureLayout = this.streetFurniture.build(
       scene,
       pack,
       this.meta.viewpoints,
       sampleTerrainY,
       this.currentPreset,
     );
-    this.chongqingSignage.build(scene, pack, this.currentPreset);
+    this.chongqingSignage.build(scene, pack, this.currentPreset, sampleTerrainY);
+    return { copingSegments: wallResult.copingSegments, furnitureLayout };
   }
 
   public resetVehicleEffects(): void {
     this.heroVehicle.resetEffects();
+  }
+
+  public async switchHeroVehicle(
+    spec: DrivableVehicleSpec,
+    assetLoader: AssetLoader,
+  ): Promise<void> {
+    await this.heroVehicle.switchVehicle(spec, assetLoader);
+  }
+
+  public getActiveVehicleSpec(): DrivableVehicleSpec {
+    return this.heroVehicle.getActiveSpec();
+  }
+
+  public applyVehicleImpact(event: VehicleImpactEvent): void {
+    this.heroVehicle.applyImpact(event);
+  }
+
+  public repairHeroVehicle(): void {
+    this.heroVehicle.repairVehicle();
+  }
+
+  public getVehicleIntegrity(): number {
+    return this.heroVehicle.getIntegrity();
+  }
+
+  public getVehiclePowerMultiplier(): number {
+    return this.heroVehicle.getEnginePowerMultiplier();
+  }
+
+  public toggleWeatherPreset(): WeatherPreset {
+    return this.weather ? this.weather.togglePreset() : 'clear';
+  }
+
+  public getWeatherPreset(): WeatherPreset {
+    return this.weather ? this.weather.getPreset() : 'clear';
+  }
+
+  public getRainIntensity(): number {
+    return this.weather ? this.weather.getRainIntensity() : 0;
+  }
+
+  public getWetness(): number {
+    return this.weather ? this.weather.getWetness() : 0;
+  }
+
+  public getCablewayRideView(): TransitRideView | null {
+    return this.cableway.getRideView();
+  }
+
+  public getFerryRideView(): TransitRideView | null {
+    return this.ferries.getRideView();
+  }
+
+  public getNearestFerryPosition(focusPos: THREE.Vector3): THREE.Vector3 | null {
+    return this.ferries.getNearestFerryPosition(focusPos);
   }
 
   public pulseVehicleBoardingDip(side: VehicleDoorSide, strength = 1): void {
@@ -219,6 +337,9 @@ export class YuzhongWorldScene {
   public dispose(): void {
     this.heroCharacter.dispose();
     this.heroVehicle.dispose();
+    this.cableway.dispose();
+    this.ferries.dispose();
+    this.weather?.dispose();
     this.materialUpgrader.dispose();
     this.roadMarkings.dispose();
     this.retainingWalls.dispose();
@@ -227,13 +348,37 @@ export class YuzhongWorldScene {
     this.skyBuilder?.dispose();
   }
 
-  /** 更新两江微浪起伏与波纹法线滚动，并令太阳阴影视锥与近景路灯实光跟随主角 */
-  public updateAtmosphereAndShadowFocus(elapsedTime: number, focusPos: THREE.Vector3): void {
+  /** 更新两江微浪、细雨积水反光、长江索道、两江渡轮，并令阴影视锥与近景实光跟随主角 */
+  public updateAtmosphereAndShadowFocus(
+    scene: THREE.Scene,
+    elapsedTime: number,
+    dt: number,
+    cameraPos: THREE.Vector3,
+    focusPos: THREE.Vector3,
+    sampleTerrainY: (x: number, z: number) => number,
+    isTransit = false,
+  ): void {
     if (this.waterNode) {
       this.waterNode.position.y = Math.sin(elapsedTime * 0.85) * 0.07;
     }
+    this.weather?.update(dt, cameraPos, focusPos, sampleTerrainY, isTransit);
+    const wetness = this.getWetness();
+    const rainIntensity = this.getRainIntensity();
+    this.materialUpgrader.setWeatherState(wetness, rainIntensity);
     this.materialUpgrader.update(elapsedTime);
     this.streetFurniture.update(focusPos);
+    this.cableway.update(dt);
+    this.ferries.update(dt);
+
+    // 细雨天气柔和加重山城江雾纵深并轻压直射日光，凸显湿滑路面霓虹反光
+    const isDusk = this.currentPreset === 'dusk';
+    if (scene.fog instanceof THREE.FogExp2) {
+      const baseDensity = isDusk ? 0.00068 : 0.00056;
+      const rainDensity = isDusk ? 0.00105 : 0.00112;
+      scene.fog.density = THREE.MathUtils.lerp(baseDensity, rainDensity, rainIntensity);
+    }
+    const baseSun = isDusk ? 1.48 : 2.35;
+    this.sunLight.intensity = THREE.MathUtils.lerp(baseSun, baseSun * 0.62, rainIntensity);
 
     const snap = 8;
     const sx = Math.round(focusPos.x / snap) * snap;
@@ -251,7 +396,7 @@ export class YuzhongWorldScene {
   }
 
   public getViewpoints(): LandmarkViewpoint[] {
-    return this.meta.viewpoints;
+    return this.cachedViewpoints.length > 0 ? this.cachedViewpoints : this.meta.viewpoints;
   }
 
   /** 在「山城晴朗日光」与「渝中鎏金暮色」间联动切换全景天空穹顶、PMREM 反射、江雾与万家灯火 */
@@ -268,6 +413,9 @@ export class YuzhongWorldScene {
     this.materialUpgrader.applyLightingPreset(preset);
     this.streetFurniture.applyLightingPreset(preset);
     this.chongqingSignage.applyLightingPreset(preset);
+    this.cableway.applyLightingPreset(preset);
+    this.ferries.applyLightingPreset(preset);
+    this.weather?.applyLightingPreset(preset);
 
     if (preset === 'dusk') {
       scene.fog = new THREE.FogExp2('#1b2640', 0.00068);

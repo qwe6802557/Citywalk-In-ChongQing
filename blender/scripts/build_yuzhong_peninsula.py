@@ -182,8 +182,9 @@ def append_ribbon_to_bmesh(
     width: float,
     thickness: float,
     add_parapets: bool,
+    include_bottom: bool = True,
 ) -> None:
-    """沿三维中心折线挤出带厚度路面/桥面，跨江大桥自动附加两侧防坠护栏"""
+    """沿三维中心折线挤出带厚度路面/桥面，跨江大桥自动附加两侧防坠护栏并保持顶面严格朝上"""
     half_w = width * 0.5
     count = len(pts_3d)
     if count < 2:
@@ -226,13 +227,27 @@ def append_ribbon_to_bmesh(
 
     for i in range(count - 1):
         try:
-            bm.faces.new((top_right[i], top_right[i + 1], top_left[i + 1], top_left[i]))
+            top_f = bm.faces.new((top_right[i], top_right[i + 1], top_left[i + 1], top_left[i]))
+            top_f.normal_update()
+            if top_f.normal.z < 0.0:
+                top_f.normal_flip()
             if thickness > 0.05:
-                bm.faces.new((bot_left[i], bot_left[i + 1], bot_right[i + 1], bot_right[i]))
+                if include_bottom:
+                    bot_f = bm.faces.new((bot_left[i], bot_left[i + 1], bot_right[i + 1], bot_right[i]))
+                    bot_f.normal_update()
+                    if bot_f.normal.z > 0.0:
+                        bot_f.normal_flip()
                 bm.faces.new((top_left[i], top_left[i + 1], bot_left[i + 1], bot_left[i]))
                 bm.faces.new((bot_right[i], bot_right[i + 1], top_right[i + 1], top_right[i]))
         except ValueError:
             continue
+
+    if thickness > 0.05 and include_bottom:
+        try:
+            bm.faces.new((top_left[0], bot_left[0], bot_right[0], top_right[0]))
+            bm.faces.new((top_right[-1], bot_right[-1], bot_left[-1], top_left[-1]))
+        except ValueError:
+            pass
 
     if add_parapets:
         wall_h = 1.05
@@ -266,7 +281,10 @@ def append_ribbon_to_bmesh(
                 try:
                     bm.faces.new((inner_bot[i], inner_bot[i + 1], inner_top[i + 1], inner_top[i]))
                     bm.faces.new((outer_top[i], outer_top[i + 1], outer_bot[i + 1], outer_bot[i]))
-                    bm.faces.new((inner_top[i], inner_top[i + 1], outer_top[i + 1], outer_top[i]))
+                    p_top = bm.faces.new((inner_top[i], inner_top[i + 1], outer_top[i + 1], outer_top[i]))
+                    p_top.normal_update()
+                    if p_top.normal.z < 0.0:
+                        p_top.normal_flip()
                 except ValueError:
                     continue
 
@@ -309,7 +327,7 @@ def build_buildings_grouped(
         except ValueError:
             pass
 
-        # 物理碰撞仅保留垂直外墙面，省去屋顶与底面三角形提升 Rapier 射线检测效率
+        # 物理碰撞保留垂直外墙与三角化屋顶封盖，防止车辆从高架坠落后落入空心楼体内部
         c_bot = [col_bm.verts.new((pt[0], pt[1], base_z)) for pt in fp]
         c_top = [col_bm.verts.new((pt[0], pt[1], top_z)) for pt in fp]
         for i in range(n):
@@ -318,6 +336,14 @@ def build_buildings_grouped(
                 col_bm.faces.new((c_bot[i], c_bot[ni], c_top[ni], c_top[i]))
             except ValueError:
                 pass
+        try:
+            c_roof = col_bm.faces.new(c_top)
+            c_roof.normal_update()
+            if c_roof.normal.z < 0.0:
+                c_roof.normal_flip()
+            bmesh.ops.triangulate(col_bm, faces=[c_roof])
+        except ValueError:
+            pass
 
         built_count += 1
 
@@ -342,6 +368,10 @@ def build_buildings_grouped(
         vis_col.objects.link(obj)
 
     bmesh.ops.recalc_face_normals(col_bm, faces=col_bm.faces)
+    for f in col_bm.faces:
+        f.normal_update()
+        if f.normal.z < -0.5:
+            f.normal_flip()
     col_mesh = bpy.data.meshes.new("Col_Buildings_Yuzhong")
     col_bm.to_mesh(col_mesh)
     col_bm.free()
@@ -462,13 +492,13 @@ def build_and_export() -> dict:
         w = float(rd["width"])
         if rd["kind"] == "steps":
             append_ribbon_to_bmesh(bm_steps, pts, w, 0.25, add_parapets=False)
-            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.0, add_parapets=False)
+            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.35, add_parapets=False, include_bottom=False)
         elif rd["bridge"]:
-            append_ribbon_to_bmesh(bm_bridges, pts, w, 1.35, add_parapets=True)
-            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.0, add_parapets=True)
+            append_ribbon_to_bmesh(bm_bridges, pts, w, 1.15, add_parapets=True)
+            append_ribbon_to_bmesh(bm_col_roads, pts, w, 1.15, add_parapets=True, include_bottom=True)
         else:
             append_ribbon_to_bmesh(bm_surface_roads, pts, w, 0.18, add_parapets=False)
-            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.0, add_parapets=False)
+            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.38, add_parapets=False, include_bottom=False)
 
     for bm, name, mat, target_col in (
         (bm_surface_roads, "Vis_Roads_Yuzhong", mat_road, col_roads),
@@ -483,7 +513,7 @@ def build_and_export() -> dict:
         o = bpy.data.objects.new(name, m)
         target_col.objects.link(o)
 
-    bmesh.ops.recalc_face_normals(bm_col_roads, faces=bm_col_roads.faces)
+    # 碰撞道路网格已在挤出时逐面校验顶面朝上，严禁再对开放丝带执行 recalc_face_normals 导致桥面法线翻转
     m_col_rd = bpy.data.meshes.new("Col_Roads_Bridges")
     bm_col_roads.to_mesh(m_col_rd)
     bm_col_roads.free()
@@ -567,13 +597,13 @@ def build_and_export() -> dict:
             {
                 "id": "hongyadong",
                 "label": "洪崖洞吊脚楼",
-                "x": -225.0,
-                "y": 18.8,
-                "z": -193.0,
+                "x": -225.5,
+                "y": 19.2,
+                "z": -194.6,
                 "yaw": -1.908,
-                "vehicleX": -218.5,
-                "vehicleY": 18.9,
-                "vehicleZ": -195.2
+                "vehicleX": -219.1,
+                "vehicleY": 19.4,
+                "vehicleZ": -196.8
             },
             {
                 "id": "jiefangbei",

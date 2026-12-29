@@ -4,9 +4,22 @@ import type {
   RadarPackData,
   RadarRoadSegment,
 } from '@/engine/minimap/RadarTypes';
+import type { SignalPolePlacement } from '@/engine/traffic/signals/IntersectionDetector';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
+import {
+  computeMiterOffsets,
+  getRoadHalfWidth,
+  type CopingSegment,
+} from '@/engine/world/props/RoadRetainingWallBuilder';
+import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
 
-/** 单条可供 NPC 行人巡游的三维步行样条路径（覆盖石阶梯坎、商圈步行街与地面人行道） */
+/** 路边视觉地面精确采样回调（基于 Vis_Terrain_Yuzhong BVH 射线） */
+export type VisualGroundSampler = (
+  worldX: number,
+  worldZ: number,
+) => { y: number; normalY: number } | null;
+
+/** 单条可供 NPC 行人巡游的三维步行样条路径（覆盖路缘外侧人行道、商圈广场、石阶梯坎与跨江大桥步道） */
 export interface PedestrianPath {
   id: number;
   points: THREE.Vector3[];
@@ -14,7 +27,16 @@ export interface PedestrianPath {
   totalLength: number;
   isHotspot: boolean;
   isStairs: boolean;
+  /** 是否属于高架桥独立步道或山城石阶（不受路边地形高程与车道外排约束） */
+  isElevatedWalkway: boolean;
   nextPaths: number[];
+}
+
+/** 从堡坎、街景家具与红绿灯系统汇聚的全城静态行人障碍真源 */
+export interface PedestrianStaticObstacles {
+  copingSegments: readonly CopingSegment[];
+  furnitureLayout: StreetFurnitureLayout | null;
+  signalPoles: readonly SignalPolePlacement[];
 }
 
 interface IndexedBuildingBox {
@@ -25,7 +47,37 @@ interface IndexedBuildingBox {
   pts: Array<[number, number]>;
 }
 
+interface IndexedCarLane {
+  roadId: number;
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  innerHalfW: number;
+}
+
+interface IndexedLinearBarrier {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  clearance: number;
+}
+
+interface IndexedPointObstacle {
+  x: number;
+  y: number;
+  z: number;
+  radiusSq: number;
+}
+
 const WORLD_LIMIT = 860;
+const PED_BODY_RADIUS = 0.36;
+const BUILDING_CLEARANCE = 0.72;
 
 function pointInPolyXZ(x: number, z: number, pts: Array<[number, number]>): boolean {
   let inside = false;
@@ -41,11 +93,279 @@ function pointInPolyXZ(x: number, z: number, pts: Array<[number, number]>): bool
   return inside;
 }
 
-class BuildingFootprintGrid {
-  private readonly buckets = new Map<string, IndexedBuildingBox[]>();
-  private static readonly CELL = 32;
+function distSqToSegmentXZ(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): { distSq: number; t: number } {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const l2 = dx * dx + dz * dz;
+  if (l2 < 1e-6) {
+    const ox = px - ax;
+    const oz = pz - az;
+    return { distSq: ox * ox + oz * oz, t: 0 };
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / l2));
+  const ox = px - (ax + dx * t);
+  const oz = pz - (az + dz * t);
+  return { distSq: ox * ox + oz * oz, t };
+}
 
-  constructor(buildings: RadarBuildingFootprint[]) {
+/**
+ * 全城统一 O(1) 行人空间避障栅格：
+ * 合并建筑外扩缓冲、混凝土路缘压顶条石、桥梁/临崖护栏链、路灯与信号灯杆、黄桷树干及交叉机动车道，
+ * 同时服务于离线路径生成与运行时动态侧让防穿模校验
+ */
+export class PedestrianObstacleGuard {
+  private readonly bldgBuckets = new Map<string, IndexedBuildingBox[]>();
+  private readonly laneBuckets = new Map<string, IndexedCarLane[]>();
+  private readonly fullRoadBuckets = new Map<string, IndexedCarLane[]>();
+  private readonly barrierBuckets = new Map<string, IndexedLinearBarrier[]>();
+  private readonly pointBuckets = new Map<string, IndexedPointObstacle[]>();
+  private readonly groundSampler: VisualGroundSampler | null;
+  private readonly waterY: number;
+  private static readonly CELL = 28;
+
+  constructor(
+    pack: RadarPackData,
+    obstacles?: PedestrianStaticObstacles,
+    groundSampler: VisualGroundSampler | null = null,
+  ) {
+    this.groundSampler = groundSampler;
+    this.waterY = pack.waterY;
+    this.indexBuildings(pack.buildings);
+    this.indexCarriageways(pack.roads);
+    // 解放碑英雄地标八角大理石基座（半径 11.4m + 台阶）未录入 OSM 常规建筑轮廓，显式加入防穿模区
+    this.addPointObstacle(-352.67, 77.8, 376.78, 12.6);
+
+    if (obstacles) {
+      for (const c of obstacles.copingSegments) {
+        this.addLinearBarrier({
+          ax: c.ax,
+          ay: c.ay,
+          az: c.az,
+          bx: c.bx,
+          by: c.by,
+          bz: c.bz,
+          clearance: c.halfWidth + PED_BODY_RADIUS,
+        });
+      }
+      if (obstacles.furnitureLayout) {
+        for (const chain of obstacles.furnitureLayout.bridgeRailChains) {
+          for (let i = 0; i < chain.points.length - 1; i += 1) {
+            const a = chain.points[i];
+            const b = chain.points[i + 1];
+            this.addLinearBarrier({
+              ax: a[0],
+              ay: a[1] - 0.9,
+              az: a[2],
+              bx: b[0],
+              by: b[1] - 0.9,
+              bz: b[2],
+              clearance: 0.44,
+            });
+          }
+        }
+        for (const chain of obstacles.furnitureLayout.cliffRailChains) {
+          for (let i = 0; i < chain.points.length - 1; i += 1) {
+            const a = chain.points[i];
+            const b = chain.points[i + 1];
+            this.addLinearBarrier({
+              ax: a[0],
+              ay: a[1],
+              az: a[2],
+              bx: b[0],
+              by: b[1],
+              bz: b[2],
+              clearance: 0.46,
+            });
+          }
+        }
+        for (const lamp of obstacles.furnitureLayout.lamps) {
+          this.addPointObstacle(lamp.x, lamp.y, lamp.z, 0.56);
+        }
+        for (const tree of obstacles.furnitureLayout.trees) {
+          this.addPointObstacle(tree.x, tree.y, tree.z, 0.96);
+        }
+      }
+      for (const pole of obstacles.signalPoles) {
+        this.addPointObstacle(pole.x, pole.y, pole.z, 0.58);
+      }
+    }
+  }
+
+  /** 判断候选三维点是否侵入建筑（含人体肩宽缓冲）、路缘压顶条石、护栏、灯杆或树干 */
+  public isStaticBlocked(x: number, y: number, z: number): boolean {
+    if (this.isInsideBuildingWithMargin(x, z)) {
+      return true;
+    }
+    const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
+    const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
+    const key = `${cx}_${cz}`;
+
+    const barriers = this.barrierBuckets.get(key);
+    if (barriers) {
+      for (const seg of barriers) {
+        const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+        if (distSq < seg.clearance * seg.clearance) {
+          const sy = seg.ay + (seg.by - seg.ay) * t;
+          if (Math.abs(y - sy) < 2.15) {
+            return true;
+          }
+        }
+      }
+    }
+
+    const pts = this.pointBuckets.get(key);
+    if (pts) {
+      for (const p of pts) {
+        const dx = x - p.x;
+        const dz = z - p.z;
+        if (dx * dx + dz * dz < p.radiusSq && Math.abs(y - p.y) < 3.2) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /** 判断候选三维点是否落入其他道路的同层机动车道行车区 */
+  public isInsideOtherCarLane(selfRoadId: number, x: number, y: number, z: number): boolean {
+    const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
+    const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
+    const list = this.laneBuckets.get(`${cx}_${cz}`);
+    if (!list) {
+      return false;
+    }
+    for (const seg of list) {
+      if (seg.roadId === selfRoadId) {
+        continue;
+      }
+      const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+      if (distSq < seg.innerHalfW * seg.innerHalfW) {
+        const cy = seg.ay + (seg.by - seg.ay) * t;
+        if (Math.abs(y - cy) < 2.5) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 判断候选三维点是否落入任意一条机动车道柏油路面（含全部车道与路缘石宽度），严禁行人走上马路 */
+  public isInsideAnyRoadAsphalt(x: number, y: number, z: number): boolean {
+    const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
+    const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
+    const list = this.fullRoadBuckets.get(`${cx}_${cz}`);
+    if (!list) {
+      return false;
+    }
+    for (const seg of list) {
+      const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+      if (distSq < seg.innerHalfW * seg.innerHalfW) {
+        const cy = seg.ay + (seg.by - seg.ay) * t;
+        if (Math.abs(y - cy) < 2.6) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 绕路避让时的全量禁行判定：
+   * - 严禁侵入建筑、压顶条石、护栏、灯杆、树干；
+   * - 在普通路边人行道上严禁跨下马路柏油路面，亦严禁迈入陡崖或落差超过 0.75m 的斜坡
+   */
+  public isDetourBlocked(
+    x: number,
+    y: number,
+    z: number,
+    isElevatedWalkway: boolean,
+  ): boolean {
+    if (this.isStaticBlocked(x, y, z)) {
+      return true;
+    }
+    if (!isElevatedWalkway) {
+      if (this.isInsideAnyRoadAsphalt(x, y, z)) {
+        return true;
+      }
+      if (this.groundSampler) {
+        const hit = this.groundSampler(x, z);
+        if (
+          !hit ||
+          hit.normalY < 0.74 ||
+          hit.y <= this.waterY + 1.5 ||
+          Math.abs(hit.y - y) > 0.78
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 校验整条线段是否沿程（每 1.0m 采样）均避开压顶、护栏、灯杆、建筑与柏油机动车道 */
+  public isSegmentClear(
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    selfRoadId: number,
+    checkCarLanes: boolean,
+    forbidAnyAsphalt = false,
+  ): boolean {
+    const len = a.distanceTo(b);
+    const steps = Math.max(1, Math.ceil(len / 1.0));
+    for (let s = 0; s <= steps; s += 1) {
+      const f = s / steps;
+      const px = a.x + (b.x - a.x) * f;
+      const py = a.y + (b.y - a.y) * f;
+      const pz = a.z + (b.z - a.z) * f;
+      if (this.isStaticBlocked(px, py, pz)) {
+        return false;
+      }
+      if (forbidAnyAsphalt && this.isInsideAnyRoadAsphalt(px, py, pz)) {
+        return false;
+      }
+      if (checkCarLanes && this.isInsideOtherCarLane(selfRoadId, px, py, pz)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private isInsideBuildingWithMargin(x: number, z: number): boolean {
+    const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
+    const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
+    const list = this.bldgBuckets.get(`${cx}_${cz}`);
+    if (!list) {
+      return false;
+    }
+    const m = BUILDING_CLEARANCE;
+    const mSq = m * m;
+    for (const b of list) {
+      if (x < b.minX - m || x > b.maxX + m || z < b.minZ - m || z > b.maxZ + m) {
+        continue;
+      }
+      if (pointInPolyXZ(x, z, b.pts)) {
+        return true;
+      }
+      for (let i = 0; i < b.pts.length; i += 1) {
+        const p0 = b.pts[i];
+        const p1 = b.pts[(i + 1) % b.pts.length];
+        if (distSqToSegmentXZ(x, z, p0[0], p0[1], p1[0], p1[1]).distSq < mSq) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private indexBuildings(buildings: RadarBuildingFootprint[]): void {
     for (const b of buildings) {
       if (b.pts.length < 3) {
         continue;
@@ -61,17 +381,18 @@ class BuildingFootprintGrid {
         if (pz > maxZ) maxZ = pz;
       }
       const box: IndexedBuildingBox = { minX, maxX, minZ, maxZ, pts: b.pts };
-      const minCx = Math.floor((minX - 1.2) / BuildingFootprintGrid.CELL);
-      const maxCx = Math.floor((maxX + 1.2) / BuildingFootprintGrid.CELL);
-      const minCz = Math.floor((minZ - 1.2) / BuildingFootprintGrid.CELL);
-      const maxCz = Math.floor((maxZ + 1.2) / BuildingFootprintGrid.CELL);
+      const pad = BUILDING_CLEARANCE + 0.5;
+      const minCx = Math.floor((minX - pad) / PedestrianObstacleGuard.CELL);
+      const maxCx = Math.floor((maxX + pad) / PedestrianObstacleGuard.CELL);
+      const minCz = Math.floor((minZ - pad) / PedestrianObstacleGuard.CELL);
+      const maxCz = Math.floor((maxZ + pad) / PedestrianObstacleGuard.CELL);
       for (let cx = minCx; cx <= maxCx; cx += 1) {
         for (let cz = minCz; cz <= maxCz; cz += 1) {
-          const key = `${cx},${cz}`;
-          let list = this.buckets.get(key);
+          const key = `${cx}_${cz}`;
+          let list = this.bldgBuckets.get(key);
           if (!list) {
             list = [];
-            this.buckets.set(key, list);
+            this.bldgBuckets.set(key, list);
           }
           list.push(box);
         }
@@ -79,55 +400,14 @@ class BuildingFootprintGrid {
     }
   }
 
-  public isInside(x: number, z: number): boolean {
-    const cx = Math.floor(x / BuildingFootprintGrid.CELL);
-    const cz = Math.floor(z / BuildingFootprintGrid.CELL);
-    const list = this.buckets.get(`${cx},${cz}`);
-    if (!list) {
-      return false;
-    }
-    for (const b of list) {
-      if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) {
-        continue;
-      }
-      if (pointInPolyXZ(x, z, b.pts)) {
-        return true;
-      }
-    }
-    return false;
-  }
-}
-
-interface IndexedCarLane {
-  roadId: number;
-  ax: number;
-  ay: number;
-  az: number;
-  bx: number;
-  by: number;
-  bz: number;
-  innerHalfW: number;
-}
-
-class CarriagewayGuardGrid {
-  private readonly buckets = new Map<string, IndexedCarLane[]>();
-  private static readonly CELL = 28;
-
-  constructor(roads: RadarRoadSegment[]) {
+  private indexCarriageways(roads: RadarRoadSegment[]): void {
     for (const rd of roads) {
       if (rd.tier === 3 || rd.pts.length < 2) {
         continue;
       }
-      // 保留车道中央车行区（扣除边沿人行肩宽），拦截跨路穿插至其他道路车行道中央的行人路径
-      const innerHalfW = rd.bridge
-        ? rd.tier === 0
-          ? 4.4
-          : 3.2
-        : rd.tier === 0
-          ? 4.65
-          : rd.tier === 1
-            ? 3.45
-            : 2.05;
+      const trueHalfW = getRoadHalfWidth(rd);
+      const innerHalfW = Math.max(1.5, trueHalfW - 1.15);
+      const fullAsphaltHalfW = trueHalfW + 0.42;
       for (let i = 0; i < rd.pts.length - 1; i += 1) {
         const a = rd.pts[i];
         const b = rd.pts[i + 1];
@@ -141,69 +421,92 @@ class CarriagewayGuardGrid {
           bz: b[2],
           innerHalfW,
         };
-        const minCx = Math.floor((Math.min(a[0], b[0]) - innerHalfW - 1) / CarriagewayGuardGrid.CELL);
-        const maxCx = Math.floor((Math.max(a[0], b[0]) + innerHalfW + 1) / CarriagewayGuardGrid.CELL);
-        const minCz = Math.floor((Math.min(a[2], b[2]) - innerHalfW - 1) / CarriagewayGuardGrid.CELL);
-        const maxCz = Math.floor((Math.max(a[2], b[2]) + innerHalfW + 1) / CarriagewayGuardGrid.CELL);
+        const fullSeg: IndexedCarLane = {
+          roadId: rd.id,
+          ax: a[0],
+          ay: a[1],
+          az: a[2],
+          bx: b[0],
+          by: b[1],
+          bz: b[2],
+          innerHalfW: fullAsphaltHalfW,
+        };
+        const pad = fullAsphaltHalfW + 1;
+        const minCx = Math.floor((Math.min(a[0], b[0]) - pad) / PedestrianObstacleGuard.CELL);
+        const maxCx = Math.floor((Math.max(a[0], b[0]) + pad) / PedestrianObstacleGuard.CELL);
+        const minCz = Math.floor((Math.min(a[2], b[2]) - pad) / PedestrianObstacleGuard.CELL);
+        const maxCz = Math.floor((Math.max(a[2], b[2]) + pad) / PedestrianObstacleGuard.CELL);
         for (let cx = minCx; cx <= maxCx; cx += 1) {
           for (let cz = minCz; cz <= maxCz; cz += 1) {
             const key = `${cx}_${cz}`;
-            let list = this.buckets.get(key);
+            let list = this.laneBuckets.get(key);
             if (!list) {
               list = [];
-              this.buckets.set(key, list);
+              this.laneBuckets.set(key, list);
             }
             list.push(seg);
+
+            let fList = this.fullRoadBuckets.get(key);
+            if (!fList) {
+              fList = [];
+              this.fullRoadBuckets.set(key, fList);
+            }
+            fList.push(fullSeg);
           }
         }
       }
     }
   }
 
-  public isInsideCarLane(
-    selfRoadId: number,
-    x: number,
-    y: number,
-    z: number,
-  ): boolean {
-    const cx = Math.floor(x / CarriagewayGuardGrid.CELL);
-    const cz = Math.floor(z / CarriagewayGuardGrid.CELL);
-    const list = this.buckets.get(`${cx}_${cz}`);
-    if (!list) {
-      return false;
-    }
-    for (const seg of list) {
-      if (seg.roadId === selfRoadId) {
-        continue;
-      }
-      const dx = seg.bx - seg.ax;
-      const dz = seg.bz - seg.az;
-      const l2 = dx * dx + dz * dz;
-      const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((x - seg.ax) * dx + (z - seg.az) * dz) / l2)) : 0;
-      const ox = x - (seg.ax + dx * t);
-      const oz = z - (seg.az + dz * t);
-      if (ox * ox + oz * oz < seg.innerHalfW * seg.innerHalfW) {
-        const cy = seg.ay + (seg.by - seg.ay) * t;
-        if (Math.abs(y - cy) < 2.6) {
-          return true;
+  private addLinearBarrier(seg: IndexedLinearBarrier): void {
+    const pad = seg.clearance + 0.5;
+    const minCx = Math.floor((Math.min(seg.ax, seg.bx) - pad) / PedestrianObstacleGuard.CELL);
+    const maxCx = Math.floor((Math.max(seg.ax, seg.bx) + pad) / PedestrianObstacleGuard.CELL);
+    const minCz = Math.floor((Math.min(seg.az, seg.bz) - pad) / PedestrianObstacleGuard.CELL);
+    const maxCz = Math.floor((Math.max(seg.az, seg.bz) + pad) / PedestrianObstacleGuard.CELL);
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const key = `${cx}_${cz}`;
+        let list = this.barrierBuckets.get(key);
+        if (!list) {
+          list = [];
+          this.barrierBuckets.set(key, list);
         }
+        list.push(seg);
       }
     }
-    return false;
+  }
+
+  private addPointObstacle(x: number, y: number, z: number, radius: number): void {
+    const item: IndexedPointObstacle = { x, y, z, radiusSq: radius * radius };
+    const minCx = Math.floor((x - radius) / PedestrianObstacleGuard.CELL);
+    const maxCx = Math.floor((x + radius) / PedestrianObstacleGuard.CELL);
+    const minCz = Math.floor((z - radius) / PedestrianObstacleGuard.CELL);
+    const maxCz = Math.floor((z + radius) / PedestrianObstacleGuard.CELL);
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const key = `${cx}_${cz}`;
+        let list = this.pointBuckets.get(key);
+        if (!list) {
+          list = [];
+          this.pointBuckets.set(key, list);
+        }
+        list.push(item);
+      }
+    }
   }
 }
 
-function sidewalkOffsetMeters(road: RadarRoadSegment): number {
+/**
+ * 路缘外侧真实人行道（路边里面）偏移距离：
+ * 严格落在沥青马路与混凝土路缘压顶条石外侧（压顶外缘为 Tier 0: 6.04m / Tier 1: 4.64m / Tier 2: 3.44m），
+ * 让行人彻底离开机动车道、走在路边建筑前区人行道上
+ */
+function outerSidewalkOffsetMeters(road: RadarRoadSegment): number {
   if (road.tier === 3) {
     return 0;
   }
-  if (road.tier === 2) {
-    return 2.65;
-  }
-  if (road.tier === 1) {
-    return 4.15;
-  }
-  return 5.45;
+  return getRoadHalfWidth(road) + 1.65;
 }
 
 function isNearHotspot(x: number, z: number, viewpoints: LandmarkViewpoint[]): boolean {
@@ -219,21 +522,22 @@ function isNearHotspot(x: number, z: number, viewpoints: LandmarkViewpoint[]): b
 }
 
 /**
- * 基于渝中半岛真实 OSM 三维路网生成全城 NPC 行人可行走路径网络
- * 融合石阶梯坎（tier 3）、解放碑/洪崖洞商业街（tier 2）与地面干道双侧人行道，并自动连通相邻街口
+ * 基于渝中半岛真实 OSM 三维路网、视觉地形 BVH 与静态障碍真源生成严格位于「路边人行道/广场/石阶」的零穿模步行网络
  */
 export function buildPedestrianWalkGraph(
   pack: RadarPackData,
   viewpoints: LandmarkViewpoint[],
   sampleTerrainY: (worldX: number, worldZ: number) => number,
-): PedestrianPath[] {
-  const bldgGrid = new BuildingFootprintGrid(pack.buildings);
-  const carLaneGrid = new CarriagewayGuardGrid(pack.roads);
+  obstacles?: PedestrianStaticObstacles,
+  visualGroundSampler: VisualGroundSampler | null = null,
+): { paths: PedestrianPath[]; obstacleGuard: PedestrianObstacleGuard } {
+  const obstacleGuard = new PedestrianObstacleGuard(pack, obstacles, visualGroundSampler);
   const paths: PedestrianPath[] = [];
 
   const pushPolyline = (
     rawPts: THREE.Vector3[],
     isStairs: boolean,
+    isElevatedWalkway: boolean,
   ): void => {
     if (rawPts.length < 2) {
       return;
@@ -244,7 +548,7 @@ export function buildPedestrianWalkGraph(
       acc += rawPts[i].distanceTo(rawPts[i - 1]);
       cum.push(acc);
     }
-    if (acc < 14) {
+    if (acc < 12) {
       return;
     }
     const mid = rawPts[Math.floor(rawPts.length * 0.5)];
@@ -255,6 +559,7 @@ export function buildPedestrianWalkGraph(
       totalLength: acc,
       isHotspot: isNearHotspot(mid.x, mid.z, viewpoints),
       isStairs,
+      isElevatedWalkway,
       nextPaths: [],
     });
   };
@@ -263,7 +568,6 @@ export function buildPedestrianWalkGraph(
     if (road.pts.length < 2 || road.name.includes('隧道')) {
       continue;
     }
-    // 跨江机动大桥仅保留千厮门外侧人行步道，其余高速高架不生成普通行人
     const isQiansimenBridge = road.bridge && road.name.includes('千厮门');
     if (road.bridge && !isQiansimenBridge) {
       continue;
@@ -276,91 +580,231 @@ export function buildPedestrianWalkGraph(
       continue;
     }
 
-    const offset = isQiansimenBridge ? 4.85 : sidewalkOffsetMeters(road);
-    const sides = road.tier === 3 ? [0] : isQiansimenBridge ? [1] : [-1, 1];
+    const isStairs = road.tier === 3;
+    const isElevated = isStairs || isQiansimenBridge;
+    const offset = isQiansimenBridge
+      ? Math.max(2.9, getRoadHalfWidth(road) - 0.65)
+      : outerSidewalkOffsetMeters(road);
+    const sides: Array<-1 | 0 | 1> = isStairs ? [0] : isQiansimenBridge ? [1] : [-1, 1];
 
     for (const side of sides) {
-      let currentRun: THREE.Vector3[] = [];
-
-      for (let i = 0; i < clipped.length; i += 1) {
-        const curr = clipped[i];
-        const prev = clipped[Math.max(0, i - 1)];
-        const next = clipped[Math.min(clipped.length - 1, i + 1)];
-        const dx = next[0] - prev[0];
-        const dz = next[2] - prev[2];
-        const len = Math.hypot(dx, dz) || 1;
-        const rightX = -dz / len;
-        const rightZ = dx / len;
-
-        const wx = curr[0] + rightX * side * offset;
-        const wz = curr[2] + rightZ * side * offset;
-        let wy = curr[1];
-
-        let valid = !bldgGrid.isInside(wx, wz);
-        if (valid && road.tier !== 3) {
-          valid = !carLaneGrid.isInsideCarLane(road.id, wx, wy, wz);
+      const offsetPts =
+        side === 0 ? clipped : computeMiterOffsets(clipped, side, offset);
+      // 非高架路边人行道按 <= 3.5m 细分采样并保留路外单位法向，便于遇到路灯/树干时就地平滑绕杆而不切断人行道
+      const samplePts: Array<{
+        pt: [number, number, number];
+        outX: number;
+        outZ: number;
+      }> = [];
+      if (isElevated) {
+        for (let i = 0; i < offsetPts.length; i += 1) {
+          samplePts.push({ pt: offsetPts[i], outX: 0, outZ: 0 });
         }
-        if (valid && !isQiansimenBridge) {
-          const terrY = sampleTerrainY(wx, wz);
-          if (terrY <= pack.waterY + 1.6) {
-            valid = false;
-          } else if (road.tier <= 1 && curr[1] - terrY > 3.2) {
-            // 临崖堡坎路段严格贴靠护栏内侧路肩行走，既不悬空飞出护栏外也不侵占行车道
-            wy = curr[1] + 0.04;
-          } else if (road.tier <= 1 && Math.abs(terrY - curr[1]) <= 3.2) {
-            wy = THREE.MathUtils.lerp(curr[1], terrY, 0.25);
+      } else {
+        for (let i = 0; i < offsetPts.length - 1; i += 1) {
+          const a = offsetPts[i];
+          const b = offsetPts[i + 1];
+          const ca = clipped[i];
+          const cb = clipped[i + 1];
+          const segLen = Math.hypot(b[0] - a[0], b[2] - a[2]);
+          const subSteps = Math.max(1, Math.ceil(segLen / 3.5));
+          for (let s = 0; s <= subSteps; s += 1) {
+            if (i > 0 && s === 0) {
+              continue;
+            }
+            const f = s / subSteps;
+            const px = a[0] + (b[0] - a[0]) * f;
+            const py = a[1] + (b[1] - a[1]) * f;
+            const pz = a[2] + (b[2] - a[2]) * f;
+            const cx = ca[0] + (cb[0] - ca[0]) * f;
+            const cz = ca[2] + (cb[2] - ca[2]) * f;
+            const odx = px - cx;
+            const odz = pz - cz;
+            const olen = Math.hypot(odx, odz) || 1;
+            samplePts.push({
+              pt: [px, py, pz],
+              outX: odx / olen,
+              outZ: odz / olen,
+            });
+          }
+        }
+      }
+
+      let currentRun: THREE.Vector3[] = [];
+      const lateralProbes = isElevated ? [0] : [0, 1.05, 1.9, -0.45];
+
+      for (let i = 0; i < samplePts.length; i += 1) {
+        const { pt, outX, outZ } = samplePts[i];
+        let bestWx = pt[0];
+        let bestWy = pt[1];
+        let bestWz = pt[2];
+        let valid = false;
+
+        for (let pi = 0; pi < lateralProbes.length; pi += 1) {
+          const shift = lateralProbes[pi];
+          const wx = pt[0] + outX * shift;
+          const wz = pt[2] + outZ * shift;
+          let wy = pt[1];
+
+          if (isElevated) {
+            if (wy <= pack.waterY + 1.6) {
+              continue;
+            }
+          } else {
+            // 路边人行道严格采样真实视觉地面高程，自动剔除陡坎临崖侧与垂直堡坎墙面
+            const groundHit = visualGroundSampler ? visualGroundSampler(wx, wz) : null;
+            if (visualGroundSampler && !groundHit) {
+              continue;
+            }
+            const terrY = groundHit ? groundHit.y : sampleTerrainY(wx, wz);
+            const slopeOk = groundHit ? groundHit.normalY >= 0.74 : true;
+            const relY = terrY - pt[1];
+            if (!slopeOk || terrY <= pack.waterY + 1.6 || relY < -1.25 || relY > 1.25) {
+              continue;
+            }
+            wy = terrY;
+          }
+
+          if (obstacleGuard.isStaticBlocked(wx, wy, wz)) {
+            continue;
+          }
+          if (!isElevated && obstacleGuard.isInsideAnyRoadAsphalt(wx, wy, wz)) {
+            continue;
+          }
+          if (isQiansimenBridge && obstacleGuard.isInsideOtherCarLane(road.id, wx, wy, wz)) {
+            continue;
+          }
+
+          bestWx = wx;
+          bestWy = wy;
+          bestWz = wz;
+          valid = true;
+          break;
+        }
+
+        const candidate = new THREE.Vector3(bestWx, bestWy, bestWz);
+        if (valid && currentRun.length > 0) {
+          const prev = currentRun[currentRun.length - 1];
+          const stepDyOk = isElevated || Math.abs(candidate.y - prev.y) <= 0.85;
+          if (
+            !stepDyOk ||
+            !obstacleGuard.isSegmentClear(
+              prev,
+              candidate,
+              road.id,
+              isQiansimenBridge,
+              !isElevated,
+            )
+          ) {
+            if (currentRun.length >= 2) {
+              pushPolyline(currentRun, isStairs, isElevated);
+              pushPolyline([...currentRun].reverse(), isStairs, isElevated);
+            }
+            currentRun = [candidate];
+            continue;
           }
         }
 
         if (valid) {
-          currentRun.push(new THREE.Vector3(wx, wy, wz));
+          currentRun.push(candidate);
         } else {
           if (currentRun.length >= 2) {
-            pushPolyline(currentRun, road.tier === 3);
-            pushPolyline([...currentRun].reverse(), road.tier === 3);
+            pushPolyline(currentRun, isStairs, isElevated);
+            pushPolyline([...currentRun].reverse(), isStairs, isElevated);
           }
           currentRun = [];
         }
       }
 
       if (currentRun.length >= 2) {
-        pushPolyline(currentRun, road.tier === 3);
-        pushPolyline([...currentRun].reverse(), road.tier === 3);
+        pushPolyline(currentRun, isStairs, isElevated);
+        pushPolyline([...currentRun].reverse(), isStairs, isElevated);
       }
     }
   }
 
-  // 针对解放碑步行街广场与洪崖洞滨江观景步廊补充高人气近景漫步环线，让核心打卡点随时富有生活烟火气
+  // 核心地标广场近景漫步环线（按 1.5m 细分，无条件贴合真实视觉地面，命中失效或陡坡直接截断杜绝浮空）
+  const pushValidatedManualLoop = (waypoints: THREE.Vector3[]): void => {
+    let run: THREE.Vector3[] = [];
+    for (let i = 0; i < waypoints.length - 1; i += 1) {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const steps = Math.max(1, Math.ceil(a.distanceTo(b) / 1.5));
+      for (let s = 0; s <= steps; s += 1) {
+        if (i > 0 && s === 0) {
+          continue;
+        }
+        const pt = new THREE.Vector3().lerpVectors(a, b, s / steps);
+        let groundValid = true;
+        if (visualGroundSampler) {
+          const hit = visualGroundSampler(pt.x, pt.z);
+          if (!hit || hit.normalY < 0.74 || hit.y <= pack.waterY + 1.6) {
+            groundValid = false;
+          } else {
+            pt.y = hit.y;
+          }
+        } else {
+          pt.y = sampleTerrainY(pt.x, pt.z);
+          if (pt.y <= pack.waterY + 1.6) {
+            groundValid = false;
+          }
+        }
+        const blocked =
+          !groundValid ||
+          obstacleGuard.isStaticBlocked(pt.x, pt.y, pt.z) ||
+          obstacleGuard.isInsideAnyRoadAsphalt(pt.x, pt.y, pt.z);
+        if (!blocked) {
+          const prev = run.length > 0 ? run[run.length - 1] : null;
+          const stepOk =
+            !prev ||
+            (Math.abs(pt.y - prev.y) <= 0.65 &&
+              obstacleGuard.isSegmentClear(prev, pt, -1, false, true));
+          if (stepOk) {
+            run.push(pt);
+          } else {
+            if (run.length >= 2) {
+              pushPolyline(run, false, false);
+              pushPolyline([...run].reverse(), false, false);
+            }
+            run = [pt];
+          }
+        } else {
+          if (run.length >= 2) {
+            pushPolyline(run, false, false);
+            pushPolyline([...run].reverse(), false, false);
+          }
+          run = [];
+        }
+      }
+    }
+    if (run.length >= 2) {
+      pushPolyline(run, false, false);
+      pushPolyline([...run].reverse(), false, false);
+    }
+  };
+
   const jfbVp = viewpoints.find((v) => v.id === 'jiefangbei');
   if (jfbVp) {
-    const jfbLoop: THREE.Vector3[] = [
-      new THREE.Vector3(jfbVp.x - 16, jfbVp.y - 0.85, jfbVp.z - 8),
-      new THREE.Vector3(jfbVp.x + 14, jfbVp.y - 0.85, jfbVp.z - 12),
-      new THREE.Vector3(jfbVp.x + 22, jfbVp.y - 0.85, jfbVp.z - 38),
-      new THREE.Vector3(jfbVp.x - 12, jfbVp.y - 0.85, jfbVp.z - 36),
-      new THREE.Vector3(jfbVp.x - 16, jfbVp.y - 0.85, jfbVp.z - 8),
-    ].filter((pt) => !bldgGrid.isInside(pt.x, pt.z));
-    if (jfbLoop.length >= 3) {
-      pushPolyline(jfbLoop, false);
-      pushPolyline([...jfbLoop].reverse(), false);
-    }
+    pushValidatedManualLoop([
+      new THREE.Vector3(jfbVp.x - 16, jfbVp.y - 0.84, jfbVp.z - 8),
+      new THREE.Vector3(jfbVp.x + 14, jfbVp.y - 0.84, jfbVp.z - 12),
+      new THREE.Vector3(jfbVp.x + 22, jfbVp.y - 0.84, jfbVp.z - 38),
+      new THREE.Vector3(jfbVp.x - 12, jfbVp.y - 0.84, jfbVp.z - 36),
+      new THREE.Vector3(jfbVp.x - 16, jfbVp.y - 0.84, jfbVp.z - 8),
+    ]);
   }
 
   const hydVp = viewpoints.find((v) => v.id === 'hongyadong');
   if (hydVp) {
-    const hydPromenade: THREE.Vector3[] = [
-      new THREE.Vector3(hydVp.x - 36, hydVp.y - 0.85, hydVp.z + 18),
-      new THREE.Vector3(hydVp.x - 14, hydVp.y - 0.85, hydVp.z + 6),
-      new THREE.Vector3(hydVp.x + 12, hydVp.y - 0.85, hydVp.z - 8),
-      new THREE.Vector3(hydVp.x + 38, hydVp.y - 0.85, hydVp.z - 22),
-    ].filter((pt) => !bldgGrid.isInside(pt.x, pt.z));
-    if (hydPromenade.length >= 2) {
-      pushPolyline(hydPromenade, false);
-      pushPolyline([...hydPromenade].reverse(), false);
-    }
+    pushValidatedManualLoop([
+      new THREE.Vector3(hydVp.x - 36, hydVp.y - 0.84, hydVp.z + 18),
+      new THREE.Vector3(hydVp.x - 14, hydVp.y - 0.84, hydVp.z + 6),
+      new THREE.Vector3(hydVp.x + 12, hydVp.y - 0.84, hydVp.z - 8),
+      new THREE.Vector3(hydVp.x + 38, hydVp.y - 0.84, hydVp.z - 22),
+    ]);
   }
 
-  // 空间桶快速连通端点相邻的人行道与石阶，形成闭环街区漫步流
+  // 仅当相邻街口端点间距 <= 5.5m 且过渡连线不穿越压顶/护栏/建筑时建立续行连通
   const startBuckets = new Map<string, number[]>();
   const cell = 10;
   for (const p of paths) {
@@ -396,8 +840,8 @@ export function buildPedestrianWalkGraph(
           const pB = paths[bid];
           const startB = pB.points[0];
           if (
-            Math.hypot(endPt.x - startB.x, endPt.z - startB.z) > 8.5 ||
-            Math.abs(endPt.y - startB.y) > 3.6
+            Math.hypot(endPt.x - startB.x, endPt.z - startB.z) > 7.5 ||
+            Math.abs(endPt.y - startB.y) > 2.2
           ) {
             continue;
           }
@@ -406,8 +850,8 @@ export function buildPedestrianWalkGraph(
           const dirBz = nextB.z - startB.z;
           const lenB = Math.hypot(dirBx, dirBz) || 1;
           const dot = (dirAx * dirBx + dirAz * dirBz) / (lenA * lenB);
-          // 优先向前或转弯续行，避免在同路段原地立即 180° 折返
-          if (dot > -0.45) {
+          const forbidAsphalt = !pA.isElevatedWalkway && !pB.isElevatedWalkway;
+          if (dot > -0.35 && obstacleGuard.isSegmentClear(endPt, startB, -1, false, forbidAsphalt)) {
             pA.nextPaths.push(bid);
           }
         }
@@ -415,5 +859,5 @@ export function buildPedestrianWalkGraph(
     }
   }
 
-  return paths;
+  return { paths, obstacleGuard };
 }

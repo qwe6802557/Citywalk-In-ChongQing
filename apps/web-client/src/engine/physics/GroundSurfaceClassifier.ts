@@ -1,4 +1,5 @@
 import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import { getRoadHalfWidth } from '@/engine/world/props/RoadRetainingWallBuilder';
 
 /** 山城步行脚下声学材质分类：青石阶/广场石板、柏油路、跨江钢混桥面、山城土石坡地 */
 export type GroundSurfaceType = 'stone' | 'asphalt' | 'bridge' | 'earth';
@@ -22,16 +23,7 @@ function roadSurfaceHalfWidth(seg: RadarRoadSegment): number {
   if (seg.tier === 3) {
     return 2.6;
   }
-  if (seg.bridge) {
-    return seg.tier === 0 ? 6.0 : 4.6;
-  }
-  if (seg.tier === 0) {
-    return 6.2;
-  }
-  if (seg.tier === 1) {
-    return 4.8;
-  }
-  return 3.8;
+  return getRoadHalfWidth(seg) + 0.45;
 }
 
 function distSqToSegmentXZ(

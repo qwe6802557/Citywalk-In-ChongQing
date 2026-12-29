@@ -16,26 +16,26 @@ export class VehicleDoorRig {
   private smoothedDipRoll = 0;
   private dipRollVelocity = 0;
 
-  /** Blender 导出的精确前端 A 柱铰链世界坐标（Three.js Y-Up: x=x, y=z, z=-y） */
-  private static readonly HINGE_LEFT = new THREE.Vector3(0.915, -0.18, 0.885);
-  private static readonly HINGE_RIGHT = new THREE.Vector3(-0.915, -0.18, 0.885);
-  /** 跑车车门最大外展角（56°） */
-  private static readonly MAX_OPEN_RAD = THREE.MathUtils.degToRad(56);
+  private readonly maxOpenRad: number;
 
   constructor(
     chassisTiltGroup: THREE.Group,
     doorLeftNode: THREE.Object3D,
     doorRightNode: THREE.Object3D,
+    hingeLeft: THREE.Vector3 = new THREE.Vector3(0.915, -0.18, 0.885),
+    hingeRight: THREE.Vector3 = new THREE.Vector3(-0.915, -0.18, 0.885),
+    maxOpenDeg = 56,
   ) {
+    this.maxOpenRad = THREE.MathUtils.degToRad(maxOpenDeg);
     this.leftPivot.name = 'Door_Hinge_L';
-    this.leftPivot.position.copy(VehicleDoorRig.HINGE_LEFT);
-    doorLeftNode.position.sub(VehicleDoorRig.HINGE_LEFT);
+    this.leftPivot.position.copy(hingeLeft);
+    doorLeftNode.position.sub(hingeLeft);
     this.leftPivot.add(doorLeftNode);
     chassisTiltGroup.add(this.leftPivot);
 
     this.rightPivot.name = 'Door_Hinge_R';
-    this.rightPivot.position.copy(VehicleDoorRig.HINGE_RIGHT);
-    doorRightNode.position.sub(VehicleDoorRig.HINGE_RIGHT);
+    this.rightPivot.position.copy(hingeRight);
+    doorRightNode.position.sub(hingeRight);
     this.rightPivot.add(doorRightNode);
     chassisTiltGroup.add(this.rightPivot);
   }
@@ -65,8 +65,8 @@ export class VehicleDoorRig {
     }
 
     // 右手系下车头沿 +Z，左门 (+X) 向外展开绕 +Y 旋转负角，右门 (-X) 旋转正角
-    this.leftPivot.rotation.y = -this.leftOpen * VehicleDoorRig.MAX_OPEN_RAD;
-    this.rightPivot.rotation.y = this.rightOpen * VehicleDoorRig.MAX_OPEN_RAD;
+    this.leftPivot.rotation.y = -this.leftOpen * this.maxOpenRad;
+    this.rightPivot.rotation.y = this.rightOpen * this.maxOpenRad;
 
     const springK = 52;
     const damping = 9.5;

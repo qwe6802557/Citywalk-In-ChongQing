@@ -142,8 +142,9 @@ export class ChongqingSignageBuilder {
     scene: THREE.Scene,
     pack: RadarPackData,
     initialPreset: LightingPreset,
+    sampleTerrainY?: (worldX: number, worldZ: number) => number,
   ): void {
-    const placements = computeChongqingSignageLayout(pack);
+    const placements = computeChongqingSignageLayout(pack, sampleTerrainY);
     if (placements.length === 0) {
       return;
     }

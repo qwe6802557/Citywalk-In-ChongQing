@@ -12,6 +12,10 @@ import {
   applyBuildingBoxUvs,
   applyWorldPlanarUvs,
 } from '@/engine/world/materials/WorldUvProjector';
+import {
+  createWetAsphaltRoadMaterial,
+  type WetRoadSurfaceController,
+} from '@/engine/world/weather/WetRoadMaterialBuilder';
 import type { LightingPreset } from '@/game/types';
 
 interface EmissiveControlEntry {
@@ -31,10 +35,33 @@ interface EmissiveControlEntry {
 export class CityMaterialUpgrader {
   private readonly textures: CityTextureLibrary;
   private readonly emissiveControls: EmissiveControlEntry[] = [];
+  private readonly wetMaterials: Array<{
+    material: THREE.MeshStandardMaterial;
+    dryRoughness: number;
+    wetRoughness: number;
+    dryEnv: number;
+    wetEnv: number;
+  }> = [];
+  private readonly flowTextures: THREE.Texture[] = [];
   private waterSurface: WaterSurfaceController | null = null;
+  private wetRoadSurface: WetRoadSurfaceController | null = null;
 
   constructor() {
     this.textures = createCityTextureLibrary();
+  }
+
+  private loadFlowTexture(url: string, isColor: boolean): THREE.Texture {
+    const loader = new THREE.TextureLoader();
+    const tex = loader.load(url);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 16;
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    this.flowTextures.push(tex);
+    return tex;
   }
 
   /** 遍历视觉场景根节点并完成 UV 投影、PBR 纹理装配与昼夜发光表登记 */
@@ -71,6 +98,19 @@ export class CityMaterialUpgrader {
         matNames.includes('Mat_Bridge_Deck')
       ) {
         applyWorldPlanarUvs(node, 8);
+        if (!this.wetRoadSurface) {
+          const asphaltAlbedo = this.loadFlowTexture('/textures/cq_asphalt_albedo.jpg', true);
+          const asphaltNormal = this.loadFlowTexture('/textures/cq_asphalt_normal.jpg', false);
+          const asphaltRough = this.loadFlowTexture('/textures/cq_asphalt_roughness.jpg', false);
+          this.wetRoadSurface = createWetAsphaltRoadMaterial(
+            asphaltAlbedo,
+            asphaltNormal,
+            asphaltRough,
+            initialPreset,
+          );
+        }
+        node.material = this.wetRoadSurface.material;
+        return;
       } else if (node.name.startsWith('Vis_Steps_Yuzhong') || matNames.includes('Mat_Mountain_Steps')) {
         applyWorldPlanarUvs(node, 6);
       } else if (
@@ -117,16 +157,37 @@ export class CityMaterialUpgrader {
     }
 
     this.waterSurface?.applyLightingPreset(preset);
+    this.wetRoadSurface?.applyLightingPreset(preset);
   }
 
-  /** 驱动嘉陵江与长江交汇水面双尺度波纹平滑流动 */
+  /** 根据山城细雨状态实时更新道路 TSL 积水反光、青石梯坎与建筑立面湿润光泽 */
+  public setWeatherState(wetness: number, rainIntensity: number): void {
+    this.wetRoadSurface?.setWeatherState(wetness, rainIntensity);
+    for (const item of this.wetMaterials) {
+      item.material.roughness = THREE.MathUtils.lerp(
+        item.dryRoughness,
+        item.wetRoughness,
+        wetness,
+      );
+      item.material.envMapIntensity = THREE.MathUtils.lerp(item.dryEnv, item.wetEnv, wetness);
+    }
+  }
+
+  /** 驱动嘉陵江与长江交汇水面双尺度波纹与雨天积水涟漪平滑流动 */
   public update(elapsedSeconds: number): void {
     this.waterSurface?.update(elapsedSeconds);
+    this.wetRoadSurface?.update(elapsedSeconds);
   }
 
   public dispose(): void {
     this.waterSurface?.dispose();
     this.waterSurface = null;
+    this.wetRoadSurface?.dispose();
+    this.wetRoadSurface = null;
+    for (const tex of this.flowTextures) {
+      tex.dispose();
+    }
+    this.flowTextures.length = 0;
     this.textures.dispose();
   }
 
@@ -157,13 +218,25 @@ export class CityMaterialUpgrader {
         mat.envMapIntensity = 0.75;
         mat.needsUpdate = true;
         break;
-      case 'Mat_Mountain_Steps':
+      case 'Mat_Mountain_Steps': {
+        const stoneAlbedo = this.loadFlowTexture('/textures/cq_bluestone_albedo.jpg', true);
+        const stoneNormal = this.loadFlowTexture('/textures/cq_bluestone_normal.jpg', false);
         mat.color.set('#d5dce2');
-        mat.map = this.textures.bluestoneMap;
+        mat.map = stoneAlbedo;
+        mat.normalMap = stoneNormal;
+        mat.normalScale = new THREE.Vector2(0.75, 0.75);
         mat.roughness = 0.84;
         mat.metalness = 0.04;
         mat.needsUpdate = true;
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.84,
+          wetRoughness: 0.28,
+          dryEnv: 0.75,
+          wetEnv: 1.85,
+        });
         break;
+      }
       case 'Mat_Terrain_Yuzhong':
         mat.color.set('#e2ddd3');
         mat.map = this.textures.terrainDetailMap;
@@ -174,14 +247,24 @@ export class CityMaterialUpgrader {
         mat.envMapIntensity = 0.55;
         mat.needsUpdate = true;
         break;
-      case 'Mat_HYD_CliffStone':
-        mat.color.set('#7a7268');
-        mat.map = this.textures.bluestoneMap;
-        mat.bumpMap = this.textures.bluestoneMap;
-        mat.bumpScale = 0.09;
+      case 'Mat_HYD_CliffStone': {
+        const cliffAlbedo = this.loadFlowTexture('/textures/cq_bluestone_albedo.jpg', true);
+        const cliffNormal = this.loadFlowTexture('/textures/cq_bluestone_normal.jpg', false);
+        mat.color.set('#847b70');
+        mat.map = cliffAlbedo;
+        mat.normalMap = cliffNormal;
+        mat.normalScale = new THREE.Vector2(0.9, 0.9);
         mat.roughness = 0.9;
         mat.needsUpdate = true;
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.9,
+          wetRoughness: 0.36,
+          dryEnv: 0.65,
+          wetEnv: 1.55,
+        });
         break;
+      }
       case 'Mat_RFC_SailCurtainGlass':
       case 'Mat_WFC_SapphireGlass':
         mat.roughness = 0.14;
@@ -261,15 +344,25 @@ export class CityMaterialUpgrader {
     envMapIntensity: number,
     duskEmissive: number,
   ): void {
+    const facadeDetailNormal = this.loadFlowTexture('/textures/cq_concrete_facade_normal.jpg', false);
     mat.color.set('#ffffff');
     mat.map = set.map;
     mat.roughnessMap = set.roughnessMap;
+    mat.normalMap = facadeDetailNormal;
+    mat.normalScale = new THREE.Vector2(0.45, 0.45);
     mat.emissive.set('#ffffff');
     mat.emissiveMap = set.emissiveMap;
     mat.roughness = 0.9;
     mat.metalness = metalness;
     mat.envMapIntensity = envMapIntensity;
     mat.needsUpdate = true;
+    this.wetMaterials.push({
+      material: mat,
+      dryRoughness: 0.9,
+      wetRoughness: 0.52,
+      dryEnv: envMapIntensity,
+      wetEnv: envMapIntensity * 1.45,
+    });
     this.emissiveControls.push({
       material: mat,
       duskIntensity: duskEmissive,

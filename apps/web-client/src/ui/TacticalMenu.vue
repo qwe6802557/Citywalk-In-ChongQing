@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { LocomotionMode } from '@chongqing/protocol';
+import type { DrivableVehicleId } from '@/engine/entities/vehicle/VehicleCatalog';
 import type { HudSnapshot } from '@/game/types';
 
 defineProps<{
@@ -11,6 +12,9 @@ const emit = defineEmits<{
   toggleLighting: [];
   toggleHeadlights: [];
   toggleAudioMuted: [];
+  toggleWeather: [];
+  selectVehicle: [vehicleId: DrivableVehicleId];
+  repairVehicle: [];
   cycleTransit: [];
   toggleRadarZoom: [];
   toggleTelemetry: [];
@@ -34,7 +38,7 @@ const emit = defineEmits<{
 
       <div class="sheet-grid">
         <div class="sheet-column">
-          <div class="section-label">核心地标巡礼 · 按 1–5 键快速瞬移</div>
+          <div class="section-label">核心地标巡礼 · 按 1–6 键快速瞬移</div>
           <ul class="landmark-list">
             <li
               v-for="(lm, idx) in snapshot.landmarks"
@@ -75,18 +79,52 @@ const emit = defineEmits<{
               </span>
             </button>
 
+            <button type="button" class="control-row" @click="emit('toggleWeather')">
+              <span class="ctrl-name">山城动态天气与湿滑反光路面</span>
+              <span class="ctrl-val" :class="{ 'is-on': snapshot.weatherPreset === 'rain' }">
+                {{ snapshot.weatherPreset === 'rain' ? '山城细雨' : '晴朗微雾' }} · [R]
+              </span>
+            </button>
+
             <button type="button" class="control-row is-action" @click="emit('cycleTransit')">
-              <span class="ctrl-name">轨道穿楼与跨江乘车视角</span>
+              <span class="ctrl-name">穿楼轻轨 / 长江索道 / 两江夜游</span>
               <span
                 class="ctrl-pill"
                 :class="{ 'is-on': snapshot.mode === LocomotionMode.Transit }"
               >
-                {{ snapshot.mode === LocomotionMode.Transit ? '乘行中 / 换乘' : '立即登车' }} · [T]
+                {{ snapshot.mode === LocomotionMode.Transit ? '观景中 / 切换' : '立即乘行' }} · [T]
               </span>
             </button>
 
+            <div class="garage-box">
+              <div class="garage-head">
+                <span class="ctrl-name">山城车库 · 可驾驶车种切换 [G]</span>
+                <button
+                  v-if="snapshot.vehicleIntegrity < 100"
+                  type="button"
+                  class="repair-chip"
+                  @click="emit('repairVehicle')"
+                >
+                  耐久 {{ snapshot.vehicleIntegrity }}% · 修复 [K]
+                </button>
+                <span v-else class="ctrl-val is-ok">完好 100%</span>
+              </div>
+              <div class="vehicle-pills">
+                <button
+                  v-for="veh in snapshot.availableVehicles"
+                  :key="veh.id"
+                  type="button"
+                  class="veh-pill"
+                  :class="{ 'is-active': snapshot.vehicleId === veh.id }"
+                  @click="emit('selectVehicle', veh.id)"
+                >
+                  {{ veh.shortTag }}
+                </button>
+              </div>
+            </div>
+
             <button type="button" class="control-row" @click="emit('toggleHeadlights')">
-              <span class="ctrl-name">山城超跑双聚光远光灯</span>
+              <span class="ctrl-name">载具双聚光远光大灯</span>
               <span class="ctrl-val" :class="{ 'is-on': snapshot.headlightsOn }">
                 {{ snapshot.headlightsOn ? '已开启' : '已关闭' }} · [H]
               </span>
@@ -127,10 +165,12 @@ const emit = defineEmits<{
 
       <div class="key-legend">
         <span>WASD 移动/驾驶</span>
-        <span>Shift 冲刺</span>
         <span>Space 跳跃/手刹</span>
         <span>F 上下车</span>
-        <span>点击画面 自由环视</span>
+        <span>G 换车</span>
+        <span>R 细雨</span>
+        <span>K 修车</span>
+        <span>T 轨道/索道/渡轮</span>
       </div>
     </section>
   </div>
@@ -340,6 +380,67 @@ const emit = defineEmits<{
 
 .ctrl-val.is-on {
   color: var(--cq-accent-amber);
+}
+
+.ctrl-val.is-ok {
+  color: var(--cq-accent-emerald);
+}
+
+.garage-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.035);
+  border: 1px solid rgba(248, 250, 252, 0.08);
+}
+
+.garage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.repair-chip {
+  cursor: pointer;
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.22);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+}
+
+.vehicle-pills {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.veh-pill {
+  cursor: pointer;
+  font-family: var(--cq-font-sans);
+  font-size: 11.5px;
+  padding: 5px 6px;
+  border-radius: 5px;
+  color: var(--cq-hud-text-secondary);
+  background: rgba(248, 250, 252, 0.05);
+  border: 1px solid rgba(248, 250, 252, 0.12);
+  transition: all 130ms ease;
+}
+
+.veh-pill:hover {
+  color: var(--cq-hud-text-primary);
+  border-color: rgba(248, 250, 252, 0.35);
+}
+
+.veh-pill.is-active {
+  color: var(--cq-accent-amber);
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.52);
 }
 
 .key-legend {

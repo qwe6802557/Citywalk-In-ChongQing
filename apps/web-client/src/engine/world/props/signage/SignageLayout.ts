@@ -20,7 +20,10 @@ function deterministicPick(seed: number, length: number): number {
 }
 
 /** 构造精准对齐洪崖洞、李子坝穿楼站、解放碑核心商圈与出生点街区的招牌与商业大屏点位 */
-export function computeChongqingSignageLayout(pack: RadarPackData): SignPlacement[] {
+export function computeChongqingSignageLayout(
+  pack: RadarPackData,
+  sampleTerrainY?: (worldX: number, worldZ: number) => number,
+): SignPlacement[] {
   const signs: SignPlacement[] = [];
 
   // 洪崖洞 11 层吊脚楼临江面精装招牌（严格对齐 sculpt_yuzhong_landmarks.py 5F/8F 护栏外缘与 4:1 字体比例）
@@ -288,16 +291,27 @@ export function computeChongqingSignageLayout(pack: RadarPackData): SignPlacemen
     placedCells.add(cellKey);
 
     const roll = deterministicPick(bi * 1.37 + bestEdge.mx, 10);
+    const localGroundY = sampleTerrainY
+      ? Math.max(bestEdge.roadY, sampleTerrainY(bestEdge.mx + bestEdge.nx * 0.5, bestEdge.mz + bestEdge.nz * 0.5))
+      : bestEdge.roadY;
+
+    // 若建筑外墙边实测地面明显高于道路，按局部真实地面抬升挂装基线，彻底避免坡地招牌埋入山体
+    if (localGroundY - bestEdge.roadY > 14.0) {
+      continue;
+    }
 
     // 解放碑与国泰核心商圈大面宽临街建筑额外挂载现代商业灯箱大屏（1.68:1）
     if (matchedHub.isCbd && bestEdge.edgeLen >= 13 && roll < 5) {
       const boardW = Math.min(15.5, Math.max(9.5, bestEdge.edgeLen * 0.56));
       const boardH = boardW / 1.68;
+      const sx = bestEdge.mx + bestEdge.nx * 0.48;
+      const sz = bestEdge.mz + bestEdge.nz * 0.48;
+      const minCenterY = sampleTerrainY ? sampleTerrainY(sx, sz) + boardH * 0.5 + 2.4 : -Infinity;
       const slotIndex = boardPool[deterministicPick(bi * 7.13 + bestEdge.mz, boardPool.length)];
       signs.push({
-        x: bestEdge.mx + bestEdge.nx * 0.48,
-        y: bestEdge.roadY + 12.6,
-        z: bestEdge.mz + bestEdge.nz * 0.48,
+        x: sx,
+        y: Math.max(localGroundY + 12.6, minCenterY),
+        z: sz,
         yaw: Math.atan2(bestEdge.nx, bestEdge.nz),
         width: boardW,
         height: boardH,
@@ -310,12 +324,15 @@ export function computeChongqingSignageLayout(pack: RadarPackData): SignPlacemen
     if (roll >= 6) {
       const signH = 4.9 + deterministicPick(bi * 5.7, 5) * 0.28;
       const signW = signH / 3.25;
-      const mountY = bestEdge.roadY + 7.6;
+      const sx = bestEdge.mx + bestEdge.nx * (signW * 0.5 + 0.55);
+      const sz = bestEdge.mz + bestEdge.nz * (signW * 0.5 + 0.55);
+      const minCenterY = sampleTerrainY ? sampleTerrainY(sx, sz) + signH * 0.5 + 2.2 : -Infinity;
+      const mountY = Math.max(localGroundY + 7.6, minCenterY);
       const slotIndex = vertPool[deterministicPick(bi * 3.11 + bestEdge.mz, vertPool.length)];
       signs.push({
-        x: bestEdge.mx + bestEdge.nx * (signW * 0.5 + 0.55),
+        x: sx,
         y: mountY,
-        z: bestEdge.mz + bestEdge.nz * (signW * 0.5 + 0.55),
+        z: sz,
         yaw: Math.atan2(bestEdge.tx, bestEdge.tz),
         width: signW,
         height: signH,
@@ -326,12 +343,15 @@ export function computeChongqingSignageLayout(pack: RadarPackData): SignPlacemen
     } else {
       const signW = Math.min(10.0, Math.max(5.8, bestEdge.edgeLen * 0.5));
       const signH = signW / 4.0;
-      const mountY = bestEdge.roadY + 4.8;
+      const sx = bestEdge.mx + bestEdge.nx * 0.42;
+      const sz = bestEdge.mz + bestEdge.nz * 0.42;
+      const minCenterY = sampleTerrainY ? sampleTerrainY(sx, sz) + signH * 0.5 + 2.2 : -Infinity;
+      const mountY = Math.max(localGroundY + 4.8, minCenterY);
       const slotIndex = horizPool[deterministicPick(bi * 2.19 + bestEdge.mx, horizPool.length)];
       signs.push({
-        x: bestEdge.mx + bestEdge.nx * 0.42,
+        x: sx,
         y: mountY,
-        z: bestEdge.mz + bestEdge.nz * 0.42,
+        z: sz,
         yaw: Math.atan2(bestEdge.nx, bestEdge.nz),
         width: signW,
         height: signH,

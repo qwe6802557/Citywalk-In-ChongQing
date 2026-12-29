@@ -1,5 +1,6 @@
 import type { LocomotionMode } from '@chongqing/protocol';
 import type { CharacterAnimState } from '@/engine/entities/character/CharacterTypes';
+import type { DrivableVehicleId } from '@/engine/entities/vehicle/VehicleCatalog';
 import type { RadarNavSummary, RadarZoomMode } from '@/engine/minimap/RadarTypes';
 
 /** 渲染器实际激活的图形后端类型 */
@@ -7,6 +8,16 @@ export type GraphicsBackend = 'WebGPU' | 'WebGL2';
 
 /** 山城大气光照时段预设（晴朗日光 / 渝中鎏金暮色） */
 export type LightingPreset = 'day' | 'dusk';
+
+/** 山城动态天气预设（晴朗微雾 / 动态细雨与湿滑反光路面） */
+export type WeatherPreset = 'clear' | 'rain';
+
+/** 车库可选可驾驶载具摘要 */
+export interface VehicleOptionSummary {
+  id: DrivableVehicleId;
+  name: string;
+  shortTag: string;
+}
 
 /** 核心地标快捷巡礼锚点摘要 */
 export interface LandmarkShortcut {
@@ -60,4 +71,16 @@ export interface HudSnapshot {
   audioUnlocked: boolean;
   /** 右上角 WebGPU / FPS 性能遥测角标是否显示 */
   showTelemetry: boolean;
+  /** 当前动态天气预设 */
+  weatherPreset: WeatherPreset;
+  /** 当前激活可驾驶载具标识 */
+  vehicleId: DrivableVehicleId;
+  /** 当前激活可驾驶载具完整中文名称 */
+  vehicleName: string;
+  /** 当前载具仪表驱动/类型角标 */
+  vehicleDrivetrainLabel: string;
+  /** 当前载具结构完整度（0..100） */
+  vehicleIntegrity: number;
+  /** 车库可一键热切换的山城载具列表 */
+  availableVehicles: VehicleOptionSummary[];
 }

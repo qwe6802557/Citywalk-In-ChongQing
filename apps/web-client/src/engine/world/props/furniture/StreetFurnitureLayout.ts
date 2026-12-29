@@ -3,7 +3,10 @@ import type {
   RadarPackData,
   RadarRoadSegment,
 } from '@/engine/minimap/RadarTypes';
-import { computeMiterOffsets } from '@/engine/world/props/RoadRetainingWallBuilder';
+import {
+  computeMiterOffsets,
+  getRoadHalfWidth,
+} from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 
 /** 单盏路灯的世界空间布设参数 */
@@ -83,16 +86,7 @@ export const LAMP_ARM_REACH = 1.68;
 const WORLD_BOUND_LIMIT = 890;
 
 function roadHalfWidth(seg: RadarRoadSegment): number {
-  if (seg.bridge) {
-    return seg.tier === 0 ? 5.5 : 4.2;
-  }
-  if (seg.tier === 0) {
-    return 5.8;
-  }
-  if (seg.tier === 1) {
-    return 4.4;
-  }
-  return 3.2;
+  return getRoadHalfWidth(seg);
 }
 
 export function deterministicHash(x: number, z: number, salt: number): number {
@@ -580,10 +574,10 @@ export function computeStreetFurnitureLayout(
               if (guard.isOverWater(terrainY, 1.5)) {
                 continue;
               }
-              if (Math.abs(terrainY - py) > 3.2) {
+              if (Math.abs(terrainY - py) > 2.2) {
                 continue;
               }
-              ly = Math.min(py, terrainY) - 0.2;
+              ly = Math.max(terrainY - 0.35, Math.min(py, terrainY) - 0.15);
             } else if (guard.isOverWater(py, 1.5)) {
               continue;
             }
@@ -595,7 +589,7 @@ export function computeStreetFurnitureLayout(
             if (
               inLizibaSightline ||
               guard.isInsideRoadway(lx, ly, lz, road.bridge ? -0.45 : 0.2, 8.2) ||
-              (!road.bridge && guard.isInsideBuilding(lx, lz, 0.85)) ||
+              guard.isInsideBuilding(lx, lz, 0.85) ||
               guard.isNearViewpoint(lx, lz, 10.5)
             ) {
               continue;

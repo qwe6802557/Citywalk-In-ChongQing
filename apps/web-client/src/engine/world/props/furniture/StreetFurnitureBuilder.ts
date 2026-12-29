@@ -15,6 +15,7 @@ import {
   computeStreetFurnitureLayout,
   type GuardrailChain,
   type HuangjueTreePlacement,
+  type StreetFurnitureLayout,
   type StreetLampPlacement,
 } from '@/engine/world/props/furniture/StreetFurnitureLayout';
 import type { LightingPreset } from '@/game/types';
@@ -43,7 +44,7 @@ export class StreetFurnitureBuilder {
     viewpoints: LandmarkViewpoint[],
     sampleTerrainY: (worldX: number, worldZ: number) => number,
     initialPreset: LightingPreset,
-  ): void {
+  ): StreetFurnitureLayout {
     const layout = computeStreetFurnitureLayout(pack, viewpoints, sampleTerrainY);
     this.buildLamps(layout.lamps);
     this.buildGuardrailChains(layout.bridgeRailChains, true);
@@ -53,6 +54,7 @@ export class StreetFurnitureBuilder {
 
     scene.add(this.root);
     this.applyLightingPreset(initialPreset);
+    return layout;
   }
 
   /** 按昼夜时段联动路灯灯罩自发光、柔和暖黄光晕显隐与近景实光池强度 */
