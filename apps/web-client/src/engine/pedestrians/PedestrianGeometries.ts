@@ -68,6 +68,15 @@ export const NPC_FAR_HEAD_TINT_PALETTE: readonly string[] = [
   '#fcf7f2',
 ];
 
+/** 雨天山城行人伞面配色表（明黄、晴蓝、雾白、绯红、墨绿五色点亮雨夜街景） */
+export const RAIN_UMBRELLA_PALETTE: readonly string[] = [
+  '#f5b72b',
+  '#3898d8',
+  '#e5ebf2',
+  '#c93d4b',
+  '#2f6f5e',
+];
+
 /** 同源低模远景四肢在 Three.js Y-Up 1.72m 基准身高下的精确肩/髋旋转枢纽 */
 export const FAR_ARM_PIVOT = { x: 0.152, y: 1.381, z: -0.035 } as const;
 export const FAR_LEG_PIVOT = { x: 0.087, y: 0.943, z: 0.006 } as const;
@@ -138,6 +147,16 @@ function bakeQuantizedMeshGeometry(mesh: THREE.Mesh): THREE.BufferGeometry {
     out.setAttribute('color', new THREE.BufferAttribute(colors, itemSize));
   }
 
+  const uvAttr = src.getAttribute('uv');
+  if (uvAttr) {
+    const uvs = new Float32Array(count * 2);
+    for (let i = 0; i < count; i += 1) {
+      uvs[i * 2] = uvAttr.getX(i);
+      uvs[i * 2 + 1] = uvAttr.getY(i);
+    }
+    out.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+
   if (src.index) {
     out.setIndex(src.index.clone());
   }
@@ -178,4 +197,22 @@ export async function loadFarHumanPedestrianGeometries(
     legLeft: requireGeo('Far_LegL'),
     legRight: requireGeo('Far_LegR'),
   };
+}
+
+/** 加载 Blender 5.3 雕刻的重庆雨伞模型并反量化展开为 InstancedMesh 就绪几何体 */
+export async function loadRainUmbrellaGeometry(
+  assetLoader: AssetLoader,
+): Promise<THREE.BufferGeometry> {
+  const gltf = await assetLoader.loadModelGlb('/models/rain_umbrella.glb');
+  gltf.scene.updateMatrixWorld(true);
+  let found: THREE.BufferGeometry | null = null;
+  gltf.scene.traverse((node) => {
+    if (!found && node instanceof THREE.Mesh && node.geometry instanceof THREE.BufferGeometry) {
+      found = bakeQuantizedMeshGeometry(node);
+    }
+  });
+  if (!found) {
+    throw new Error('雨伞资产 rain_umbrella.glb 缺少有效网格节点');
+  }
+  return found;
 }

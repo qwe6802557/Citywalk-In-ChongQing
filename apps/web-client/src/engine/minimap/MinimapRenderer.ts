@@ -85,6 +85,11 @@ export class MinimapRenderer {
     return this.pack;
   }
 
+  /** 暴露三维分层路网导航器，供车辆脱困道路对齐与极速挑战赛道检查点生成复用 */
+  public getRoadNavigator(): RoadGraphNavigator | null {
+    return this.navigator;
+  }
+
   /** 按世界坐标双线性采样渝中半岛地形高程（米） */
   public sampleTerrainHeight(worldX: number, worldZ: number): number {
     return this.sampleTerrainY(worldX, worldZ);
@@ -926,6 +931,46 @@ export class MinimapRenderer {
       ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const raceCps = state.raceCheckpoints;
+    if (raceCps?.current) {
+      const curRaw = project3D(raceCps.current.x, raceCps.current.y, raceCps.current.z, true);
+      const curPt = this.clampToRadarFrame(curRaw.sx, curRaw.sy, w, h, 14);
+      if (raceCps.next) {
+        const nextRaw = project3D(raceCps.next.x, raceCps.next.y, raceCps.next.z, true);
+        const nextPt = this.clampToRadarFrame(nextRaw.sx, nextRaw.sy, w, h, 14);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(curPt.x, curPt.y);
+        ctx.lineTo(nextPt.x, nextPt.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(nextPt.x, nextPt.y, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      const rPulse = 6.2 + Math.sin(state.elapsedSeconds * 7.0) * 2.0;
+      ctx.save();
+      ctx.translate(curPt.x, curPt.y);
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(0, 0, rPulse + 2.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#fbbf24';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, 5.0, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.restore();

@@ -1452,6 +1452,21 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
             if (p_deck - p_top).length < 360.0:
                 builder.add_strut_beam(p_top, p_deck, 0.11, IDX_CABLE)
 
+    # 千厮门下层轨道 6 号线南北两端山体盾构洞门与落地桥台（根除江北嘴高空悬空黑轨梁）
+    for end_idx in (0, len(centerline) - 1):
+        ep = centerline[end_idx]
+        adj = centerline[1 if end_idx == 0 else len(centerline) - 2]
+        out_xy = (ep - adj).xy.normalized()
+        pu = (out_xy.x, out_xy.y)
+        pv = (-pu[1], pu[0])
+        rail_floor_z = ep.z - truss_depth
+        rail_w = max(5.8, min(9.6, outer_half_widths[end_idx] - 0.9))
+        p_orig = (ep.x, ep.y)
+        builder.add_local_box(p_orig, pu, pv, 2.2, 0.0, rail_floor_z - 0.6, 5.4, rail_w * 2.0 + 2.4, 7.2, IDX_TRUSS)
+        builder.add_local_box(p_orig, pu, pv, -0.35, 0.0, rail_floor_z + 0.4, 0.9, rail_w * 1.72, 5.2, IDX_CABLE)
+        builder.add_local_box(p_orig, pu, pv, 2.2, -rail_w * 0.78, -6.0, 4.6, 2.2, rail_floor_z + 5.6, IDX_TRUSS)
+        builder.add_local_box(p_orig, pu, pv, 2.2, rail_w * 0.78, -6.0, 4.6, 2.2, rail_floor_z + 5.6, IDX_TRUSS)
+
     return builder.to_object("Vis_Hero_QiansimenBridge", vis_col)
 
 

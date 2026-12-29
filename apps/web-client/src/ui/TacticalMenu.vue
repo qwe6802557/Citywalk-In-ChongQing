@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { LocomotionMode } from '@chongqing/protocol';
 import type { DrivableVehicleId } from '@/engine/entities/vehicle/VehicleCatalog';
+import { PHOTO_ALBUM_LANDMARKS } from '@/engine/gameplay/photo/PhotoCatalog';
+import type { RaceCourseSpec } from '@/engine/gameplay/race/RaceCourseCatalog';
 import type { HudSnapshot } from '@/game/types';
 
 defineProps<{
@@ -15,12 +17,26 @@ const emit = defineEmits<{
   toggleWeather: [];
   selectVehicle: [vehicleId: DrivableVehicleId];
   repairVehicle: [];
+  rescueVehicle: [];
+  togglePhotoMode: [];
+  cycleRadio: [];
+  startRace: [courseId: RaceCourseSpec['id']];
+  abortRace: [];
   cycleTransit: [];
   toggleRadarZoom: [];
   toggleTelemetry: [];
   jumpLandmark: [index: number];
   routeLandmark: [index: number];
 }>();
+
+function formatBestTime(sec: number | null): string {
+  if (sec === null) {
+    return '未挑战';
+  }
+  const m = Math.floor(sec / 60);
+  const s = (sec - m * 60).toFixed(2).padStart(5, '0');
+  return `${String(m).padStart(2, '0')}:${s}`;
+}
 </script>
 
 <template>
@@ -67,6 +83,44 @@ const emit = defineEmits<{
               </div>
             </li>
           </ul>
+
+          <div class="section-label section-gap">
+            山城七大名片打卡图鉴 · {{ snapshot.photoMode.unlockedIds.length }}/{{ snapshot.photoMode.totalLandmarks }}
+          </div>
+          <div class="album-grid">
+            <span
+              v-for="item in PHOTO_ALBUM_LANDMARKS"
+              :key="item.id"
+              class="album-chip"
+              :class="{ 'is-unlocked': snapshot.photoMode.unlockedIds.includes(item.id) }"
+              :title="item.subtitle"
+            >
+              {{ item.name }}
+            </span>
+          </div>
+
+          <div class="section-label section-gap">渝中极速限时挑战 · [N] 启停</div>
+          <div class="race-list">
+            <div
+              v-for="course in snapshot.timeTrial.courses"
+              :key="course.id"
+              class="race-card"
+            >
+              <div class="race-card-info">
+                <strong class="race-card-name">{{ course.name }}</strong>
+                <span class="race-card-meta">
+                  {{ (course.lengthMeters / 1000).toFixed(2) }} km · 最佳 {{ formatBestTime(course.bestSeconds) }}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="row-btn is-primary"
+                @click="emit('startRace', course.id)"
+              >
+                发车
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="sheet-column">
@@ -123,6 +177,26 @@ const emit = defineEmits<{
               </div>
             </div>
 
+            <button type="button" class="control-row" @click="emit('togglePhotoMode')">
+              <span class="ctrl-name">自由拍照打卡与 5 款重庆电影滤镜</span>
+              <span class="ctrl-val is-on">立即取景 · [C]</span>
+            </button>
+
+            <button type="button" class="control-row" @click="emit('cycleRadio')">
+              <span class="ctrl-name">山城车载电台（车内外 3D 透传）</span>
+              <span
+                class="ctrl-val"
+                :class="{ 'is-on': snapshot.radio.stationId !== 'off' }"
+              >
+                {{ snapshot.radio.freq }} · [Q]
+              </span>
+            </button>
+
+            <button type="button" class="control-row" @click="emit('rescueVehicle')">
+              <span class="ctrl-name">翻车扶正与最近平坦车道脱困救援</span>
+              <span class="ctrl-val">立即复位 · [U]</span>
+            </button>
+
             <button type="button" class="control-row" @click="emit('toggleHeadlights')">
               <span class="ctrl-name">载具双聚光远光大灯</span>
               <span class="ctrl-val" :class="{ 'is-on': snapshot.headlightsOn }">
@@ -166,11 +240,15 @@ const emit = defineEmits<{
       <div class="key-legend">
         <span>WASD 移动/驾驶</span>
         <span>Space 跳跃/手刹</span>
+        <span>E 鸣笛</span>
+        <span>U 翻车救援</span>
+        <span>C 自由拍照</span>
+        <span>Q 车载电台</span>
+        <span>N 极速挑战</span>
         <span>F 上下车</span>
         <span>G 换车</span>
         <span>R 细雨</span>
         <span>K 修车</span>
-        <span>T 轨道/索道/渡轮</span>
       </div>
     </section>
   </div>
@@ -190,11 +268,13 @@ const emit = defineEmits<{
 }
 
 .tactical-sheet {
-  width: min(820px, calc(100vw - 48px));
+  width: min(880px, calc(100vw - 48px));
+  max-height: calc(100vh - 44px);
+  overflow-y: auto;
   background: rgba(11, 17, 30, 0.92);
   border: 1px solid rgba(248, 250, 252, 0.14);
   border-radius: 12px;
-  padding: 26px 28px;
+  padding: 24px 28px;
   box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65);
 }
 
@@ -441,6 +521,65 @@ const emit = defineEmits<{
   color: var(--cq-accent-amber);
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(245, 158, 11, 0.52);
+}
+
+.section-gap {
+  margin-top: 16px;
+}
+
+.album-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.album-chip {
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(248, 250, 252, 0.04);
+  border: 1px solid rgba(248, 250, 252, 0.1);
+  color: rgba(148, 163, 184, 0.72);
+}
+
+.album-chip.is-unlocked {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.race-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.race-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.035);
+  border: 1px solid rgba(248, 250, 252, 0.08);
+}
+
+.race-card-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.race-card-name {
+  font-size: 12.5px;
+  color: var(--cq-hud-text-primary);
+}
+
+.race-card-meta {
+  font-family: var(--cq-font-mono);
+  font-size: 11px;
+  color: var(--cq-hud-text-muted);
 }
 
 .key-legend {

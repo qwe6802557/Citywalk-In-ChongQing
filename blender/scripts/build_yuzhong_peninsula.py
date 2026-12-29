@@ -176,6 +176,158 @@ def build_heightfield_object(
     return obj
 
 
+def build_road_footprint_index(roads: list[dict]) -> list[tuple[int, float, bool, float, float, float, float, list[list[float]]]]:
+    """预构建全城非梯坎道路的 2D 包围盒与折线索引，供桥梁护栏自动避让同层交叉/分岔/汇入行车道"""
+    index: list[tuple[int, float, bool, float, float, float, float, list[list[float]]]] = []
+    for idx, rd in enumerate(roads):
+        if rd["kind"] == "steps":
+            continue
+        pts = rd["points"]
+        if len(pts) < 2:
+            continue
+        half_w = float(rd["width"]) * 0.5
+        is_link = rd["kind"].endswith("_link")
+        pad = half_w + (1.45 if is_link else 0.0)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        index.append((idx, half_w, is_link, min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad, pts))
+    return index
+
+
+def point_in_other_road_deck(
+    cur_idx: int,
+    px: float,
+    py: float,
+    pz: float,
+    road_index: list[tuple[int, float, bool, float, float, float, float, list[list[float]]]],
+) -> bool:
+    """判断桥梁防撞护栏采样点是否侵入另一条同层机动/步行车道，对匝道汇入/分流口自动放宽开口宽度"""
+    for o_idx, o_half_w, o_is_link, min_x, max_x, min_y, max_y, o_pts in road_index:
+        if o_idx == cur_idx:
+            continue
+        if px < min_x or px > max_x or py < min_y or py > max_y:
+            continue
+        thresh = (o_half_w + 1.40) if o_is_link else max(0.5, o_half_w - 0.05)
+        thresh_sq = thresh * thresh
+        for k in range(len(o_pts) - 1):
+            a = o_pts[k]
+            b = o_pts[k + 1]
+            vx = b[0] - a[0]
+            vy = b[1] - a[1]
+            lsq = vx * vx + vy * vy
+            if lsq < 1e-6:
+                continue
+            u_raw = ((px - a[0]) * vx + (py - a[1]) * vy) / lsq
+            if u_raw < 0.0 or u_raw > 1.0:
+                continue
+            dx = px - (a[0] + vx * u_raw)
+            dy = py - (a[1] + vy * u_raw)
+            if dx * dx + dy * dy < thresh_sq:
+                oz = a[2] + (b[2] - a[2]) * u_raw
+                if abs(pz - oz) < 2.2:
+                    return True
+    return False
+
+
+def sample_heightfield_z(z_grid: list[list[float]], half_extent: float, x: float, y: float) -> float:
+    """双线性采样地形高程网格，供高架桥墩与隧道洞门基础精准扎入山体/河床"""
+    n = len(z_grid)
+    u = max(0.0, min(1.0, (x + half_extent) / (2.0 * half_extent))) * (n - 1)
+    v = max(0.0, min(1.0, (y + half_extent) / (2.0 * half_extent))) * (n - 1)
+    ix = min(n - 2, int(u))
+    iy = min(n - 2, int(v))
+    fx = u - ix
+    fy = v - iy
+    return (
+        z_grid[iy][ix] * (1.0 - fx) * (1.0 - fy)
+        + z_grid[iy][ix + 1] * fx * (1.0 - fy)
+        + z_grid[iy + 1][ix] * (1.0 - fx) * fy
+        + z_grid[iy + 1][ix + 1] * fx * fy
+    )
+
+
+def add_octagonal_pier(bm: bmesh.types.BMesh, cx: float, cy: float, z_bot: float, z_top: float, radius: float) -> None:
+    """生成纤细八角截面混凝土高架桥墩（无外挑宽盖梁，彻底杜绝穿破邻近护墙或下层车道）"""
+    if z_top - z_bot < 1.2:
+        return
+    sides = 8
+    vb = []
+    vt = []
+    for k in range(sides):
+        ang = (k + 0.5) * (2.0 * math.pi / sides)
+        px = cx + math.cos(ang) * radius
+        py = cy + math.sin(ang) * radius
+        vb.append(bm.verts.new((px, py, z_bot)))
+        vt.append(bm.verts.new((px, py, z_top)))
+    for k in range(sides):
+        nk = (k + 1) % sides
+        try:
+            bm.faces.new((vb[k], vb[nk], vt[nk], vt[k]))
+        except ValueError:
+            pass
+    try:
+        bm.faces.new(vt)
+    except ValueError:
+        pass
+
+
+def append_tunnel_portal(
+    bm_portal: bmesh.types.BMesh,
+    bm_dark: bmesh.types.BMesh,
+    bm_col: bmesh.types.BMesh,
+    end_pt: list[float],
+    inward_dir: tuple[float, float],
+    width: float,
+    ground_z: float,
+) -> None:
+    """在真实隧道口高架断头处构建重庆混凝土拱形隧道洞门、暗邃洞室背板、落地桥台与防坠物理封门"""
+    dx, dy = inward_dir
+    dlen = math.hypot(dx, dy) or 1.0
+    tx, ty = dx / dlen, dy / dlen
+    # outward 指向山体/隧道深处（远离已建桥面方向）
+    ox, oy = -tx, -ty
+    nx, ny = -ty, tx
+
+    px, py, pz = end_pt[0], end_pt[1], end_pt[2]
+    half_w = width * 0.5 + 0.55
+    wall_t = 0.85
+    portal_h = 5.4
+    depth = 3.8
+
+    def add_local_box(target_bm: bmesh.types.BMesh, u0: float, u1: float, v0: float, v1: float, z0: float, z1: float) -> None:
+        corners = [
+            (u0, v0, z0), (u1, v0, z0), (u1, v1, z0), (u0, v1, z0),
+            (u0, v0, z1), (u1, v0, z1), (u1, v1, z1), (u0, v1, z1),
+        ]
+        vs = [
+            target_bm.verts.new((px + nx * u + ox * v, py + ny * u + oy * v, pz + z))
+            for u, v, z in corners
+        ]
+        quads = (
+            (0, 3, 2, 1), (4, 5, 6, 7),
+            (0, 1, 5, 4), (2, 3, 7, 6),
+            (1, 2, 6, 5), (3, 0, 4, 7),
+        )
+        for q in quads:
+            try:
+                target_bm.faces.new((vs[q[0]], vs[q[1]], vs[q[2]], vs[q[3]]))
+            except ValueError:
+                pass
+
+    # 左右混凝土隧道门柱 + 顶部加厚冠梁
+    add_local_box(bm_portal, -half_w - wall_t, -half_w, -0.3, depth, -1.2, portal_h)
+    add_local_box(bm_portal, half_w, half_w + wall_t, -0.3, depth, -1.2, portal_h)
+    add_local_box(bm_portal, -half_w - wall_t - 0.35, half_w + wall_t + 0.35, -0.45, depth + 0.25, portal_h - 1.15, portal_h + 0.65)
+    # 洞门下方一对落地混凝土桥台支撑，根除隧道口悬空感
+    foot_drop = min(-2.5, (ground_z - pz) - 3.0)
+    add_local_box(bm_portal, -half_w - wall_t * 0.6, -half_w + 0.6, 0.2, depth - 0.2, foot_drop, -1.05)
+    add_local_box(bm_portal, half_w - 0.6, half_w + wall_t * 0.6, 0.2, depth - 0.2, foot_drop, -1.05)
+
+    # 深邃暗色隧道洞腔背板与物理安全封门（杜绝玩家误闯悬崖翻车）
+    add_local_box(bm_dark, -half_w, half_w, depth - 0.65, depth, -0.2, portal_h - 1.15)
+    add_local_box(bm_col, -half_w - 0.2, half_w + 0.2, 0.15, 0.95, 0.0, 2.2)
+
+
 def append_ribbon_to_bmesh(
     bm: bmesh.types.BMesh,
     pts_3d: list[list[float]],
@@ -183,6 +335,8 @@ def append_ribbon_to_bmesh(
     thickness: float,
     add_parapets: bool,
     include_bottom: bool = True,
+    road_idx: int = -1,
+    road_index: list[tuple[int, float, bool, float, float, float, float, list[list[float]]]] | None = None,
 ) -> None:
     """沿三维中心折线挤出带厚度路面/桥面，跨江大桥自动附加两侧防坠护栏并保持顶面严格朝上"""
     half_w = width * 0.5
@@ -252,11 +406,11 @@ def append_ribbon_to_bmesh(
     if add_parapets:
         wall_h = 1.05
         wall_w = 0.42
+        d_in = half_w - wall_w
+        d_out = half_w
+        d_mid = half_w - wall_w * 0.5
         for side_sign in (-1.0, 1.0):
-            inner_top = []
-            outer_top = []
-            inner_bot = []
-            outer_bot = []
+            base_edge: list[tuple[float, float, float, float, float]] = []
             for i in range(count):
                 curr = Vector(pts_3d[i])
                 if i == 0:
@@ -267,17 +421,70 @@ def append_ribbon_to_bmesh(
                     tangent = Vector(pts_3d[i + 1]) - Vector(pts_3d[i - 1])
                 tlen = math.hypot(tangent.x, tangent.y) or 1.0
                 nx, ny = (-tangent.y / tlen) * side_sign, (tangent.x / tlen) * side_sign
-                d_in = half_w - wall_w
-                d_out = half_w
-                ib = bm.verts.new((curr.x + nx * d_in, curr.y + ny * d_in, curr.z))
-                ob = bm.verts.new((curr.x + nx * d_out, curr.y + ny * d_out, curr.z))
-                it = bm.verts.new((curr.x + nx * d_in, curr.y + ny * d_in, curr.z + wall_h))
-                ot = bm.verts.new((curr.x + nx * d_out, curr.y + ny * d_out, curr.z + wall_h))
-                inner_bot.append(ib)
-                outer_bot.append(ob)
-                inner_top.append(it)
-                outer_top.append(ot)
+                base_edge.append((curr.x, curr.y, curr.z, nx, ny))
+
+            # 细分为 <= 4.0m 护栏子段，在分岔/汇入/平交口精确退让而不出现大段缺口
+            dense_edge: list[tuple[float, float, float, float, float]] = [base_edge[0]]
             for i in range(count - 1):
+                x0, y0, z0, nx0, ny0 = base_edge[i]
+                x1, y1, z1, nx1, ny1 = base_edge[i + 1]
+                seg_len = math.hypot(x1 - x0, y1 - y0)
+                n_sub = max(1, int(math.ceil(seg_len / 4.0)))
+                for s in range(1, n_sub + 1):
+                    t = s / n_sub
+                    nx = nx0 + (nx1 - nx0) * t
+                    ny = ny0 + (ny1 - ny0) * t
+                    nl = math.hypot(nx, ny) or 1.0
+                    dense_edge.append((
+                        x0 + (x1 - x0) * t,
+                        y0 + (y1 - y0) * t,
+                        z0 + (z1 - z0) * t,
+                        nx / nl,
+                        ny / nl,
+                    ))
+
+            m_cnt = len(dense_edge)
+            keep_seg: list[bool] = []
+            for i in range(m_cnt - 1):
+                if road_index is None or road_idx < 0:
+                    keep_seg.append(True)
+                    continue
+                x0, y0, z0, nx0, ny0 = dense_edge[i]
+                x1, y1, z1, nx1, ny1 = dense_edge[i + 1]
+                mx0, my0 = x0 + nx0 * d_mid, y0 + ny0 * d_mid
+                mx1, my1 = x1 + nx1 * d_mid, y1 + ny1 * d_mid
+                blocked = False
+                for frac in (0.2, 0.5, 0.8):
+                    sx = mx0 + (mx1 - mx0) * frac
+                    sy = my0 + (my1 - my0) * frac
+                    sz = z0 + (z1 - z0) * frac
+                    if point_in_other_road_deck(road_idx, sx, sy, sz, road_index):
+                        blocked = True
+                        break
+                keep_seg.append(not blocked)
+
+            if not any(keep_seg):
+                continue
+
+            inner_bot: list[bmesh.types.BMVert | None] = [None] * m_cnt
+            outer_bot: list[bmesh.types.BMVert | None] = [None] * m_cnt
+            inner_top: list[bmesh.types.BMVert | None] = [None] * m_cnt
+            outer_top: list[bmesh.types.BMVert | None] = [None] * m_cnt
+
+            def ensure_profile(idx_v: int) -> None:
+                if inner_bot[idx_v] is not None:
+                    return
+                cx, cy, cz, nx, ny = dense_edge[idx_v]
+                inner_bot[idx_v] = bm.verts.new((cx + nx * d_in, cy + ny * d_in, cz))
+                outer_bot[idx_v] = bm.verts.new((cx + nx * d_out, cy + ny * d_out, cz))
+                inner_top[idx_v] = bm.verts.new((cx + nx * d_in, cy + ny * d_in, cz + wall_h))
+                outer_top[idx_v] = bm.verts.new((cx + nx * d_out, cy + ny * d_out, cz + wall_h))
+
+            for i in range(m_cnt - 1):
+                if not keep_seg[i]:
+                    continue
+                ensure_profile(i)
+                ensure_profile(i + 1)
                 try:
                     bm.faces.new((inner_bot[i], inner_bot[i + 1], inner_top[i + 1], inner_top[i]))
                     bm.faces.new((outer_top[i], outer_top[i + 1], outer_bot[i + 1], outer_bot[i]))
@@ -285,6 +492,10 @@ def append_ribbon_to_bmesh(
                     p_top.normal_update()
                     if p_top.normal.z < 0.0:
                         p_top.normal_flip()
+                    if i == 0 or not keep_seg[i - 1]:
+                        bm.faces.new((inner_bot[i], inner_top[i], outer_top[i], outer_bot[i]))
+                    if i == m_cnt - 2 or not keep_seg[i + 1]:
+                        bm.faces.new((outer_bot[i + 1], outer_top[i + 1], inner_top[i + 1], inner_bot[i + 1]))
                 except ValueError:
                     continue
 
@@ -487,23 +698,124 @@ def build_and_export() -> dict:
     bm_steps = bmesh.new()
     bm_col_roads = bmesh.new()
 
-    for rd in spec["roads"]:
+    road_footprint_index = build_road_footprint_index(spec["roads"])
+
+    for r_idx, rd in enumerate(spec["roads"]):
         pts = rd["points"]
         w = float(rd["width"])
         if rd["kind"] == "steps":
             append_ribbon_to_bmesh(bm_steps, pts, w, 0.25, add_parapets=False)
             append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.35, add_parapets=False, include_bottom=False)
         elif rd["bridge"]:
-            append_ribbon_to_bmesh(bm_bridges, pts, w, 1.15, add_parapets=True)
-            append_ribbon_to_bmesh(bm_col_roads, pts, w, 1.15, add_parapets=True, include_bottom=True)
+            append_ribbon_to_bmesh(
+                bm_bridges, pts, w, 1.15, add_parapets=True,
+                road_idx=r_idx, road_index=road_footprint_index,
+            )
+            append_ribbon_to_bmesh(
+                bm_col_roads, pts, w, 1.15, add_parapets=True, include_bottom=True,
+                road_idx=r_idx, road_index=road_footprint_index,
+            )
         else:
             append_ribbon_to_bmesh(bm_surface_roads, pts, w, 0.18, add_parapets=False)
-            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.38, add_parapets=False, include_bottom=False)
+            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.0, add_parapets=False, include_bottom=False)
+
+    # 构建高架桥瘦身混凝土桥墩与 10 处山体隧道拱形洞门（严格避开全部下层道路与建筑，杜绝穿模与断崖坠车）
+    bm_piers = bmesh.new()
+    bm_tunnel_dark = bmesh.new()
+    z_grid_vis = spec["terrain"]["visZ"]
+
+    def pier_clear_of_all_roads(cur_idx: int, cx: float, cy: float) -> bool:
+        for o_idx, o_half_w, _, min_x, max_x, min_y, max_y, o_pts in road_footprint_index:
+            if o_idx == cur_idx:
+                continue
+            pad = o_half_w + 2.4
+            if cx < min_x - 2.4 or cx > max_x + 2.4 or cy < min_y - 2.4 or cy > max_y + 2.4:
+                continue
+            pad_sq = pad * pad
+            for k in range(len(o_pts) - 1):
+                a = o_pts[k]
+                b = o_pts[k + 1]
+                vx, vy = b[0] - a[0], b[1] - a[1]
+                lsq = vx * vx + vy * vy
+                t = 0.0 if lsq < 1e-6 else max(0.0, min(1.0, ((cx - a[0]) * vx + (cy - a[1]) * vy) / lsq))
+                dx = cx - (a[0] + vx * t)
+                dy = cy - (a[1] + vy * t)
+                if dx * dx + dy * dy < pad_sq:
+                    return False
+        return True
+
+    for r_idx, rd in enumerate(spec["roads"]):
+        if not rd["bridge"] or rd["kind"] in ("steps", "pedestrian"):
+            continue
+        pts = rd["points"]
+        if len(pts) < 2:
+            continue
+        is_major_cable_span = "千厮门" in rd["name"] or "东水门" in rd["name"]
+        # 沿高架中心线按 34m 间距布设纤细八角混凝土桥墩
+        if not is_major_cable_span:
+            acc = 0.0
+            next_pier_dist = 14.0
+            total_l = sum(math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1))
+            for k in range(len(pts) - 1):
+                a, b = pts[k], pts[k + 1]
+                seg_l = math.hypot(b[0] - a[0], b[1] - a[1])
+                if seg_l < 1e-3:
+                    continue
+                while next_pier_dist <= acc + seg_l and next_pier_dist <= total_l - 10.0:
+                    frac = (next_pier_dist - acc) / seg_l
+                    px = a[0] + (b[0] - a[0]) * frac
+                    py = a[1] + (b[1] - a[1]) * frac
+                    pz = a[2] + (b[2] - a[2]) * frac
+                    gz = sample_heightfield_z(z_grid_vis, half_extent, px, py)
+                    if pz - gz >= 4.5 and gz > water_z + 1.5 and pier_clear_of_all_roads(r_idx, px, py):
+                        add_octagonal_pier(bm_piers, px, py, gz - 3.0, pz - 1.12, 0.72)
+                    next_pier_dist += 34.0
+                acc += seg_l
+
+        # 为仍悬空未接入其他道路的真实隧道口断头（如千厮门/东水门/朝天门隧道口）装配混凝土拱形洞门与物理防坠封口
+        for is_start in (True, False):
+            pt = pts[0] if is_start else pts[-1]
+            neighbor = pts[1] if is_start else pts[-2]
+            gz = sample_heightfield_z(z_grid_vis, half_extent, pt[0], pt[1])
+            if pt[2] - gz <= 3.5:
+                continue
+            connected = False
+            for o_idx, _, _, min_x, max_x, min_y, max_y, o_pts in road_footprint_index:
+                if o_idx == r_idx:
+                    continue
+                if pt[0] < min_x - 5.5 or pt[0] > max_x + 5.5 or pt[1] < min_y - 5.5 or pt[1] > max_y + 5.5:
+                    continue
+                for k in range(len(o_pts) - 1):
+                    oa, ob = o_pts[k], o_pts[k + 1]
+                    vx, vy = ob[0] - oa[0], ob[1] - oa[1]
+                    lsq = vx * vx + vy * vy
+                    t = 0.0 if lsq < 1e-6 else max(0.0, min(1.0, ((pt[0] - oa[0]) * vx + (pt[1] - oa[1]) * vy) / lsq))
+                    d = math.hypot(pt[0] - (oa[0] + vx * t), pt[1] - (oa[1] + vy * t))
+                    if d < 5.5 and abs(pt[2] - (oa[2] + (ob[2] - oa[2]) * t)) < 2.8:
+                        connected = True
+                        break
+                if connected:
+                    break
+            if not connected:
+                append_tunnel_portal(
+                    bm_piers,
+                    bm_tunnel_dark,
+                    bm_col_roads,
+                    pt,
+                    (neighbor[0] - pt[0], neighbor[1] - pt[1]),
+                    float(rd["width"]),
+                    gz,
+                )
+
+    mat_concrete_pier = make_pbr_material("Mat_Bridge_PierConcrete", "#78808A", roughness=0.84)
+    mat_tunnel_void = make_pbr_material("Mat_Tunnel_DarkVoid", "#0B0E14", roughness=0.95)
 
     for bm, name, mat, target_col in (
         (bm_surface_roads, "Vis_Roads_Yuzhong", mat_road, col_roads),
         (bm_bridges, "Vis_Bridges_Yuzhong", mat_bridge, col_roads),
         (bm_steps, "Vis_Steps_Yuzhong", mat_steps, col_roads),
+        (bm_piers, "Vis_Bridge_Piers", mat_concrete_pier, col_roads),
+        (bm_tunnel_dark, "Vis_Tunnel_Portals", mat_tunnel_void, col_roads),
     ):
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
         m = bpy.data.meshes.new(name)
@@ -591,6 +903,7 @@ def build_and_export() -> dict:
             {"name": "解放碑步行街 · 人民解放纪念碑", "x": -353, "z": 377, "radius": 260},
             {"name": "朝天门 · 重庆来福士横向水晶连廊", "x": 620, "z": -495, "radius": 360},
             {"name": "国泰艺术中心 · 环球金融中心WFC", "x": -310, "z": 120, "radius": 250},
+            {"name": "渝中区 · 长江索道北站与东水门大桥", "x": 455, "z": 395, "radius": 230},
             {"name": "江北区 · 江北嘴中央商务区", "x": -275, "z": -785, "radius": 340},
         ],
         "viewpoints": [

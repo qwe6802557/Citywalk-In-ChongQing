@@ -8,6 +8,8 @@ export class VehicleLightingRig {
   private readonly headSpotLeft: THREE.SpotLight;
   private readonly headSpotRight: THREE.SpotLight;
   private readonly beamCones: THREE.Mesh[] = [];
+  private readonly coneGeo: THREE.BufferGeometry;
+  private readonly coneMat: THREE.MeshBasicMaterial;
   private readonly brakePointLight: THREE.PointLight;
 
   private readonly headlampMats: THREE.MeshStandardMaterial[] = [];
@@ -56,6 +58,8 @@ export class VehicleLightingRig {
       side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending,
     });
+    this.coneGeo = coneGeo;
+    this.coneMat = coneMat;
 
     for (const sideX of [hx, -hx]) {
       const cone = new THREE.Mesh(coneGeo, coneMat);
@@ -130,6 +134,28 @@ export class VehicleLightingRig {
       9.8,
       this.smoothedBrakeGlow,
     );
+  }
+
+  public dispose(): void {
+    this.coneGeo.dispose();
+    this.coneMat.dispose();
+    for (const cone of this.beamCones) {
+      cone.removeFromParent();
+    }
+    this.beamCones.length = 0;
+    this.headSpotLeft.target.removeFromParent();
+    this.headSpotLeft.removeFromParent();
+    this.headSpotRight.target.removeFromParent();
+    this.headSpotRight.removeFromParent();
+    this.brakePointLight.removeFromParent();
+    for (const mat of this.headlampMats) {
+      mat.dispose();
+    }
+    for (const mat of this.brakelightMats) {
+      mat.dispose();
+    }
+    this.headlampMats.length = 0;
+    this.brakelightMats.length = 0;
   }
 
   private createHeadSpotLight(

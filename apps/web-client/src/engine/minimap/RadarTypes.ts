@@ -1,3 +1,4 @@
+import type { RaceCheckpointPose } from '@/engine/gameplay/race/RaceCourseCatalog';
 import type { RadarTrafficDot } from '@/engine/traffic/CityTrafficSystem';
 import type { RadarTrainSnapshot } from '@/engine/traffic/TransitSystem';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
@@ -73,4 +74,8 @@ export interface RadarFrameState {
   landmarks: LandmarkViewpoint[];
   trains: RadarTrainSnapshot[];
   trafficDots: RadarTrafficDot[];
+  raceCheckpoints?: {
+    current: RaceCheckpointPose | null;
+    next: RaceCheckpointPose | null;
+  };
 }

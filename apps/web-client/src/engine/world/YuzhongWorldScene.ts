@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { WebGPURenderer } from 'three/webgpu';
 import type { FootstepEventKind } from '@/engine/audio/FootstepAudioSynth';
 import type { AssetLoader, ParsedChunkAsset } from '@/engine/core/AssetLoader';
+import { disposeSharedContactShadowTexture } from '@/engine/entities/ContactShadowDecal';
 import type {
   CharacterAnimState,
   CharacterSyncPayload,
@@ -34,11 +35,13 @@ import {
   type RooftopPropGeometries,
 } from '@/engine/world/props/rooftop/RooftopEcologyBuilder';
 import { ChongqingSignageBuilder } from '@/engine/world/props/signage/ChongqingSignageBuilder';
+import { JiefangbeiScreenBuilder } from '@/engine/world/props/signage/JiefangbeiScreenBuilder';
 import {
   ChongqingStreetLifeBuilder,
   type StreetLifePropGeometries,
 } from '@/engine/world/props/streetlife/ChongqingStreetLifeBuilder';
 import type { StreetPropObstacle } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
+import { JiangbeizuiSkylineSystem } from '@/engine/world/skyline/JiangbeizuiSkylineSystem';
 import { RainWeatherSystem } from '@/engine/world/weather/RainWeatherSystem';
 import type { LightingPreset, WeatherPreset } from '@/game/types';
 
@@ -97,8 +100,10 @@ export class YuzhongWorldScene {
   private readonly streetLife = new ChongqingStreetLifeBuilder();
   private readonly rooftopEcology = new RooftopEcologyBuilder();
   private readonly chongqingSignage = new ChongqingSignageBuilder();
+  private readonly jiefangbeiScreen = new JiefangbeiScreenBuilder();
   private readonly cableway = new YangtzeCablewaySystem();
   private readonly ferries = new RiverFerrySystem();
+  private readonly jiangbeizuiSkyline = new JiangbeizuiSkylineSystem();
   private weather: RainWeatherSystem | null = null;
   private retainingWallColliderMesh: THREE.Mesh | null = null;
   private skyBuilder: ChongqingSkyBuilder | null = null;
@@ -139,6 +144,7 @@ export class YuzhongWorldScene {
     this.setupLighting(scene);
     this.weather = new RainWeatherSystem(scene);
 
+    const { curtainPack, theatrePack } = this.materialUpgrader.getSkylineTexturePacks();
     const [parsed, foliageGltf, rooftopGltf, streetLifeGltf] = await Promise.all([
       assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb'),
       assetLoader.loadModelGlb('/models/huangjue_tree.glb'),
@@ -148,6 +154,7 @@ export class YuzhongWorldScene {
       this.heroVehicle.load(scene, assetLoader),
       this.cableway.load(scene, assetLoader, this.currentPreset),
       this.ferries.load(scene, assetLoader, this.baseWaterY, this.currentPreset),
+      this.jiangbeizuiSkyline.load(scene, assetLoader, curtainPack, theatrePack, this.currentPreset),
     ]);
     this.foliageGeometries = this.extractFoliageGeometries(foliageGltf.scene);
     this.rooftopGeometries = this.extractRooftopGeometries(rooftopGltf.scene);
@@ -317,6 +324,7 @@ export class YuzhongWorldScene {
       this.currentPreset,
     );
     this.chongqingSignage.build(scene, pack, this.currentPreset, sampleTerrainY);
+    this.jiefangbeiScreen.build(scene, this.currentPreset);
     return {
       copingSegments: wallResult.copingSegments,
       furnitureLayout,
@@ -396,6 +404,7 @@ export class YuzhongWorldScene {
     this.heroVehicle.dispose();
     this.cableway.dispose();
     this.ferries.dispose();
+    this.jiangbeizuiSkyline.dispose();
     this.weather?.dispose();
     this.materialUpgrader.dispose();
     this.roadMarkings.dispose();
@@ -404,7 +413,9 @@ export class YuzhongWorldScene {
     this.streetLife.dispose();
     this.rooftopEcology.dispose();
     this.chongqingSignage.dispose();
+    this.jiefangbeiScreen.dispose();
     this.skyBuilder?.dispose();
+    disposeSharedContactShadowTexture();
   }
 
   /** 更新两江微浪、细雨积水反光、长江索道、两江渡轮，并令阴影视锥与近景实光跟随主角 */
@@ -423,8 +434,12 @@ export class YuzhongWorldScene {
     this.weather?.update(dt, cameraPos, focusPos, sampleTerrainY, isTransit);
     const wetness = this.getWetness();
     const rainIntensity = this.getRainIntensity();
+    this.heroCharacter.setRainState(rainIntensity, dt);
     this.materialUpgrader.setWeatherState(wetness, rainIntensity);
     this.materialUpgrader.update(elapsedTime);
+    this.jiangbeizuiSkyline.setWeatherState(wetness);
+    this.jiangbeizuiSkyline.update(elapsedTime);
+    this.jiefangbeiScreen.update(elapsedTime);
     this.streetFurniture.update(focusPos);
     this.cableway.update(dt);
     this.ferries.update(dt);
@@ -474,8 +489,10 @@ export class YuzhongWorldScene {
     this.streetLife.applyLightingPreset(preset);
     this.rooftopEcology.applyLightingPreset(preset);
     this.chongqingSignage.applyLightingPreset(preset);
+    this.jiefangbeiScreen.applyLightingPreset(preset);
     this.cableway.applyLightingPreset(preset);
     this.ferries.applyLightingPreset(preset);
+    this.jiangbeizuiSkyline.applyLightingPreset(preset);
     this.weather?.applyLightingPreset(preset);
 
     if (preset === 'dusk') {

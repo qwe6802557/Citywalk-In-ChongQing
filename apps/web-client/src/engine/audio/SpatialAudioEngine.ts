@@ -4,6 +4,10 @@ import {
   type AmbientAudioFrame,
 } from '@/engine/audio/AmbientAudioSynth';
 import {
+  CarRadioSynth,
+  type RadioFrameState,
+} from '@/engine/audio/CarRadioSynth';
+import {
   FootstepAudioSynth,
   type FootstepAudioEvent,
 } from '@/engine/audio/FootstepAudioSynth';
@@ -27,6 +31,7 @@ export interface SpatialAudioFramePayload {
   vehicle: VehicleAudioFrame;
   transitSources: readonly TransitAudioSource[];
   ambient: AmbientAudioFrame;
+  radio: RadioFrameState;
 }
 
 /** 生成无缝循环的 3 秒粉红噪声缓冲区（用于风声、江水与轨道/排气滤噪） */
@@ -72,6 +77,8 @@ export class SpatialAudioEngine {
   private ambientSynth: AmbientAudioSynth | null = null;
   private footstepSynth: FootstepAudioSynth | null = null;
   private doorSynth: VehicleDoorAudioSynth | null = null;
+  private radioSynth: CarRadioSynth | null = null;
+  private pendingRadioStationIndex = 0;
 
   private muted = false;
   private unlocked = false;
@@ -134,6 +141,33 @@ export class SpatialAudioEngine {
     this.vehicleSynth?.triggerCollisionImpact(intensity, worldPos);
   }
 
+  /** 切换山城车载电台频道索引（即使尚未解锁音频亦暂存，待手势唤醒后立即生效） */
+  public setRadioStationIndex(stationIndex: number): void {
+    this.pendingRadioStationIndex = stationIndex;
+    this.radioSynth?.setStationIndex(stationIndex);
+  }
+
+  public triggerPhotoShutter(): void {
+    if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {
+      return;
+    }
+    this.radioSynth?.triggerShutter();
+  }
+
+  public triggerRaceCheckpoint(isFinish: boolean): void {
+    if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {
+      return;
+    }
+    this.radioSynth?.triggerCheckpoint(isFinish);
+  }
+
+  public triggerRaceCountdown(isGo: boolean): void {
+    if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {
+      return;
+    }
+    this.radioSynth?.triggerCountdownBeep(isGo);
+  }
+
   /** 每帧同步相机三维听觉姿态并驱动载具、轨道列车与两江环境声景 */
   public update(payload: SpatialAudioFramePayload): void {
     if (!this.ctx || !this.unlocked || this.muted || this.ctx.state !== 'running') {
@@ -177,6 +211,7 @@ export class SpatialAudioEngine {
     this.vehicleSynth?.update(payload.vehicle, dt);
     this.transitSynth?.update(payload.transitSources, this.listenerPos, this.listenerVel);
     this.ambientSynth?.update(payload.ambient, dt);
+    this.radioSynth?.update(payload.radio);
   }
 
   public dispose(): void {
@@ -189,11 +224,13 @@ export class SpatialAudioEngine {
     this.ambientSynth?.dispose();
     this.footstepSynth?.dispose();
     this.doorSynth?.dispose();
+    this.radioSynth?.dispose();
     this.vehicleSynth = null;
     this.transitSynth = null;
     this.ambientSynth = null;
     this.footstepSynth = null;
     this.doorSynth = null;
+    this.radioSynth = null;
 
     this.masterGain?.disconnect();
     this.compressor?.disconnect();
@@ -228,6 +265,8 @@ export class SpatialAudioEngine {
       this.ambientSynth = new AmbientAudioSynth(ctx, masterGain, pinkNoise);
       this.footstepSynth = new FootstepAudioSynth(ctx, masterGain, pinkNoise);
       this.doorSynth = new VehicleDoorAudioSynth(ctx, masterGain, pinkNoise);
+      this.radioSynth = new CarRadioSynth(ctx, masterGain, pinkNoise);
+      this.radioSynth.setStationIndex(this.pendingRadioStationIndex);
 
       this.ctx = ctx;
       this.masterGain = masterGain;

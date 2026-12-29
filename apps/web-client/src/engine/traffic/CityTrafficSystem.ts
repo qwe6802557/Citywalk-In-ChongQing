@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
+import { createContactShadowMaterial } from '@/engine/entities/ContactShadowDecal';
 import type { RadarRoadSegment } from '@/engine/minimap/RadarTypes';
 import { getRoadHalfWidth } from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { TrafficLaneDescriptor } from '@/engine/traffic/signals/IntersectionDetector';
@@ -29,6 +30,7 @@ interface AiVehicleAgent {
   desiredSpeedMs: number;
   wheelAngle: number;
   braking: boolean;
+  hornYieldTimerSec: number;
   position: THREE.Vector3;
   quaternion: THREE.Quaternion;
   forward: THREE.Vector3;
@@ -80,6 +82,9 @@ export class CityTrafficSystem {
   private busHeadLightMesh!: THREE.InstancedMesh;
   private busTailLightMesh!: THREE.InstancedMesh;
   private busWheelMesh!: THREE.InstancedMesh;
+  private shadowMesh!: THREE.InstancedMesh;
+  private readonly managedMeshes: THREE.InstancedMesh[] = [];
+  private readonly disposables: Array<{ dispose: () => void }> = [];
   private taxiSignMat: THREE.MeshStandardMaterial | null = null;
   private headLightMat: THREE.MeshStandardMaterial | null = null;
   private tailLightMat: THREE.MeshStandardMaterial | null = null;
@@ -140,9 +145,26 @@ export class CityTrafficSystem {
     dt: number,
     activeObstacles: THREE.Vector3[],
     focusRefPos: THREE.Vector3,
+    hornPulse?: { position: THREE.Vector3; forward: THREE.Vector3 } | null,
   ): void {
     if (this.agents.length === 0) {
       return;
+    }
+
+    if (hornPulse) {
+      for (const ag of this.agents) {
+        this.tempDiff.subVectors(ag.position, hornPulse.position);
+        if (Math.abs(this.tempDiff.y) > 4.0) {
+          continue;
+        }
+        const fwd = this.tempDiff.dot(hornPulse.forward);
+        if (fwd > 2.5 && fwd < 30) {
+          const latSq = Math.max(0, this.tempDiff.lengthSq() - fwd * fwd);
+          if (latSq < 25 && ag.forward.dot(hornPulse.forward) > 0.45) {
+            ag.hornYieldTimerSec = 2.6;
+          }
+        }
+      }
     }
 
     // 按当前所在车道分组排序，实现 O(1) 前车车距检测
@@ -245,10 +267,17 @@ export class CityTrafficSystem {
         }
       }
 
-      // IDM 智能驾驶员纵向跟车加速度模型
+      // IDM 智能驾驶员纵向跟车加速度模型（受主角鸣笛催促时短时提速礼让）
+      if (ag.hornYieldTimerSec > 0) {
+        ag.hornYieldTimerSec = Math.max(0, ag.hornYieldTimerSec - dt);
+      }
       const v = ag.speedMs;
-      const v0 = Math.min(ag.desiredSpeedMs, lane.speedLimitMs);
-      const maxAccel = 3.6;
+      const yieldBoost = ag.hornYieldTimerSec > 0 ? 1.28 : 1.0;
+      const v0 = Math.min(
+        ag.desiredSpeedMs * yieldBoost,
+        lane.speedLimitMs * (ag.hornYieldTimerSec > 0 ? 1.18 : 1.0),
+      );
+      const maxAccel = ag.hornYieldTimerSec > 0 ? 5.2 : 3.6;
       const comfortDecel = 5.6;
 
       let accel = maxAccel * (1 - Math.pow(v / Math.max(1, v0), 4));
@@ -649,7 +678,15 @@ export class CityTrafficSystem {
     this.busWheelMesh = new THREE.InstancedMesh(busWheelGeo, wheelMat, b * 4);
     this.busWheelMesh.frustumCulled = false;
 
-    scene.add(
+    // 1 次 Draw Call 覆盖全城 48 辆出租/社会车 + 8 辆山城公交的柔和贴地接触阴影
+    const shadowGeo = new THREE.PlaneGeometry(1, 1);
+    shadowGeo.rotateX(-Math.PI * 0.5);
+    const shadowMat = createContactShadowMaterial(0.76);
+    this.shadowMesh = new THREE.InstancedMesh(shadowGeo, shadowMat, n + b);
+    this.shadowMesh.frustumCulled = false;
+    this.shadowMesh.renderOrder = 2;
+
+    const meshes = [
       this.hullMesh,
       this.cabinMesh,
       this.taxiSignMesh,
@@ -662,7 +699,32 @@ export class CityTrafficSystem {
       this.busHeadLightMesh,
       this.busTailLightMesh,
       this.busWheelMesh,
+      this.shadowMesh,
+    ];
+    this.managedMeshes.push(...meshes);
+    this.disposables.push(
+      hullGeo, hullMat, cabinGeo, cabinMat, signGeo, signMat,
+      headGeo, headMat, tailGeo, tailMat, wheelGeo, wheelMat,
+      busHullGeo, busHullMat, busGlassGeo, busStripeGeo, this.busStripeMat,
+      busHeadGeo, busTailGeo, busWheelGeo, shadowGeo, shadowMat,
     );
+
+    scene.add(...meshes);
+  }
+
+  public dispose(): void {
+    for (const mesh of this.managedMeshes) {
+      mesh.removeFromParent();
+    }
+    this.managedMeshes.length = 0;
+    for (const item of this.disposables) {
+      item.dispose();
+    }
+    this.disposables.length = 0;
+    this.taxiSignMat = null;
+    this.headLightMat = null;
+    this.tailLightMat = null;
+    this.busStripeMat = null;
   }
 
   private spawnVehicles(): void {
@@ -706,6 +768,7 @@ export class CityTrafficSystem {
         desiredSpeedMs: isTaxi ? 15.8 + (i % 4) * 0.9 : 12.8 + (i % 5) * 0.8,
         wheelAngle: 0,
         braking: false,
+        hornYieldTimerSec: 0,
         position: pos,
         quaternion: quat,
         forward: fwd,
@@ -752,6 +815,7 @@ export class CityTrafficSystem {
         desiredSpeedMs: 10.6 + (bi % 3) * 0.75,
         wheelAngle: 0,
         braking: false,
+        hornYieldTimerSec: 0,
         position: pos,
         quaternion: quat,
         forward: fwd,
@@ -852,6 +916,10 @@ export class CityTrafficSystem {
           this.dummyMatrix.compose(this.dummyPos, this.wheelWorldQuat, this.dummyScale);
           this.busWheelMesh.setMatrixAt(idx * 4 + w, this.dummyMatrix);
         }
+        this.dummyPos.set(0, 0.04, 0).applyQuaternion(ag.quaternion).add(ag.position);
+        this.tempA.set(3.2, 1, 10.6);
+        this.dummyMatrix.compose(this.dummyPos, ag.quaternion, this.tempA);
+        this.shadowMesh.setMatrixAt(CityTrafficSystem.VEHICLE_COUNT + idx, this.dummyMatrix);
         continue;
       }
 
@@ -859,6 +927,10 @@ export class CityTrafficSystem {
       this.cabinMesh.setMatrixAt(idx, this.dummyMatrix);
       this.headLightMesh.setMatrixAt(idx, this.dummyMatrix);
       this.tailLightMesh.setMatrixAt(idx, this.dummyMatrix);
+      this.dummyPos.set(0, 0.04, 0).applyQuaternion(ag.quaternion).add(ag.position);
+      this.tempA.set(2.35, 1, 5.1);
+      this.dummyMatrix.compose(this.dummyPos, ag.quaternion, this.tempA);
+      this.shadowMesh.setMatrixAt(idx, this.dummyMatrix);
 
       if (ag.isTaxi) {
         this.taxiSignMesh.setMatrixAt(idx, this.dummyMatrix);
@@ -892,6 +964,7 @@ export class CityTrafficSystem {
     this.busHeadLightMesh.instanceMatrix.needsUpdate = true;
     this.busTailLightMesh.instanceMatrix.needsUpdate = true;
     this.busWheelMesh.instanceMatrix.needsUpdate = true;
+    this.shadowMesh.instanceMatrix.needsUpdate = true;
     if (this.tailLightMesh.instanceColor) {
       this.tailLightMesh.instanceColor.needsUpdate = true;
     }

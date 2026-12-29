@@ -16,9 +16,17 @@ export class InputController {
   private weatherToggleQueued = false;
   private vehicleCycleQueued = false;
   private vehicleRepairQueued = false;
+  private vehicleRescueQueued = false;
+  private photoModeToggleQueued = false;
+  private photoCaptureQueued = false;
+  private photoFilterIndexQueued = -1;
+  private radioCycleQueued = false;
+  private timeTrialToggleQueued = false;
   private landmarkIndexQueued = -1;
+  private wheelDeltaAccum = 0;
   private pointerLocked = false;
   private menuOpen = false;
+  private photoModeActive = false;
   private yaw = -0.55;
   private pitch = 0.24;
   private seq = 0;
@@ -27,6 +35,7 @@ export class InputController {
   private readonly onKeyDownBound: (event: KeyboardEvent) => void;
   private readonly onKeyUpBound: (event: KeyboardEvent) => void;
   private readonly onMouseMoveBound: (event: MouseEvent) => void;
+  private readonly onWheelBound: (event: WheelEvent) => void;
   private readonly onPointerLockChangeBound: () => void;
   private readonly onClickBound: () => void;
 
@@ -50,6 +59,29 @@ export class InputController {
         if (event.code === 'Escape' && !event.repeat) {
           this.menuToggleQueued = true;
         }
+        return;
+      }
+      if (event.code === 'KeyC' && !event.repeat) {
+        this.photoModeToggleQueued = true;
+        return;
+      }
+      if (this.photoModeActive) {
+        if (event.code === 'Escape' && !event.repeat) {
+          this.photoModeToggleQueued = true;
+          return;
+        }
+        if ((event.code === 'Space' || event.code === 'Enter') && !event.repeat) {
+          this.photoCaptureQueued = true;
+          return;
+        }
+        if (!event.repeat && event.code.startsWith('Digit')) {
+          const idx = Number(event.code.slice(5)) - 1;
+          if (idx >= 0 && idx <= 4) {
+            this.photoFilterIndexQueued = idx;
+          }
+          return;
+        }
+        this.pressedKeys.add(event.code);
         return;
       }
       if (event.code === 'KeyF' && !event.repeat) {
@@ -82,6 +114,15 @@ export class InputController {
       if (event.code === 'KeyK' && !event.repeat) {
         this.vehicleRepairQueued = true;
       }
+      if (event.code === 'KeyU' && !event.repeat) {
+        this.vehicleRescueQueued = true;
+      }
+      if (event.code === 'KeyQ' && !event.repeat) {
+        this.radioCycleQueued = true;
+      }
+      if (event.code === 'KeyN' && !event.repeat) {
+        this.timeTrialToggleQueued = true;
+      }
       if (!event.repeat && event.code.startsWith('Digit')) {
         const idx = Number(event.code.slice(5)) - 1;
         if (idx >= 0 && idx <= 5) {
@@ -107,6 +148,12 @@ export class InputController {
       );
     };
 
+    this.onWheelBound = (event: WheelEvent) => {
+      if (this.photoModeActive) {
+        this.wheelDeltaAccum += event.deltaY;
+      }
+    };
+
     this.onPointerLockChangeBound = () => {
       this.pointerLocked = document.pointerLockElement === this.targetElement;
       if (!this.pointerLocked) {
@@ -123,6 +170,7 @@ export class InputController {
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
     window.addEventListener('mousemove', this.onMouseMoveBound);
+    window.addEventListener('wheel', this.onWheelBound, { passive: true });
     document.addEventListener('pointerlockchange', this.onPointerLockChangeBound);
     this.targetElement.addEventListener('click', this.onClickBound);
   }
@@ -219,6 +267,70 @@ export class InputController {
     return triggered;
   }
 
+  /** 设置自由拍照模式激活状态：激活时数字键 1–5 切滤镜、Space 快门、滚轮调焦 */
+  public setPhotoModeActive(active: boolean): void {
+    this.photoModeActive = active;
+    this.wheelDeltaAccum = 0;
+    if (active) {
+      this.pressedKeys.clear();
+    }
+  }
+
+  /** 消费一次性 U 键翻车扶正与道路脱困复位请求 */
+  public consumeVehicleRescue(): boolean {
+    const triggered = this.vehicleRescueQueued;
+    this.vehicleRescueQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 C 键自由拍照打卡模式切换请求 */
+  public consumePhotoModeToggle(): boolean {
+    const triggered = this.photoModeToggleQueued;
+    this.photoModeToggleQueued = false;
+    return triggered;
+  }
+
+  /** 消费拍照模式下一次性快门拍摄请求 */
+  public consumePhotoCapture(): boolean {
+    const triggered = this.photoCaptureQueued;
+    this.photoCaptureQueued = false;
+    return triggered;
+  }
+
+  /** 消费拍照模式下 1–5 快捷滤镜切换索引 */
+  public consumePhotoFilterIndex(): number {
+    const idx = this.photoFilterIndexQueued;
+    this.photoFilterIndexQueued = -1;
+    return idx;
+  }
+
+  /** 消费一次性 Q 键山城车载电台切台请求 */
+  public consumeRadioCycle(): boolean {
+    const triggered = this.radioCycleQueued;
+    this.radioCycleQueued = false;
+    return triggered;
+  }
+
+  /** 消费一次性 N 键渝中极速限时挑战启停请求 */
+  public consumeTimeTrialToggle(): boolean {
+    const triggered = this.timeTrialToggleQueued;
+    this.timeTrialToggleQueued = false;
+    return triggered;
+  }
+
+  /** 采样驾驶态持续按住 E 键的汽车鸣笛状态 */
+  public isHornDown(): boolean {
+    return !this.menuOpen && !this.photoModeActive && this.isDown('KeyE');
+  }
+
+  /** 采样拍照模式下 Q/E 自由垂直升降输入与滚轮变焦增量 */
+  public samplePhotoAxis(): { up: number; wheelDelta: number } {
+    const up = (this.isDown('KeyE') ? 1 : 0) - (this.isDown('KeyQ') ? 1 : 0);
+    const wheelDelta = this.wheelDeltaAccum;
+    this.wheelDeltaAccum = 0;
+    return { up, wheelDelta };
+  }
+
   /** 消费一次性数字键 1–6 地标巡礼瞬移请求 */
   public consumeLandmarkJumpIndex(): number {
     const idx = this.landmarkIndexQueued;
@@ -267,6 +379,7 @@ export class InputController {
     window.removeEventListener('keydown', this.onKeyDownBound);
     window.removeEventListener('keyup', this.onKeyUpBound);
     window.removeEventListener('mousemove', this.onMouseMoveBound);
+    window.removeEventListener('wheel', this.onWheelBound);
     document.removeEventListener('pointerlockchange', this.onPointerLockChangeBound);
     this.targetElement.removeEventListener('click', this.onClickBound);
   }

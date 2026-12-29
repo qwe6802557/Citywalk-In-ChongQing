@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
+import { createContactShadowDecal } from '@/engine/entities/ContactShadowDecal';
 import {
   DRIVABLE_VEHICLES,
   tupleToVec3,
@@ -20,6 +21,7 @@ import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes'
 interface MountedVehicleRig {
   spec: DrivableVehicleSpec;
   chassisTiltGroup: THREE.Group;
+  contactShadow: THREE.Mesh;
   wheelPivots: THREE.Group[];
   wheelSpinGroups: THREE.Group[];
   lightingRig: VehicleLightingRig;
@@ -123,6 +125,13 @@ export class HeroVehicleActor {
   }
 
   public dispose(): void {
+    for (const rig of this.rigCache.values()) {
+      rig.lightingRig.dispose();
+      rig.contactShadow.geometry.dispose();
+      (rig.contactShadow.material as THREE.Material).dispose();
+    }
+    this.rigCache.clear();
+    this.activeRig = null;
     this.driftFx?.dispose();
     this.driftFx = null;
     this.damageSystem?.dispose();
@@ -213,10 +222,25 @@ export class HeroVehicleActor {
   ): Promise<MountedVehicleRig> {
     const gltf = await assetLoader.loadModelGlb(spec.modelUrl);
 
+    const hsl = { h: 0, s: 0, l: 0 };
     gltf.scene.traverse((node) => {
       if (node instanceof THREE.Mesh) {
         node.castShadow = true;
         node.receiveShadow = true;
+        // 增强车漆与金属件环境反射并轻抬暗碳纤维车身亮度下限，兼顾夜景立体轮廓与正午背光细节
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        for (const m of mats) {
+          if (m instanceof THREE.MeshStandardMaterial) {
+            m.envMapIntensity = Math.max(m.envMapIntensity, 1.65);
+            const matName = m.name.toLowerCase();
+            if (!matName.includes('tire') && !matName.includes('rubber') && !matName.includes('glass')) {
+              m.color.getHSL(hsl);
+              if (hsl.l < 0.11) {
+                m.color.setHSL(hsl.h, hsl.s, 0.13);
+              }
+            }
+          }
+        }
       }
     });
 
@@ -279,9 +303,17 @@ export class HeroVehicleActor {
       wheelSpinGroups.push(spinGroup);
     }
 
+    const contactShadow = createContactShadowDecal(
+      spec.colliderHalfExtents[0] * 2.55,
+      spec.colliderHalfExtents[2] * 2.35,
+      0.84,
+    );
+    contactShadow.position.y = -(spec.colliderHalfExtents[1] + spec.wheelRadius * 0.55) + 0.05;
+
     return {
       spec,
       chassisTiltGroup,
+      contactShadow,
       wheelPivots,
       wheelSpinGroups,
       lightingRig,
@@ -291,14 +323,14 @@ export class HeroVehicleActor {
   }
 
   private attachRig(rig: MountedVehicleRig): void {
-    this.root.add(rig.chassisTiltGroup);
+    this.root.add(rig.chassisTiltGroup, rig.contactShadow);
     for (const pivot of rig.wheelPivots) {
       this.root.add(pivot);
     }
   }
 
   private detachRig(rig: MountedVehicleRig): void {
-    this.root.remove(rig.chassisTiltGroup);
+    this.root.remove(rig.chassisTiltGroup, rig.contactShadow);
     for (const pivot of rig.wheelPivots) {
       this.root.remove(pivot);
     }

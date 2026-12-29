@@ -640,6 +640,50 @@ export class PhysicsWorld {
     this.chassisBody.setAngvel(zeroVec, true);
   }
 
+  /** 返回当前载具底盘局部 +Y 轴的世界垂直分量（< 0.48 判定为严重侧翻或倒扣） */
+  public getVehicleUpY(): number {
+    const r = this.chassisBody.rotation();
+    return 1 - 2 * (r.x * r.x + r.z * r.z);
+  }
+
+  /** 一键扶正侧翻载具或脱困复位至指定平坦车道中心，严格保障地表净空并清零残余惯性 */
+  public rescueVehicleToPose(
+    targetPos: THREE.Vector3,
+    targetYaw: number,
+    isDriving: boolean,
+  ): void {
+    const zeroVec = { x: 0, y: 0, z: 0 };
+    const chassisClearance =
+      this.activeVehicleSpec.colliderHalfExtents[1] + this.activeVehicleSpec.wheelRadius;
+    let safeY = targetPos.y + chassisClearance + 0.35;
+    if (this.terrainField) {
+      const groundY = this.terrainField.sampleY(targetPos.x, targetPos.z);
+      safeY = Math.max(safeY, groundY + chassisClearance + 0.45);
+    }
+
+    const vehQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), targetYaw);
+    this.chassisBody.setTranslation({ x: targetPos.x, y: safeY, z: targetPos.z }, true);
+    this.chassisBody.setRotation({ x: vehQuat.x, y: vehQuat.y, z: vehQuat.z, w: vehQuat.w }, true);
+    this.chassisBody.setLinvel(zeroVec, true);
+    this.chassisBody.setAngvel(zeroVec, true);
+
+    this.currentSteering = 0;
+    this.lastThrottleInput = 0;
+    this.lastVehicleBraking = false;
+    this.lastVehicleHandbraking = false;
+    this.lastEffectiveForwardMs = 0;
+    this.hasPrevChassisPos = false;
+    this.hasPrevVehicleLinvel = false;
+    this.pendingImpacts.length = 0;
+    this.vehicleController.setWheelSteering(0, 0);
+    this.vehicleController.setWheelSteering(1, 0);
+
+    if (isDriving) {
+      this.characterBody.setTranslation({ x: targetPos.x, y: safeY, z: targetPos.z }, true);
+      this.characterBody.setNextKinematicTranslation({ x: targetPos.x, y: safeY, z: targetPos.z });
+    }
+  }
+
   /**
    * 物理分级唤醒（Physics LOD）：仅将玩家周边最近的 AI 车辆绑定至预分配的运动学刚体槽位，
    * 实现零动态内存分配的真实撞车与行人阻挡物理反馈，远处 AI 车辆保持 0 物理开销

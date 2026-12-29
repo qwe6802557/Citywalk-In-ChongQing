@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import {
+  createHongyadongGlowMaterials,
+  type HongyadongGlowController,
+} from '@/engine/world/materials/HongyadongGlowMaterial';
+import {
   createCityTextureLibrary,
   type CityTextureLibrary,
   type FacadeTextureSet,
@@ -17,6 +21,16 @@ import {
   applyWorldBoxUvs,
   applyWorldPlanarUvs,
 } from '@/engine/world/materials/WorldUvProjector';
+import {
+  createRafflesLightShow,
+  type CurtainWallPbrPack,
+  type RafflesLightShowController,
+} from '@/engine/world/skyline/RafflesLightShowMaterial';
+import type { TheatreDiagridPbrPack } from '@/engine/world/skyline/JiangbeizuiSkylineSystem';
+import {
+  createWfcSkylineMaterials,
+  type WfcSkylineController,
+} from '@/engine/world/skyline/WfcSkylineMaterial';
 import {
   createWetAsphaltRoadMaterial,
   type WetRoadSurfaceController,
@@ -51,9 +65,77 @@ export class CityMaterialUpgrader {
   private waterSurface: WaterSurfaceController | null = null;
   private wetRoadSurface: WetRoadSurfaceController | null = null;
   private terrainSurface: TerrainSurfaceController | null = null;
+  private rafflesLightShow: RafflesLightShowController | null = null;
+  private wfcSkyline: WfcSkylineController | null = null;
+  private hongyadongGlow: HongyadongGlowController | null = null;
+  private sharedCurtainPack: CurtainWallPbrPack | null = null;
+  private sharedTheatrePack: TheatreDiagridPbrPack | null = null;
 
   constructor() {
     this.textures = createCityTextureLibrary();
+  }
+
+  /** 提供由 Google Flow 烘焙的幕墙玻璃与重庆大剧院斜交菱形 PBR 贴图组（全城天际线系统共享复用） */
+  public getSkylineTexturePacks(): {
+    curtainPack: CurtainWallPbrPack;
+    theatrePack: TheatreDiagridPbrPack;
+  } {
+    if (!this.sharedCurtainPack) {
+      this.sharedCurtainPack = {
+        albedo: this.loadFlowTexture('/textures/cq_curtainwall_glass_albedo.jpg', true),
+        normal: this.loadFlowTexture('/textures/cq_curtainwall_glass_normal.jpg', false),
+        roughness: this.loadFlowTexture('/textures/cq_curtainwall_glass_roughness.jpg', false),
+        facadeWindows: this.textures.glassTower,
+      };
+    }
+    if (!this.sharedTheatrePack) {
+      this.sharedTheatrePack = {
+        albedo: this.loadFlowTexture('/textures/cq_theatre_diagrid_albedo.jpg', true),
+        normal: this.loadFlowTexture('/textures/cq_theatre_diagrid_normal.jpg', false),
+        roughness: this.loadFlowTexture('/textures/cq_theatre_diagrid_roughness.jpg', false),
+        shoreStoneAlbedo: this.loadFlowTexture('/textures/cq_bluestone_albedo.jpg', true),
+        shoreStoneNormal: this.loadFlowTexture('/textures/cq_bluestone_normal.jpg', false),
+      };
+    }
+    return {
+      curtainPack: this.sharedCurtainPack,
+      theatrePack: this.sharedTheatrePack,
+    };
+  }
+
+  private ensureRafflesLightShow(initialPreset: LightingPreset): RafflesLightShowController {
+    if (!this.rafflesLightShow) {
+      const { curtainPack } = this.getSkylineTexturePacks();
+      this.rafflesLightShow = createRafflesLightShow(curtainPack, initialPreset);
+    }
+    return this.rafflesLightShow;
+  }
+
+  private ensureWfcSkyline(initialPreset: LightingPreset): WfcSkylineController {
+    if (!this.wfcSkyline) {
+      const { curtainPack } = this.getSkylineTexturePacks();
+      this.wfcSkyline = createWfcSkylineMaterials(curtainPack, initialPreset);
+    }
+    return this.wfcSkyline;
+  }
+
+  private ensureHongyadongGlow(initialPreset: LightingPreset): HongyadongGlowController {
+    if (!this.hongyadongGlow) {
+      this.hongyadongGlow = createHongyadongGlowMaterials(
+        {
+          timberAlbedo: this.loadFlowTexture('/textures/cq_hyd_timber_albedo.jpg', true),
+          timberNormal: this.loadFlowTexture('/textures/cq_hyd_timber_normal.jpg', false),
+          timberRoughness: this.loadFlowTexture('/textures/cq_hyd_timber_roughness.jpg', false),
+          tileAlbedo: this.loadFlowTexture('/textures/cq_roof_tile_albedo.jpg', true),
+          tileNormal: this.loadFlowTexture('/textures/cq_roof_tile_normal.jpg', false),
+          tileRoughness: this.loadFlowTexture('/textures/cq_roof_tile_roughness.jpg', false),
+          cliffAlbedo: this.loadFlowTexture('/textures/cq_bluestone_albedo.jpg', true),
+          cliffNormal: this.loadFlowTexture('/textures/cq_bluestone_normal.jpg', false),
+        },
+        initialPreset,
+      );
+    }
+    return this.hongyadongGlow;
   }
 
   private loadFlowTexture(url: string, isColor: boolean): THREE.Texture {
@@ -95,18 +177,57 @@ export class CityMaterialUpgrader {
         matNames.includes('Mat_LZB_CreamFacade')
       ) {
         applyBuildingBoxUvs(node, 22, 26);
+      } else if (matNames.includes('Mat_HYD_DarkTimber')) {
+        applyWorldBoxUvs(node, 6, 6);
+        node.material = this.ensureHongyadongGlow(initialPreset).timberMaterial;
+        return;
+      } else if (matNames.includes('Mat_HYD_GrayTileRoof')) {
+        applyWorldBoxUvs(node, 6, 6);
+        node.material = this.ensureHongyadongGlow(initialPreset).roofMaterial;
+        return;
+      } else if (matNames.includes('Mat_HYD_CliffStone')) {
+        applyWorldBoxUvs(node, 6, 6);
+        node.material = this.ensureHongyadongGlow(initialPreset).cliffMaterial;
+        return;
+      } else if (matNames.includes('Mat_HYD_WarmWindowGlow')) {
+        applyWorldBoxUvs(node, 4, 4);
+        node.material = this.ensureHongyadongGlow(initialPreset).windowMaterial;
+        return;
       } else if (
-        matNames.includes('Mat_HYD_CliffStone') ||
-        matNames.includes('Mat_HYD_DarkTimber') ||
-        matNames.includes('Mat_HYD_GrayTileRoof')
+        matNames.includes('Mat_Bridge_PierConcrete') ||
+        node.name.startsWith('Vis_Bridge_Piers')
       ) {
-        // 洪崖洞小青瓦斜坡屋面、巴渝漆木与崖壁条石均需展开顶面 XZ 投影，防止瓦纹被屋顶分支折叠为单像素
+        applyWorldBoxUvs(node, 8, 8);
+      } else if (
+        matNames.includes('Mat_Tunnel_DarkVoid') ||
+        node.name.startsWith('Vis_Tunnel_Portals')
+      ) {
         applyWorldBoxUvs(node, 6, 6);
       } else if (
         matNames.includes('Mat_JFB_MonumentStone') ||
         matNames.includes('Mat_JFB_MarblePlinth')
       ) {
         applyWorldBoxUvs(node, 5.5, 5.5);
+      } else if (matNames.includes('Mat_RFC_SailCurtainGlass')) {
+        applyWorldBoxUvs(node, 16, 20);
+        node.material = this.ensureRafflesLightShow(initialPreset).sailMaterial;
+        return;
+      } else if (matNames.includes('Mat_RFC_CrystalSkyGlass')) {
+        node.material = this.ensureRafflesLightShow(initialPreset).crystalMaterial;
+        return;
+      } else if (matNames.includes('Mat_RFC_SkyGardenGlow')) {
+        node.material = this.ensureRafflesLightShow(initialPreset).skyGardenMaterial;
+        return;
+      } else if (matNames.includes('Mat_RFC_WhiteExoskeleton')) {
+        node.material = this.ensureRafflesLightShow(initialPreset).exoskeletonMaterial;
+        return;
+      } else if (matNames.includes('Mat_WFC_SapphireGlass')) {
+        applyBuildingBoxUvs(node, 26, 28);
+        node.material = this.ensureWfcSkyline(initialPreset).sapphireMaterial;
+        return;
+      } else if (matNames.includes('Mat_Skyline_AmberGlow')) {
+        node.material = this.ensureWfcSkyline(initialPreset).amberCrownMaterial;
+        return;
       } else if (matNames.includes('Mat_LZB_MonorailGirder')) {
         // 多材质 GLTF 拆分后的李子坝单轨梁与立柱独立子网格必须单独补齐三轴 UV，防止混凝土贴图采样全黑及 WebGPU uv 告警
         applyWorldBoxUvs(node, 8, 8);
@@ -196,13 +317,19 @@ export class CityMaterialUpgrader {
     this.waterSurface?.applyLightingPreset(preset);
     this.wetRoadSurface?.applyLightingPreset(preset);
     this.terrainSurface?.applyLightingPreset(preset);
+    this.rafflesLightShow?.applyLightingPreset(preset);
+    this.wfcSkyline?.applyLightingPreset(preset);
+    this.hongyadongGlow?.applyLightingPreset(preset);
   }
 
-  /** 根据山城细雨状态实时更新道路 TSL 积水反光、两江雨滴涟漪、三层地形湿润反光、青石梯坎与建筑立面湿润光泽 */
+  /** 根据山城细雨状态实时更新道路 TSL 积水反光、两江雨滴涟漪、三层地形湿润反光、地标幕墙与建筑立面湿润光泽 */
   public setWeatherState(wetness: number, rainIntensity: number): void {
     this.wetRoadSurface?.setWeatherState(wetness, rainIntensity);
     this.waterSurface?.setWeatherState(wetness, rainIntensity);
     this.terrainSurface?.setWeatherState(wetness, rainIntensity);
+    this.rafflesLightShow?.setWeatherState(wetness);
+    this.wfcSkyline?.setWeatherState(wetness);
+    this.hongyadongGlow?.setWeatherState(wetness);
     for (const item of this.wetMaterials) {
       item.material.roughness = THREE.MathUtils.lerp(
         item.dryRoughness,
@@ -213,10 +340,12 @@ export class CityMaterialUpgrader {
     }
   }
 
-  /** 驱动嘉陵江与长江交汇水面双尺度波纹与雨天积水涟漪平滑流动 */
+  /** 驱动两江水面波纹、雨天积水涟漪以及来福士八塔/水晶连廊/WFC 动态夜景灯光秀 */
   public update(elapsedSeconds: number): void {
     this.waterSurface?.update(elapsedSeconds);
     this.wetRoadSurface?.update(elapsedSeconds);
+    this.rafflesLightShow?.update(elapsedSeconds);
+    this.wfcSkyline?.update(elapsedSeconds);
   }
 
   public dispose(): void {
@@ -226,6 +355,14 @@ export class CityMaterialUpgrader {
     this.wetRoadSurface = null;
     this.terrainSurface?.dispose();
     this.terrainSurface = null;
+    this.rafflesLightShow?.dispose();
+    this.rafflesLightShow = null;
+    this.wfcSkyline?.dispose();
+    this.wfcSkyline = null;
+    this.hongyadongGlow?.dispose();
+    this.hongyadongGlow = null;
+    this.sharedCurtainPack = null;
+    this.sharedTheatrePack = null;
     for (const tex of this.flowTextures) {
       tex.dispose();
     }
@@ -375,7 +512,8 @@ export class CityMaterialUpgrader {
         });
         break;
       }
-      case 'Mat_LZB_MonorailGirder': {
+      case 'Mat_LZB_MonorailGirder':
+      case 'Mat_Bridge_PierConcrete': {
         const concAlbedo = this.loadFlowTexture('/textures/cq_concrete_facade_albedo.jpg', true);
         const concNormal = this.loadFlowTexture('/textures/cq_concrete_facade_normal.jpg', false);
         mat.color.set('#b4bcc6');
@@ -412,13 +550,6 @@ export class CityMaterialUpgrader {
         });
         break;
       }
-      case 'Mat_RFC_SailCurtainGlass':
-      case 'Mat_WFC_SapphireGlass':
-        mat.roughness = 0.14;
-        mat.metalness = 0.72;
-        mat.envMapIntensity = 1.65;
-        mat.needsUpdate = true;
-        break;
       case 'Mat_LZB_StationWarmGlow':
         // 压低穿楼拱洞顶板照明为克制暗暖混凝土质感，避免形成突兀纯橙大色块
         mat.emissive.set('#c47c38');
@@ -449,25 +580,6 @@ export class CityMaterialUpgrader {
           dayIntensity: 0.08,
           duskColor: '#dc3826',
           dayColor: '#9c241b',
-        });
-        break;
-      case 'Mat_RFC_SkyGardenGlow':
-        this.emissiveControls.push({
-          material: mat,
-          duskIntensity: 1.32,
-          dayIntensity: 0.08,
-          duskColor: '#ffd282',
-          dayColor: '#7a8a99',
-        });
-        break;
-      case 'Mat_Skyline_AmberGlow':
-        mat.emissive.set('#e68a2e');
-        this.emissiveControls.push({
-          material: mat,
-          duskIntensity: 1.05,
-          dayIntensity: 0.06,
-          duskColor: '#f5ba5c',
-          dayColor: '#7c766c',
         });
         break;
       case 'Mat_JFB_ClockGlow':

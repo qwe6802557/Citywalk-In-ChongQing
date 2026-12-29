@@ -12,6 +12,10 @@ export interface VehicleAudioFrame {
   occupied: boolean;
   /** 不同车种的发动机声学基频倍率（超跑 1.0 / 越野 0.76 / 公交柴油 0.54） */
   enginePitchScale?: number;
+  /** 玩家是否正按住鸣笛键（触发双音涡牛喇叭或公交低沉气笛） */
+  hornActive?: boolean;
+  /** 喇叭音色配置：轿车/越野清脆双音或山城公交低沉气笛 */
+  hornToneProfile?: 'car' | 'bus';
 }
 
 const GEAR_THRESHOLDS_KMH = [32, 58, 86, 118, 154, 220];
@@ -67,6 +71,11 @@ export class VehicleAudioSynth {
   private readonly tireBandLow: BiquadFilterNode;
   private readonly tireBandHigh: BiquadFilterNode;
   private readonly tireGain: GainNode;
+
+  private readonly hornOscLow: OscillatorNode;
+  private readonly hornOscHigh: OscillatorNode;
+  private readonly hornFilter: BiquadFilterNode;
+  private readonly hornGain: GainNode;
 
   private smoothedRpm = 780;
 
@@ -159,11 +168,34 @@ export class VehicleAudioSynth {
     this.tireBandHigh.connect(this.tireGain);
     this.tireGain.connect(this.busGain);
 
+    // 汽车双音涡牛喇叭与公交气笛合成链路
+    this.hornFilter = ctx.createBiquadFilter();
+    this.hornFilter.type = 'bandpass';
+    this.hornFilter.frequency.value = 920;
+    this.hornFilter.Q.value = 1.65;
+
+    this.hornGain = ctx.createGain();
+    this.hornGain.gain.value = 0.0001;
+    this.hornFilter.connect(this.hornGain);
+    this.hornGain.connect(this.panner);
+
+    this.hornOscLow = ctx.createOscillator();
+    this.hornOscLow.type = 'sawtooth';
+    this.hornOscLow.frequency.value = 410;
+    this.hornOscLow.connect(this.hornFilter);
+
+    this.hornOscHigh = ctx.createOscillator();
+    this.hornOscHigh.type = 'sawtooth';
+    this.hornOscHigh.frequency.value = 515;
+    this.hornOscHigh.connect(this.hornFilter);
+
     this.oscPrimary.start();
     this.oscSub.start();
     this.oscHarmonic.start();
     this.exhaustSource.start();
     this.tireSource.start();
+    this.hornOscLow.start();
+    this.hornOscHigh.start();
   }
 
   public update(frame: VehicleAudioFrame, dt: number): void {
@@ -224,6 +256,13 @@ export class VehicleAudioSynth {
     this.tireBandLow.frequency.setTargetAtTime(1060 + speedFactor * 260, now, 0.06);
     this.tireBandHigh.frequency.setTargetAtTime(2180 + speedFactor * 420, now, 0.06);
     this.tireGain.gain.setTargetAtTime(Math.max(0.0001, skidIntensity), now, 0.045);
+
+    const hornOn = Boolean(frame.occupied && frame.hornActive);
+    const isBusHorn = frame.hornToneProfile === 'bus';
+    this.hornOscLow.frequency.setTargetAtTime(isBusHorn ? 185 : 412, now, 0.015);
+    this.hornOscHigh.frequency.setTargetAtTime(isBusHorn ? 233 : 518, now, 0.015);
+    this.hornFilter.frequency.setTargetAtTime(isBusHorn ? 440 : 960, now, 0.02);
+    this.hornGain.gain.setTargetAtTime(hornOn ? (isBusHorn ? 0.30 : 0.24) : 0.0001, now, hornOn ? 0.012 : 0.032);
   }
 
   /** 触发一次空间定位的载具碰撞金属闷响与碎玻璃高频冲击声 */
@@ -287,7 +326,10 @@ export class VehicleAudioSynth {
     this.oscHarmonic.stop();
     this.exhaustSource.stop();
     this.tireSource.stop();
+    this.hornOscLow.stop();
+    this.hornOscHigh.stop();
     this.busGain.disconnect();
+    this.hornGain.disconnect();
     this.panner.disconnect();
   }
 }

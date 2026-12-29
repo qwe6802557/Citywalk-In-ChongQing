@@ -6,6 +6,14 @@ import {
   DRIVABLE_VEHICLES,
   type DrivableVehicleId,
 } from '@/engine/entities/vehicle/VehicleCatalog';
+import {
+  PHOTO_ALBUM_LANDMARKS,
+  type PhotoFilterId,
+} from '@/engine/gameplay/photo/PhotoCatalog';
+import {
+  RACE_COURSES,
+  type RaceCourseSpec,
+} from '@/engine/gameplay/race/RaceCourseCatalog';
 import type { HudSnapshot } from '@/game/types';
 import GameHud from '@/ui/GameHud.vue';
 
@@ -46,11 +54,49 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   vehicleName: DRIVABLE_VEHICLES[0].name,
   vehicleDrivetrainLabel: DRIVABLE_VEHICLES[0].drivetrainLabel,
   vehicleIntegrity: 100,
+  nearHeroVehicle: true,
   availableVehicles: DRIVABLE_VEHICLES.map((v) => ({
     id: v.id,
     name: v.name,
     shortTag: v.shortTag,
   })),
+  vehicleFlipped: false,
+  hornActive: false,
+  photoMode: {
+    active: false,
+    filterId: 'natural',
+    filterLabel: '原色写实',
+    fov: 56,
+    showGrid: true,
+    includeStamp: true,
+    framedLandmarkId: '',
+    framedLandmarkName: '',
+    framedLandmarkUnlocked: false,
+    unlockedIds: [],
+    totalLandmarks: PHOTO_ALBUM_LANDMARKS.length,
+    lastCaptureBanner: '',
+    shutterFlashSeq: 0,
+  },
+  timeTrial: {
+    state: 'idle',
+    courseId: RACE_COURSES[0].id,
+    courseName: RACE_COURSES[0].name,
+    countdownDigit: 0,
+    elapsedSeconds: 0,
+    passedCount: 0,
+    totalCheckpoints: 0,
+    peakSpeedKmh: 0,
+    medal: 'none',
+    isNewBest: false,
+    bestTimes: {},
+    courses: [],
+  },
+  radio: {
+    stationId: 'off',
+    freq: 'OFF',
+    name: '电台已关闭',
+    toastSeq: 0,
+  },
 });
 
 // 引擎实例与 Vue 响应式代理保持严格物理隔离
@@ -83,6 +129,42 @@ function handleSelectVehicle(vehicleId: DrivableVehicleId): void {
 
 function handleRepairVehicle(): void {
   engineInstance?.repairHeroVehicle();
+}
+
+function handleRescueVehicle(): void {
+  engineInstance?.rescueHeroVehicle();
+}
+
+function handleTogglePhotoMode(): void {
+  engineInstance?.togglePhotoMode();
+}
+
+function handleCapturePhoto(): void {
+  engineInstance?.capturePhoto();
+}
+
+function handleSelectPhotoFilter(id: PhotoFilterId): void {
+  engineInstance?.setPhotoFilter(id);
+}
+
+function handleTogglePhotoGrid(): void {
+  engineInstance?.togglePhotoGrid();
+}
+
+function handleTogglePhotoStamp(): void {
+  engineInstance?.togglePhotoStamp();
+}
+
+function handleCycleRadio(): void {
+  engineInstance?.cycleRadioStation();
+}
+
+function handleStartRace(courseId: RaceCourseSpec['id']): void {
+  engineInstance?.startRaceCourse(courseId);
+}
+
+function handleAbortRace(): void {
+  engineInstance?.abortRaceCourse();
 }
 
 function handleToggleMenu(): void {
@@ -167,6 +249,15 @@ onBeforeUnmount(() => {
       @toggle-weather="handleToggleWeather"
       @select-vehicle="handleSelectVehicle"
       @repair-vehicle="handleRepairVehicle"
+      @rescue-vehicle="handleRescueVehicle"
+      @toggle-photo-mode="handleTogglePhotoMode"
+      @capture-photo="handleCapturePhoto"
+      @select-photo-filter="handleSelectPhotoFilter"
+      @toggle-photo-grid="handleTogglePhotoGrid"
+      @toggle-photo-stamp="handleTogglePhotoStamp"
+      @cycle-radio="handleCycleRadio"
+      @start-race="handleStartRace"
+      @abort-race="handleAbortRace"
       @toggle-menu="handleToggleMenu"
       @close-menu="handleCloseMenu"
       @cycle-transit="handleCycleTransit"

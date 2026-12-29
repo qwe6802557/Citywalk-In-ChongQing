@@ -136,6 +136,45 @@ export class RoadGraphNavigator {
     };
   }
 
+  /** 查找距离当前位置最近的可行驶道路中心点与道路前进切向角，供车辆脱困复位与竞速发车对齐 */
+  public findNearestRoadPose(
+    wx: number,
+    wy: number | null,
+    wz: number,
+    requireDrivable = true,
+  ): { x: number; y: number; z: number; yaw: number; roadName: string } | null {
+    const snap = this.snapToNearestNode(wx, wy, wz, requireDrivable);
+    if (!snap) {
+      return null;
+    }
+    const node = this.nodes[snap.nodeId];
+    let bestDirX = 0;
+    let bestDirZ = 1;
+    let bestLenSq = 0;
+    for (const edge of node.edges) {
+      if (requireDrivable && edge.tier === 3) {
+        continue;
+      }
+      const next = this.nodes[edge.to];
+      const dx = next.x - node.x;
+      const dz = next.z - node.z;
+      const lenSq = dx * dx + dz * dz;
+      if (lenSq > bestLenSq) {
+        bestLenSq = lenSq;
+        bestDirX = dx;
+        bestDirZ = dz;
+      }
+    }
+    const yaw = bestLenSq > 1e-4 ? Math.atan2(bestDirX, bestDirZ) : 0;
+    return {
+      x: snap.x,
+      y: snap.y,
+      z: snap.z,
+      yaw,
+      roadName: snap.roadName,
+    };
+  }
+
   /** 计算从起点到目标点的三维分层最短战术路径折线（驾车时自动规避山城石阶梯坎） */
   public computeRoute(
     start: { x: number; y: number; z: number },

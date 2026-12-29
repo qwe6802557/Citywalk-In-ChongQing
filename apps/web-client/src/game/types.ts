@@ -1,6 +1,9 @@
 import type { LocomotionMode } from '@chongqing/protocol';
+import type { RadioStationSpec } from '@/engine/audio/CarRadioSynth';
 import type { CharacterAnimState } from '@/engine/entities/character/CharacterTypes';
 import type { DrivableVehicleId } from '@/engine/entities/vehicle/VehicleCatalog';
+import type { PhotoModeSnapshot } from '@/engine/gameplay/photo/PhotoModeController';
+import type { TimeTrialSnapshot } from '@/engine/gameplay/race/TimeTrialManager';
 import type { RadarNavSummary, RadarZoomMode } from '@/engine/minimap/RadarTypes';
 
 /** 渲染器实际激活的图形后端类型 */
@@ -81,6 +84,23 @@ export interface HudSnapshot {
   vehicleDrivetrainLabel: string;
   /** 当前载具结构完整度（0..100） */
   vehicleIntegrity: number;
+  /** 玩家当前是否在驾车或位于主角载具 15m 范围内（用于条件显示车体损伤与翻车救援提示） */
+  nearHeroVehicle: boolean;
   /** 车库可一键热切换的山城载具列表 */
   availableVehicles: VehicleOptionSummary[];
+  /** 当前载具是否处于侧翻/倒扣需要 [U] 扶正救援状态 */
+  vehicleFlipped: boolean;
+  /** 当前是否正按住 [E] 汽车鸣笛 */
+  hornActive: boolean;
+  /** 自由拍照打卡模式与七大地标收集图鉴快照 */
+  photoMode: PhotoModeSnapshot;
+  /** 渝中极速限时挑战状态快照 */
+  timeTrial: TimeTrialSnapshot;
+  /** 山城车载电台当前频段与切台气泡序列号 */
+  radio: {
+    stationId: RadioStationSpec['id'];
+    freq: string;
+    name: string;
+    toastSeq: number;
+  };
 }

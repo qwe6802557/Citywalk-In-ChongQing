@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
+import { createContactShadowMaterial } from '@/engine/entities/ContactShadowDecal';
 import type { RadarPackData } from '@/engine/minimap/RadarTypes';
 import { NearSkeletalNpcPool } from '@/engine/pedestrians/NearSkeletalNpcPool';
 import {
@@ -7,10 +8,12 @@ import {
   FAR_LEG_PIVOT,
   getJacketPalette,
   loadFarHumanPedestrianGeometries,
+  loadRainUmbrellaGeometry,
   NPC_FAR_HEAD_TINT_PALETTE,
   NPC_HAIR_PALETTE,
   NPC_INNER_SHIRT_PALETTE,
   NPC_PANTS_PALETTE,
+  RAIN_UMBRELLA_PALETTE,
   type ArticulatedPedestrianGeometries,
   type PedestrianGender,
   type PedestrianIdleStyle,
@@ -54,6 +57,8 @@ interface PedestrianAgent {
   stuckTimerSec: number;
   yieldTurnCooldownSec: number;
   recycleCooldownSec: number;
+  startleTimerSec: number;
+  carriesUmbrella: boolean;
   position: THREE.Vector3;
   forward: THREE.Vector3;
   yaw: number;
@@ -80,6 +85,9 @@ export class CityPedestrianSystem {
   private armRightMesh: THREE.InstancedMesh | null = null;
   private legLeftMesh: THREE.InstancedMesh | null = null;
   private legRightMesh: THREE.InstancedMesh | null = null;
+  private umbrellaMesh: THREE.InstancedMesh | null = null;
+  private shadowMesh: THREE.InstancedMesh | null = null;
+  private umbrellaOpenFactor = 0;
   private readonly disposables: Array<{ dispose: () => void }> = [];
 
   private readonly nearCandidates: Array<{ id: number; distSq: number; score: number }> = [];
@@ -133,11 +141,12 @@ export class CityPedestrianSystem {
       return;
     }
 
-    const [, farGeos] = await Promise.all([
+    const [, farGeos, umbrellaGeo] = await Promise.all([
       this.skeletalPool.load(scene, assetLoader),
       loadFarHumanPedestrianGeometries(assetLoader),
+      loadRainUmbrellaGeometry(assetLoader),
     ]);
-    this.createInstancedCrowdBatches(scene, farGeos);
+    this.createInstancedCrowdBatches(scene, farGeos, umbrellaGeo);
     this.spawnPedestriansUniformly();
     this.updateInstancedMatrices();
   }
@@ -150,14 +159,31 @@ export class CityPedestrianSystem {
     vehiclePos: THREE.Vector3;
     vehicleForward: THREE.Vector3;
     vehicleSpeedKmh: number;
+    rainIntensity?: number;
+    hornOrigin?: THREE.Vector3 | null;
   }): void {
     if (this.agents.length === 0) {
       return;
     }
 
-    const { dt, focusPos, cameraForward, playerPos, vehiclePos, vehicleForward, vehicleSpeedKmh } =
-      params;
+    const {
+      dt,
+      focusPos,
+      cameraForward,
+      playerPos,
+      vehiclePos,
+      vehicleForward,
+      vehicleSpeedKmh,
+      rainIntensity = 0,
+      hornOrigin = null,
+    } = params;
     const safeDt = Math.min(0.05, Math.max(0.001, dt));
+    const targetOpen = THREE.MathUtils.smoothstep(rainIntensity, 0.08, 0.45);
+    this.umbrellaOpenFactor = THREE.MathUtils.lerp(
+      this.umbrellaOpenFactor,
+      targetOpen,
+      1 - Math.exp(-3.2 * safeDt),
+    );
 
     // 估算主角实时水平速度（瞬移跳变超过 6m 时归零防止误触发远距闪避）
     let playerVelX = 0;
@@ -264,6 +290,33 @@ export class CityPedestrianSystem {
       ag.detourHoldSec = avoid.detourHoldSec;
       if (avoid.mustWait) {
         ag.idleStyle = 'wait';
+      }
+
+      // 鸣笛惊避反应：周边 16m 内行人听见汽车喇叭后短时加速撤离靠墙避让
+      if (hornOrigin) {
+        this.tempDiff.subVectors(ag.position, hornOrigin);
+        if (
+          Math.abs(this.tempDiff.y) < 3.6 &&
+          this.tempDiff.x * this.tempDiff.x + this.tempDiff.z * this.tempDiff.z < 16 * 16
+        ) {
+          ag.startleTimerSec = 1.65;
+          ag.pauseTimerSec = 0;
+        }
+      }
+      if (ag.startleTimerSec > 0) {
+        ag.startleTimerSec = Math.max(0, ag.startleTimerSec - safeDt);
+        const rightX = -this.tempFwd.z;
+        const rightZ = this.tempFwd.x;
+        const srcPos = hornOrigin ?? vehiclePos;
+        const awayX = ag.position.x - srcPos.x;
+        const awayZ = ag.position.z - srcPos.z;
+        const escapeSign = awayX * rightX + awayZ * rightZ >= 0 ? 1 : -1;
+        targetLateral = THREE.MathUtils.clamp(
+          escapeSign * 0.85,
+          avoid.maxNegLat,
+          avoid.maxPosLat,
+        );
+        desiredSpeed = Math.max(desiredSpeed, 2.05);
       }
 
       // 玩家驾驶载具驶近时在安全路肩净空内敏捷闪避
@@ -512,6 +565,7 @@ export class CityPedestrianSystem {
   private createInstancedCrowdBatches(
     scene: THREE.Scene,
     geos: ArticulatedPedestrianGeometries,
+    umbrellaGeo: THREE.BufferGeometry,
   ): void {
     const n = CityPedestrianSystem.TOTAL_PEDESTRIANS;
 
@@ -531,6 +585,11 @@ export class CityPedestrianSystem {
       metalness: 0.02,
       vertexColors: true,
     });
+    const umbrellaMat = new THREE.MeshStandardMaterial({
+      roughness: 0.34,
+      metalness: 0.08,
+      vertexColors: true,
+    });
 
     this.torsoMesh = new THREE.InstancedMesh(geos.torso, jacketMat, n);
     this.headMesh = new THREE.InstancedMesh(geos.head, headMat, n);
@@ -538,6 +597,14 @@ export class CityPedestrianSystem {
     this.armRightMesh = new THREE.InstancedMesh(geos.armRight, jacketMat, n);
     this.legLeftMesh = new THREE.InstancedMesh(geos.legLeft, pantsMat, n);
     this.legRightMesh = new THREE.InstancedMesh(geos.legRight, pantsMat, n);
+    this.umbrellaMesh = new THREE.InstancedMesh(umbrellaGeo, umbrellaMat, n);
+    this.umbrellaMesh.visible = false;
+
+    const shadowGeo = new THREE.PlaneGeometry(1.15, 1.15);
+    shadowGeo.rotateX(-Math.PI * 0.5);
+    const shadowMat = createContactShadowMaterial(0.62);
+    this.shadowMesh = new THREE.InstancedMesh(shadowGeo, shadowMat, n);
+    this.shadowMesh.renderOrder = 2;
 
     const all = [
       this.torsoMesh,
@@ -546,6 +613,8 @@ export class CityPedestrianSystem {
       this.armRightMesh,
       this.legLeftMesh,
       this.legRightMesh,
+      this.umbrellaMesh,
+      this.shadowMesh,
     ];
     for (const mesh of all) {
       mesh.frustumCulled = false;
@@ -561,9 +630,13 @@ export class CityPedestrianSystem {
       geos.armRight,
       geos.legLeft,
       geos.legRight,
+      umbrellaGeo,
+      shadowGeo,
       jacketMat,
       headMat,
       pantsMat,
+      umbrellaMat,
+      shadowMat,
     );
   }
 
@@ -576,17 +649,16 @@ export class CityPedestrianSystem {
     const pathCaps = this.paths.map((p) => Math.max(1, Math.floor(p.totalLength / 18)));
     const assignedPerPath = new Int32Array(this.paths.length);
     const totalWeight = this.paths.reduce(
-      (acc, p) => acc + p.totalLength * (p.isHotspot ? 1.55 : 1.0),
+      (acc, p) => acc + p.totalLength * (p.isHotspot ? 2.35 : 1.0),
       0,
     );
 
     const pickSpreadPath = (seed: number): number => {
-      // 优先挑选尚未达密度上限的加权路径
       for (let attempt = 0; attempt < 24; attempt += 1) {
         const u = ((seed * 0.6180339887 + attempt * 0.2718281828) % 1) * totalWeight;
         let acc = 0;
         for (let pid = 0; pid < this.paths.length; pid += 1) {
-          acc += this.paths[pid].totalLength * (this.paths[pid].isHotspot ? 1.55 : 1.0);
+          acc += this.paths[pid].totalLength * (this.paths[pid].isHotspot ? 2.35 : 1.0);
           if (acc >= u) {
             if (assignedPerPath[pid] < pathCaps[pid]) {
               return pid;
@@ -595,7 +667,7 @@ export class CityPedestrianSystem {
           }
         }
       }
-      // 兜底挑选全城当前每米密度最低的合法路径
+      // 确定性选择当前每米密度最低的合法路径，保持全城人群空间均衡
       let bestId = 0;
       let bestDensity = Infinity;
       for (let pid = 0; pid < this.paths.length; pid += 1) {
@@ -696,6 +768,8 @@ export class CityPedestrianSystem {
         stuckTimerSec: 0,
         yieldTurnCooldownSec: 0,
         recycleCooldownSec: 0,
+        startleTimerSec: 0,
+        carriesUmbrella: i % 4 !== 0,
         position: pos,
         forward: fwd,
         yaw: Math.atan2(fwd.x, fwd.z),
@@ -712,6 +786,9 @@ export class CityPedestrianSystem {
 
       color.set(NPC_FAR_HEAD_TINT_PALETTE[i % NPC_FAR_HEAD_TINT_PALETTE.length]);
       this.headMesh?.setColorAt(i, color);
+
+      color.set(RAIN_UMBRELLA_PALETTE[i % RAIN_UMBRELLA_PALETTE.length]);
+      this.umbrellaMesh?.setColorAt(i, color);
     }
 
     for (const mesh of [
@@ -721,6 +798,7 @@ export class CityPedestrianSystem {
       this.armRightMesh,
       this.legLeftMesh,
       this.legRightMesh,
+      this.umbrellaMesh,
     ]) {
       if (mesh?.instanceColor) {
         mesh.instanceColor.needsUpdate = true;
@@ -947,8 +1025,45 @@ export class CityPedestrianSystem {
       return;
     }
 
+    const showUmbrellas = this.umbrellaMesh !== null && this.umbrellaOpenFactor > 0.03;
+    if (this.umbrellaMesh) {
+      this.umbrellaMesh.visible = showUmbrellas;
+    }
+
     for (let i = 0; i < this.agents.length; i += 1) {
       const ag = this.agents[i];
+      const isFemale = ag.gender === 'female';
+      const h = ag.heightScale * (isFemale ? 0.965 : 1.035);
+      const moveRatio = THREE.MathUtils.clamp(ag.speedMs / 1.35, 0, 1.2);
+      const bobY = Math.abs(Math.sin(ag.gaitPhase)) * 0.022 * moveRatio * h;
+
+      if (showUmbrellas && this.umbrellaMesh) {
+        if (ag.carriesUmbrella) {
+          this.baseQuat.setFromAxisAngle(this.yAxis, ag.yaw);
+          const swayPitch = -0.10 + Math.sin(ag.gaitPhase) * 0.04 * moveRatio;
+          this.swingQuat.setFromAxisAngle(this.xAxis, swayPitch);
+          this.partQuat.multiplyQuaternions(this.baseQuat, this.swingQuat);
+          // 锚定于行人右肩上方 1.44m 处，使伞冠稳居头顶上方 0.28m 防穿头穿肩
+          this.tempPartPos
+            .set(0.14 * h, 1.44 * h + bobY, 0.04 * h)
+            .applyQuaternion(this.baseQuat)
+            .add(ag.position);
+          const uScale = this.umbrellaOpenFactor * h;
+          this.tempScale.set(uScale, uScale, uScale);
+          this.dummyMatrix.compose(this.tempPartPos, this.partQuat, this.tempScale);
+          this.umbrellaMesh.setMatrixAt(i, this.dummyMatrix);
+        } else {
+          this.umbrellaMesh.setMatrixAt(i, this.zeroMatrix);
+        }
+      }
+
+      if (this.shadowMesh) {
+        this.tempPartPos.set(ag.position.x, ag.position.y + 0.035, ag.position.z);
+        this.tempScale.set(h, 1, h);
+        this.dummyMatrix.compose(this.tempPartPos, this.baseQuat.identity(), this.tempScale);
+        this.shadowMesh.setMatrixAt(i, this.dummyMatrix);
+      }
+
       if (this.nearSelectedSet.has(ag.id)) {
         this.torsoMesh.setMatrixAt(i, this.zeroMatrix);
         this.headMesh.setMatrixAt(i, this.zeroMatrix);
@@ -959,13 +1074,9 @@ export class CityPedestrianSystem {
         continue;
       }
 
-      const isFemale = ag.gender === 'female';
-      const h = ag.heightScale * (isFemale ? 0.965 : 1.035);
       const shoulderW = isFemale ? 0.90 : 1.02;
-      const moveRatio = THREE.MathUtils.clamp(ag.speedMs / 1.35, 0, 1.2);
       const swingAmp = isFemale ? 0.36 : 0.42;
       const swing = Math.sin(ag.gaitPhase) * swingAmp * moveRatio;
-      const bobY = Math.abs(Math.sin(ag.gaitPhase)) * 0.022 * moveRatio * h;
 
       this.baseQuat.setFromAxisAngle(this.yAxis, ag.yaw);
       this.tempPartPos.set(ag.position.x, ag.position.y + bobY, ag.position.z);
@@ -998,6 +1109,12 @@ export class CityPedestrianSystem {
     this.armRightMesh.instanceMatrix.needsUpdate = true;
     this.legLeftMesh.instanceMatrix.needsUpdate = true;
     this.legRightMesh.instanceMatrix.needsUpdate = true;
+    if (showUmbrellas && this.umbrellaMesh) {
+      this.umbrellaMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (this.shadowMesh) {
+      this.shadowMesh.instanceMatrix.needsUpdate = true;
+    }
   }
 
   private composeLimb(

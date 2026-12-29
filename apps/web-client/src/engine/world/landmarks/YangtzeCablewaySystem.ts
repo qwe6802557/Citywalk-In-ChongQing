@@ -25,6 +25,7 @@ export class YangtzeCablewaySystem {
   private readonly cars: CableCarState[] = [];
   private readonly warmGlowMats: THREE.MeshStandardMaterial[] = [];
   private readonly beaconMats: THREE.MeshStandardMaterial[] = [];
+  private terraceGlowMat: THREE.MeshStandardMaterial | null = null;
   private stationSignMat: THREE.MeshStandardMaterial | null = null;
   private stationSignTex: THREE.CanvasTexture | null = null;
 
@@ -93,6 +94,9 @@ export class YangtzeCablewaySystem {
     northPlinth.castShadow = true;
     northPlinth.receiveShadow = true;
     this.root.add(northPlinth);
+
+    // 新华路北站观景露台（X 452, Z 396）临江侧安全护栏与暖金地脚灯带，保护游客视角并精致框定长江全景
+    this.buildNorthViewingTerraceRailing();
 
     // 北岸滨江门式钢混支塔与江心南岸深水支塔（鞍座顶高 34.15m 对齐索道锚高）
     for (const anchor of [this.midAnchor, this.endAnchor]) {
@@ -230,11 +234,15 @@ export class YangtzeCablewaySystem {
   public applyLightingPreset(preset: LightingPreset): void {
     const isDusk = preset === 'dusk';
     for (const mat of this.warmGlowMats) {
-      mat.emissiveIntensity = isDusk ? 1.55 : 0.14;
-      mat.color.set(isDusk ? '#fae0a0' : '#3a4654');
+      mat.emissiveIntensity = isDusk ? 1.35 : 0.08;
+      mat.color.set(isDusk ? '#f5c774' : '#2a3442');
     }
     for (const mat of this.beaconMats) {
       mat.emissiveIntensity = isDusk ? 3.2 : 0.7;
+    }
+    if (this.terraceGlowMat) {
+      this.terraceGlowMat.emissiveIntensity = isDusk ? 1.15 : 0.04;
+      this.terraceGlowMat.color.set(isDusk ? '#f6c365' : '#3a4350');
     }
     if (this.stationSignMat) {
       this.stationSignMat.emissiveIntensity = isDusk ? 1.25 : 0.14;
@@ -301,6 +309,7 @@ export class YangtzeCablewaySystem {
     this.stationSignTex?.dispose();
     this.stationSignTex = null;
     this.stationSignMat = null;
+    this.terraceGlowMat = null;
     this.root.traverse((node) => {
       if (node instanceof THREE.Mesh) {
         node.geometry.dispose();
@@ -352,6 +361,46 @@ export class YangtzeCablewaySystem {
     const accelPitch =
       Math.cos(this.elapsedSeconds * 0.85 + car.trackSign) * 0.012;
     car.group.rotation.set(accelPitch, this.lineYaw, windSwayRoll, 'YXZ');
+  }
+
+  /** 在新华路索道北站观景露台临崖边（X 452, Z 396 前方）修建深钢双横梁安全护栏与暖金地脚灯带 */
+  private buildNorthViewingTerraceRailing(): void {
+    const railGroup = new THREE.Group();
+    railGroup.name = 'Cableway_NorthTerrace_Railing';
+    // 沿露台临长江东南边缘横向布置 18m 连续安全护栏，距观景打卡点 (452, 56.6, 396) 约 6.8m
+    railGroup.position.set(457.8, 56.65, 399.8);
+    railGroup.rotation.y = this.lineYaw;
+
+    const steelMat = new THREE.MeshStandardMaterial({
+      color: '#2e3744',
+      roughness: 0.42,
+      metalness: 0.74,
+    });
+    const glowMat = new THREE.MeshStandardMaterial({
+      color: '#f6c365',
+      emissive: '#f59e0b',
+      emissiveIntensity: 1.15,
+      roughness: 0.3,
+      metalness: 0.25,
+    });
+    this.terraceGlowMat = glowMat;
+
+    const span = 18.0;
+    const topBar = new THREE.Mesh(new THREE.BoxGeometry(span, 0.08, 0.10), steelMat);
+    topBar.position.set(0, 1.06, 0);
+    const midBar = new THREE.Mesh(new THREE.BoxGeometry(span, 0.06, 0.08), steelMat);
+    midBar.position.set(0, 0.62, 0);
+    const curbStrip = new THREE.Mesh(new THREE.BoxGeometry(span, 0.14, 0.22), glowMat);
+    curbStrip.position.set(0, 0.09, 0);
+    railGroup.add(topBar, midBar, curbStrip);
+
+    const postGeo = new THREE.BoxGeometry(0.10, 1.12, 0.10);
+    for (let x = -span * 0.5; x <= span * 0.5 + 0.01; x += 2.25) {
+      const post = new THREE.Mesh(postGeo, steelMat);
+      post.position.set(x, 0.56, 0);
+      railGroup.add(post);
+    }
+    this.root.add(railGroup);
   }
 
   /** 在索道北站临街正门牌匾背架挂载高清「长江索道 · 新华路北站」发光招牌 */

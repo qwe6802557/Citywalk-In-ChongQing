@@ -2,10 +2,15 @@
 import { computed } from 'vue';
 import { LocomotionMode } from '@chongqing/protocol';
 import type { DrivableVehicleId } from '@/engine/entities/vehicle/VehicleCatalog';
+import type { PhotoFilterId } from '@/engine/gameplay/photo/PhotoCatalog';
+import type { RaceCourseSpec } from '@/engine/gameplay/race/RaceCourseCatalog';
 import type { HudSnapshot } from '@/game/types';
 import DistrictBanner from '@/ui/DistrictBanner.vue';
 import MinimapRadar from '@/ui/MinimapRadar.vue';
+import PhotoModeOverlay from '@/ui/PhotoModeOverlay.vue';
+import RadioToast from '@/ui/RadioToast.vue';
 import TacticalMenu from '@/ui/TacticalMenu.vue';
+import TimeTrialHud from '@/ui/TimeTrialHud.vue';
 
 const props = defineProps<{
   snapshot: HudSnapshot;
@@ -19,6 +24,15 @@ const emit = defineEmits<{
   toggleWeather: [];
   selectVehicle: [vehicleId: DrivableVehicleId];
   repairVehicle: [];
+  rescueVehicle: [];
+  togglePhotoMode: [];
+  capturePhoto: [];
+  selectPhotoFilter: [id: PhotoFilterId];
+  togglePhotoGrid: [];
+  togglePhotoStamp: [];
+  cycleRadio: [];
+  startRace: [courseId: RaceCourseSpec['id']];
+  abortRace: [];
   toggleMenu: [];
   closeMenu: [];
   cycleTransit: [];
@@ -31,6 +45,13 @@ const emit = defineEmits<{
 }>();
 
 const centerInteractHint = computed(() => {
+  if (
+    props.snapshot.vehicleFlipped &&
+    props.snapshot.nearHeroVehicle &&
+    props.snapshot.mode !== LocomotionMode.Transit
+  ) {
+    return '载具侧翻 · 按 [U] 一键扶正并道路救援';
+  }
   if (props.snapshot.mode === LocomotionMode.Transit) {
     return `${props.snapshot.transitRideLabel} · [T] 换乘 · [F] 返回`;
   }
@@ -41,7 +62,10 @@ const centerInteractHint = computed(() => {
 });
 
 const showDamageStrip = computed(
-  () => props.snapshot.vehicleIntegrity < 100 && props.snapshot.mode !== LocomotionMode.Transit,
+  () =>
+    props.snapshot.vehicleIntegrity < 100 &&
+    props.snapshot.nearHeroVehicle &&
+    props.snapshot.mode !== LocomotionMode.Transit,
 );
 
 const integrityBarColor = computed(() => {
@@ -62,7 +86,30 @@ const showSpeedometer = computed(
 </script>
 
 <template>
-  <div class="hud-layer">
+  <PhotoModeOverlay
+    v-if="snapshot.photoMode.active"
+    :photo="snapshot.photoMode"
+    @capture="emit('capturePhoto')"
+    @exit="emit('togglePhotoMode')"
+    @select-filter="(id) => emit('selectPhotoFilter', id)"
+    @toggle-grid="emit('togglePhotoGrid')"
+    @toggle-stamp="emit('togglePhotoStamp')"
+  />
+
+  <div v-show="!snapshot.photoMode.active" class="hud-layer">
+    <TimeTrialHud
+      :trial="snapshot.timeTrial"
+      @restart="(id) => emit('startRace', id)"
+      @abort="emit('abortRace')"
+    />
+
+    <RadioToast
+      :freq="snapshot.radio.freq"
+      :name="snapshot.radio.name"
+      :active="snapshot.radio.stationId !== 'off'"
+      :toast-seq="snapshot.radio.toastSeq"
+    />
+
     <header class="hud-top">
       <div class="top-left-slot">
         <DistrictBanner
@@ -135,10 +182,17 @@ const showSpeedometer = computed(
             </svg>
           </span>
           <span
+            v-if="snapshot.mode === LocomotionMode.Driving && snapshot.radio.stationId !== 'off'"
+            class="exit-vehicle-tag"
+            title="切换车载电台 [Q]"
+          >
+            {{ snapshot.radio.freq }}
+          </span>
+          <span
             v-if="snapshot.mode === LocomotionMode.Driving"
             class="exit-vehicle-tag"
           >
-            [F] 下车
+            [E] 鸣笛 · [F] 下车
           </span>
           <span
             v-if="snapshot.mode === LocomotionMode.Driving"
@@ -174,6 +228,11 @@ const showSpeedometer = computed(
         @toggle-weather="emit('toggleWeather')"
         @select-vehicle="(id) => emit('selectVehicle', id)"
         @repair-vehicle="emit('repairVehicle')"
+        @rescue-vehicle="emit('rescueVehicle')"
+        @toggle-photo-mode="emit('togglePhotoMode')"
+        @cycle-radio="emit('cycleRadio')"
+        @start-race="(id) => emit('startRace', id)"
+        @abort-race="emit('abortRace')"
         @cycle-transit="emit('cycleTransit')"
         @toggle-radar-zoom="emit('toggleRadarZoom')"
         @toggle-telemetry="emit('toggleTelemetry')"
