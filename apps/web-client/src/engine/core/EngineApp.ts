@@ -226,6 +226,7 @@ export class EngineApp {
               copingSegments: streetObstacles.copingSegments,
               furnitureLayout: streetObstacles.furnitureLayout,
               signalPoles: this.trafficSignals.getPolePlacements(),
+              streetPropObstacles: streetObstacles.streetPropObstacles,
             }
           : undefined,
         (x, z) => this.worldScene.sampleVisualGroundSurface(x, z),

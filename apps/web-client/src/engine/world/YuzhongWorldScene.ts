@@ -34,6 +34,11 @@ import {
   type RooftopPropGeometries,
 } from '@/engine/world/props/rooftop/RooftopEcologyBuilder';
 import { ChongqingSignageBuilder } from '@/engine/world/props/signage/ChongqingSignageBuilder';
+import {
+  ChongqingStreetLifeBuilder,
+  type StreetLifePropGeometries,
+} from '@/engine/world/props/streetlife/ChongqingStreetLifeBuilder';
+import type { StreetPropObstacle } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
 import { RainWeatherSystem } from '@/engine/world/weather/RainWeatherSystem';
 import type { LightingPreset, WeatherPreset } from '@/game/types';
 
@@ -89,6 +94,7 @@ export class YuzhongWorldScene {
   private readonly roadMarkings = new RoadMarkingsBuilder();
   private readonly retainingWalls = new RoadRetainingWallBuilder();
   private readonly streetFurniture = new StreetFurnitureBuilder();
+  private readonly streetLife = new ChongqingStreetLifeBuilder();
   private readonly rooftopEcology = new RooftopEcologyBuilder();
   private readonly chongqingSignage = new ChongqingSignageBuilder();
   private readonly cableway = new YangtzeCablewaySystem();
@@ -111,6 +117,7 @@ export class YuzhongWorldScene {
   private chunkAsset: ParsedChunkAsset | null = null;
   private foliageGeometries: SculptedFoliageGeometries | null = null;
   private rooftopGeometries: RooftopPropGeometries | null = null;
+  private streetLifeGeometries: StreetLifePropGeometries | null = null;
   private meta!: YuzhongChunkMeta;
   private cachedViewpoints: LandmarkViewpoint[] = [];
   private currentPreset: LightingPreset = 'dusk';
@@ -132,10 +139,11 @@ export class YuzhongWorldScene {
     this.setupLighting(scene);
     this.weather = new RainWeatherSystem(scene);
 
-    const [parsed, foliageGltf, rooftopGltf] = await Promise.all([
+    const [parsed, foliageGltf, rooftopGltf, streetLifeGltf] = await Promise.all([
       assetLoader.loadChunkGlb('/chunks/yuzhong_0_0.glb'),
       assetLoader.loadModelGlb('/models/huangjue_tree.glb'),
       assetLoader.loadModelGlb('/models/rooftop_props.glb'),
+      assetLoader.loadModelGlb('/models/street_life_props.glb'),
       this.heroCharacter.load(scene, assetLoader),
       this.heroVehicle.load(scene, assetLoader),
       this.cableway.load(scene, assetLoader, this.currentPreset),
@@ -143,6 +151,7 @@ export class YuzhongWorldScene {
     ]);
     this.foliageGeometries = this.extractFoliageGeometries(foliageGltf.scene);
     this.rooftopGeometries = this.extractRooftopGeometries(rooftopGltf.scene);
+    this.streetLifeGeometries = this.extractStreetLifeGeometries(streetLifeGltf.scene);
     this.cachedViewpoints = [...this.meta.viewpoints, this.cableway.getStationViewpoint()];
     this.chunkAsset = parsed;
     this.materialUpgrader.upgradeWorldRoot(parsed.visualRoot, this.currentPreset);
@@ -263,19 +272,23 @@ export class YuzhongWorldScene {
     this.roadMarkings.build(scene, roads);
   }
 
-  /** 基于全城路网、地形高程与建筑轮廓批量构建山城堡坎挡土墙、路灯、齐整护栏、黄桷树与重庆招牌 */
+  /** 基于全城路网、地形高程与建筑轮廓批量构建山城堡坎挡土墙、路灯、护栏、黄桷树、屋顶生态、梯坎扶手、滨江灯带、街头烟火道具与重庆招牌 */
   public buildStreetLifeAndSignage(
     scene: THREE.Scene,
     pack: RadarPackData,
     sampleTerrainY: (worldX: number, worldZ: number) => number,
-  ): { copingSegments: CopingSegment[]; furnitureLayout: StreetFurnitureLayout } {
+  ): {
+    copingSegments: CopingSegment[];
+    furnitureLayout: StreetFurnitureLayout;
+    streetPropObstacles: StreetPropObstacle[];
+  } {
     const wallResult = this.retainingWalls.build(scene, pack, sampleTerrainY);
     this.retainingWallColliderMesh = wallResult.colliderMesh;
     if (wallResult.occluderMesh) {
       this.occluders.push(wallResult.occluderMesh);
     }
-    if (!this.foliageGeometries || !this.rooftopGeometries) {
-      throw new Error('高精黄桷树或屋顶天台套件几何资产尚未加载完成');
+    if (!this.foliageGeometries || !this.rooftopGeometries || !this.streetLifeGeometries) {
+      throw new Error('高精黄桷树、屋顶套件或街头烟火道具几何资产尚未加载完成');
     }
     const furnitureLayout = this.streetFurniture.build(
       scene,
@@ -285,6 +298,17 @@ export class YuzhongWorldScene {
       this.currentPreset,
       this.foliageGeometries,
     );
+    const streetLifeLayout = this.streetLife.build(
+      scene,
+      pack,
+      this.meta.viewpoints,
+      furnitureLayout,
+      wallResult.copingSegments,
+      sampleTerrainY,
+      (x, z) => this.sampleVisualGroundSurface(x, z),
+      this.streetLifeGeometries,
+      this.currentPreset,
+    );
     this.rooftopEcology.build(
       scene,
       pack,
@@ -293,7 +317,11 @@ export class YuzhongWorldScene {
       this.currentPreset,
     );
     this.chongqingSignage.build(scene, pack, this.currentPreset, sampleTerrainY);
-    return { copingSegments: wallResult.copingSegments, furnitureLayout };
+    return {
+      copingSegments: wallResult.copingSegments,
+      furnitureLayout,
+      streetPropObstacles: streetLifeLayout.pedestrianObstacles,
+    };
   }
 
   public resetVehicleEffects(): void {
@@ -373,6 +401,7 @@ export class YuzhongWorldScene {
     this.roadMarkings.dispose();
     this.retainingWalls.dispose();
     this.streetFurniture.dispose();
+    this.streetLife.dispose();
     this.rooftopEcology.dispose();
     this.chongqingSignage.dispose();
     this.skyBuilder?.dispose();
@@ -442,6 +471,7 @@ export class YuzhongWorldScene {
 
     this.materialUpgrader.applyLightingPreset(preset);
     this.streetFurniture.applyLightingPreset(preset);
+    this.streetLife.applyLightingPreset(preset);
     this.rooftopEcology.applyLightingPreset(preset);
     this.chongqingSignage.applyLightingPreset(preset);
     this.cableway.applyLightingPreset(preset);
@@ -580,6 +610,20 @@ export class YuzhongWorldScene {
       penthouseGeo: this.extractDequantizedNode(root, 'Roof_Penthouse'),
       beaconMastGeo: this.extractDequantizedNode(root, 'Roof_BeaconMast'),
       beaconBulbGeo: this.extractDequantizedNode(root, 'Roof_BeaconBulb'),
+    };
+  }
+
+  private extractStreetLifeGeometries(root: THREE.Object3D): StreetLifePropGeometries {
+    root.updateMatrixWorld(true);
+    return {
+      busShelterGeo: this.extractDequantizedNode(root, 'Street_BusShelter'),
+      busShelterGlowGeo: this.extractDequantizedNode(root, 'Street_BusShelterGlow'),
+      hotpotTableGeo: this.extractDequantizedNode(root, 'Street_HotpotTable'),
+      hotpotGlowGeo: this.extractDequantizedNode(root, 'Street_HotpotGlow'),
+      kioskGeo: this.extractDequantizedNode(root, 'Street_Kiosk'),
+      kioskGlowGeo: this.extractDequantizedNode(root, 'Street_KioskGlow'),
+      trashBinGeo: this.extractDequantizedNode(root, 'Street_TrashBin'),
+      bollardGeo: this.extractDequantizedNode(root, 'Street_Bollard'),
     };
   }
 }

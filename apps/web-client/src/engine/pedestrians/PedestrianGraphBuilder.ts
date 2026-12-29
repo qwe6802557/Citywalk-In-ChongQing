@@ -12,6 +12,7 @@ import {
   type CopingSegment,
 } from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
+import type { StreetPropObstacle } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
 
 /** 路边视觉地面精确采样回调（基于 Vis_Terrain_Yuzhong BVH 射线） */
 export type VisualGroundSampler = (
@@ -32,11 +33,12 @@ export interface PedestrianPath {
   nextPaths: number[];
 }
 
-/** 从堡坎、街景家具与红绿灯系统汇聚的全城静态行人障碍真源 */
+/** 从堡坎、街景家具、街头烟火道具与红绿灯系统汇聚的全城静态行人障碍真源 */
 export interface PedestrianStaticObstacles {
   copingSegments: readonly CopingSegment[];
   furnitureLayout: StreetFurnitureLayout | null;
   signalPoles: readonly SignalPolePlacement[];
+  streetPropObstacles?: readonly StreetPropObstacle[];
 }
 
 interface IndexedBuildingBox {
@@ -194,6 +196,11 @@ export class PedestrianObstacleGuard {
       }
       for (const pole of obstacles.signalPoles) {
         this.addPointObstacle(pole.x, pole.y, pole.z, 0.58);
+      }
+      if (obstacles.streetPropObstacles) {
+        for (const prop of obstacles.streetPropObstacles) {
+          this.addPointObstacle(prop.x, prop.y, prop.z, prop.radius);
+        }
       }
     }
   }
