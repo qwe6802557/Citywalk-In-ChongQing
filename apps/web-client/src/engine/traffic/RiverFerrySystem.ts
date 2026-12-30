@@ -64,6 +64,7 @@ export class RiverFerrySystem {
   private readonly rideFwd = new THREE.Vector3();
   private waterY = -3.0;
   private elapsedSeconds = 0;
+  private isDusk = true;
 
   private static readonly ROUTES: readonly FerryRouteSpec[] = [
     {
@@ -156,20 +157,21 @@ export class RiverFerrySystem {
       const hullPivot = new THREE.Group();
       const hullClone = this.cloneHullWithTrackedMaterials(hullTpl);
       hullPivot.add(hullClone);
+      this.mountSternDeckDetails(hullPivot);
       group.add(hullPivot);
 
-      // 船尾 40m 实时流动开尔文 V 形白浪尾迹带（rotateX(-PI/2) 后 uv.y=0 贴船尾 +Z -> uv.y=1 向 -Z 拖尾扩散）
-      const wakeGeo = new THREE.PlaneGeometry(17.5, 40.0, 1, 1);
+      // 船尾 34m 实时流动开尔文 V 形白浪尾迹带（紧凑收尾确保左下雷达边沿完全清爽）
+      const wakeGeo = new THREE.PlaneGeometry(16.5, 34.0, 1, 1);
       wakeGeo.rotateX(-Math.PI * 0.5);
-      wakeGeo.translate(0, 0.22, -29.0);
+      wakeGeo.translate(0, 0.24, -25.5);
       const wakeMesh = new THREE.Mesh(wakeGeo, this.wakeMaterial);
       wakeMesh.renderOrder = 3;
       group.add(wakeMesh);
 
       // 船首破浪双翼白沫弧浪（uv.y=0 在尖艏最前端 -> uv.y=1 沿船舷两侧后掠排开）
-      const bowGeo = new THREE.PlaneGeometry(10.8, 9.6, 1, 1);
+      const bowGeo = new THREE.PlaneGeometry(11.4, 10.2, 1, 1);
       bowGeo.rotateX(-Math.PI * 0.5);
-      bowGeo.translate(0, 0.22, 11.2);
+      bowGeo.translate(0, 0.24, 11.4);
       const bowWaveMesh = new THREE.Mesh(bowGeo, this.bowWaveMaterial);
       bowWaveMesh.renderOrder = 3;
       group.add(bowWaveMesh);
@@ -217,21 +219,28 @@ export class RiverFerrySystem {
 
   public applyLightingPreset(preset: LightingPreset): void {
     const isDusk = preset === 'dusk';
+    this.isDusk = isDusk;
     for (const m of this.warmGlowMats) {
       const isLantern = m.name.includes('Lantern');
-      m.emissiveIntensity = isDusk ? (isLantern ? 2.2 : 1.65) : isLantern ? 0.25 : 0.12;
-      if (!isLantern) {
-        m.color.set(isDusk ? '#fce4a6' : '#334155');
+      if (isLantern) {
+        // 严控红灯笼线性自发光在 ACES 饱和区间内（<=1.1），避免过亮漂成奶白色
+        m.color.set(isDusk ? '#991b1b' : '#7f1d1d');
+        m.emissive.set('#ef4444');
+        m.emissiveIntensity = isDusk ? 1.08 : 0.2;
+      } else {
+        m.color.set(isDusk ? '#3b1d08' : '#263445');
+        m.emissive.set('#d97706');
+        m.emissiveIntensity = isDusk ? 0.38 : 0.08;
       }
     }
     for (const m of this.goldRibbonMats) {
       m.emissiveIntensity = isDusk ? 1.25 : 0.06;
     }
-    this.wakeOpacityUniform.value = isDusk ? 0.62 : 0.86;
-    this.wakeColorUniform.value.set(isDusk ? '#e6decb' : '#ffffff');
+    this.wakeOpacityUniform.value = isDusk ? 0.72 : 0.84;
+    this.wakeColorUniform.value.set(isDusk ? '#dceeff' : '#ffffff');
   }
 
-  /** 提供 [T] 键无缝切换的嘉陵江夜游观光渡轮侧后方伴飞视角（完整展示 26m 鎏金画舫与两岸天际线） */
+  /** 提供 [T] 键无缝切换的嘉陵江夜游观光渡轮侧后方伴飞视角（完整展示 26m 鎏金画舫、44m 开尔文尾迹与两岸天际线） */
   public getRideView(): TransitRideView | null {
     const f = this.ferries[0];
     if (!f) {
@@ -240,14 +249,16 @@ export class RiverFerrySystem {
     this.rideFwd.copy(f.forward);
     const sideX = -this.rideFwd.z;
     const sideZ = this.rideFwd.x;
-    this.ridePos.copy(f.position).addScaledVector(this.rideFwd, -24.5);
-    this.ridePos.x += sideX * 12.5;
-    this.ridePos.z += sideZ * 12.5;
-    this.ridePos.y = this.waterY + 11.8;
+    // 相机置于渡轮右后上方并向航向左侧内转，使船体与船尾白浪完整居于画面中右区域、彻底避开左下角雷达
+    this.ridePos.copy(f.position).addScaledVector(this.rideFwd, -29.5);
+    this.ridePos.x += sideX * 14.5;
+    this.ridePos.z += sideZ * 14.5;
+    this.ridePos.y = this.waterY + 14.2;
 
+    const displayName = this.isDusk ? f.spec.name : f.spec.name.replace('夜游', '观光');
     return {
       lineId: f.spec.id,
-      lineName: f.spec.name,
+      lineName: displayName,
       statusText: '嘉陵江两江交汇巡航中',
       position: this.ridePos,
       forward: this.rideFwd,
@@ -314,6 +325,46 @@ export class RiverFerrySystem {
     f.bowWaveMesh.scale.set(0.96 + Math.sin(this.elapsedSeconds * 3.4 + f.phaseOffset) * 0.05, 1, 1);
   }
 
+  /** 为画舫船尾甲板补全暖木栏杆、救生圈与双侧船尾航灯，消除船尾光板黑盒感 */
+  private mountSternDeckDetails(hullPivot: THREE.Group): void {
+    const railMat = new THREE.MeshStandardMaterial({
+      color: '#7c4a26',
+      roughness: 0.52,
+      metalness: 0.18,
+    });
+    const sternLampMat = new THREE.MeshStandardMaterial({
+      color: '#fde68a',
+      emissive: '#f59e0b',
+      emissiveIntensity: 1.4,
+      roughness: 0.25,
+    });
+    this.warmGlowMats.push(sternLampMat);
+
+    const railW = 6.2;
+    const sternZ = -11.4;
+    const deckY = 1.95;
+
+    const topBar = new THREE.Mesh(new THREE.BoxGeometry(railW, 0.12, 0.12), railMat);
+    topBar.position.set(0, deckY + 0.92, sternZ);
+    const midBar = new THREE.Mesh(new THREE.BoxGeometry(railW, 0.08, 0.08), railMat);
+    midBar.position.set(0, deckY + 0.48, sternZ);
+    hullPivot.add(topBar, midBar);
+
+    const postGeo = new THREE.BoxGeometry(0.11, 0.92, 0.11);
+    for (const px of [-3.0, -1.5, 0, 1.5, 3.0]) {
+      const post = new THREE.Mesh(postGeo, railMat);
+      post.position.set(px, deckY + 0.46, sternZ);
+      hullPivot.add(post);
+    }
+
+    const lampGeo = new THREE.SphereGeometry(0.16, 10, 8);
+    for (const lx of [-2.85, 2.85]) {
+      const lamp = new THREE.Mesh(lampGeo, sternLampMat);
+      lamp.position.set(lx, deckY + 1.08, sternZ);
+      hullPivot.add(lamp);
+    }
+  }
+
   private cloneHullWithTrackedMaterials(template: THREE.Object3D): THREE.Object3D {
     const clone = template.clone(true);
     clone.traverse((node) => {
@@ -361,21 +412,25 @@ export class RiverFerrySystem {
           .mul(0.35),
       );
 
-    // 两侧锐利开尔文 V 翼波峰 + 中轴螺旋桨搅动白沫
-    const armBand = exp(abs(lat.sub(coneHalfW)).div(float(0.030).add(tailDist.mul(0.035))).negate());
-    const coreWidth = float(0.085).add(tailDist.mul(0.17));
-    const coreWash = exp(lat.div(coreWidth).mul(lat.div(coreWidth)).negate()).mul(0.76);
-    const chevronRipple = armBand.mul(float(0.62).add(turbulence.mul(0.38)));
-    const centerFoam = coreWash.mul(float(0.48).add(turbulence.mul(0.52)));
+    // 两侧锐利开尔文 V 翼波峰 + 多频泡沫波纹打散（呈现真实翻涌白沫而非平滑实心白带）
+    const armBand = exp(abs(lat.sub(coneHalfW)).div(float(0.036).add(tailDist.mul(0.042))).negate());
+    const coreWidth = float(0.095).add(tailDist.mul(0.17));
+    const coreWash = exp(lat.div(coreWidth).mul(lat.div(coreWidth)).negate()).mul(0.68);
+    const fineFroth = sin(tailDist.mul(78.0).sub(this.wakeTimeUniform.mul(12.0)).add(uvCoord.x.mul(44.0)))
+      .mul(0.5)
+      .add(0.5);
+    const foamBreakup = turbulence.mul(0.62).add(fineFroth.mul(0.38));
+    const chevronRipple = armBand.mul(float(0.36).add(foamBreakup.mul(0.64)));
+    const centerFoam = coreWash.mul(float(0.24).add(foamBreakup.mul(0.76)));
 
     const sternSoft = smoothstep(0.0, 0.04, tailDist);
-    const tailFade = float(1.0).sub(smoothstep(0.32, 1.0, tailDist));
+    const tailFade = float(1.0).sub(smoothstep(0.26, 0.98, tailDist));
     const sideMask = float(1.0).sub(smoothstep(0.45, 0.50, lat));
 
     const alpha = clamp(
       chevronRipple.add(centerFoam).mul(sternSoft).mul(tailFade).mul(sideMask).mul(this.wakeOpacityUniform),
       0.0,
-      0.92,
+      0.82,
     );
 
     const mat = new MeshBasicNodeMaterial({
@@ -384,7 +439,7 @@ export class RiverFerrySystem {
       side: THREE.DoubleSide,
     });
     mat.name = 'Mat_Ferry_KelvinWake_TSL';
-    mat.colorNode = mix(vec3(0.82, 0.92, 0.98), this.wakeColorUniform, clamp(chevronRipple.add(0.35), 0, 1));
+    mat.colorNode = mix(vec3(0.62, 0.78, 0.92), this.wakeColorUniform, clamp(chevronRipple.add(0.32), 0, 1));
     mat.opacityNode = alpha;
     return mat;
   }

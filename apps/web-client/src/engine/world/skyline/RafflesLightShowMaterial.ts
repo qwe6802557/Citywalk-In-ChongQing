@@ -7,6 +7,7 @@ import {
   float,
   floor,
   fract,
+  length,
   mix,
   normalMap,
   normalWorld,
@@ -66,13 +67,13 @@ export function createRafflesLightShow(
   const heightNorm = clamp(positionWorld.y.sub(58.0).div(315.0), 0.0, 1.0);
   const spanNorm = clamp(spanAxis.add(195.0).div(400.0), 0.0, 1.0);
 
-  // 36 秒 4 幕平滑轮播，单幕以锐利包络主导，杜绝互补色混合成灰白
-  const phase = fract(uTime.div(36.0)).mul(4.0);
-  const w0 = smoothstep(0.0, 0.14, phase).mul(float(1.0).sub(smoothstep(0.86, 1.0, phase)));
-  const w1 = smoothstep(1.0, 1.14, phase).mul(float(1.0).sub(smoothstep(1.86, 2.0, phase)));
-  const w2 = smoothstep(2.0, 2.14, phase).mul(float(1.0).sub(smoothstep(2.86, 3.0, phase)));
-  const w3 = smoothstep(3.0, 3.14, phase).mul(float(1.0).sub(smoothstep(3.86, 4.0, phase)));
-  const wrapEdge = float(1.0).sub(smoothstep(0.0, 0.14, phase)).add(smoothstep(3.86, 4.0, phase));
+  // 跨 8 塔空间相位偏移的 36 秒 4 幕平滑流动联播（拉宽幕间渐变避免生硬色块切边）
+  const phase = fract(uTime.div(36.0).add(spanNorm.mul(0.42))).mul(4.0);
+  const w0 = smoothstep(0.0, 0.36, phase).mul(float(1.0).sub(smoothstep(0.64, 1.0, phase)));
+  const w1 = smoothstep(1.0, 1.36, phase).mul(float(1.0).sub(smoothstep(1.64, 2.0, phase)));
+  const w2 = smoothstep(2.0, 2.36, phase).mul(float(1.0).sub(smoothstep(2.64, 3.0, phase)));
+  const w3 = smoothstep(3.0, 3.36, phase).mul(float(1.0).sub(smoothstep(3.64, 4.0, phase)));
+  const wrapEdge = float(1.0).sub(smoothstep(0.0, 0.36, phase)).add(smoothstep(3.64, 4.0, phase));
   const mCyber = clamp(w0.add(wrapEdge), 0.0, 1.0);
   const mGold = w1;
   const mEmerald = w2;
@@ -87,25 +88,32 @@ export function createRafflesLightShow(
   const isVertical = float(1.0).sub(smoothstep(0.55, 0.78, abs(normalWorld.y)));
   const towerZone = smoothstep(54.0, 72.0, positionWorld.y);
 
-  // 建筑级精细 LED 媒体灯栅：清晰 3.6m 楼层结构暗缝 + 密集竖向 LED 像素灯条（精准值域 [0, 0.5] 裁切）
-  const floorSlot = float(1.0).sub(smoothstep(0.16, 0.34, abs(fract(positionWorld.y.mul(0.28)).sub(0.5))));
-  const ledFin = float(1.0).sub(
+  // 建筑级精细 LED 媒体灯栅：随相机视距平滑抗锯齿淡化高频细栅，彻底根除中远景曲面塔楼摩尔纹闪影
+  const rfcViewDist = length(cameraPosition.sub(positionWorld));
+  const floorAa = float(1.0).sub(smoothstep(220.0, 720.0, rfcViewDist));
+  const finAa = float(1.0).sub(smoothstep(160.0, 480.0, rfcViewDist));
+  const rawFloorSlot = float(1.0).sub(
+    smoothstep(0.16, 0.34, abs(fract(positionWorld.y.mul(0.28)).sub(0.5))),
+  );
+  const rawLedFin = float(1.0).sub(
     smoothstep(0.12, 0.32, abs(fract(spanAxis.mul(0.74).add(relZ.mul(0.28))).sub(0.5))),
   );
+  const floorSlot = mix(float(0.64), rawFloorSlot, floorAa);
+  const ledFin = mix(float(0.68), rawLedFin, finAa);
   const ledGrid = floorSlot.mul(ledFin.mul(0.74).add(0.26));
 
-  // 跨 8 塔起伏流动的波浪丝带包络（刻意留出深黑暗部，突出电影级高反差层次）
-  const ribbonCurveA = sin(spanNorm.mul(7.2).sub(uTime.mul(1.35))).mul(0.24)
-    .add(cos(spanNorm.mul(3.6).add(uTime.mul(0.65))).mul(0.14))
+  // 跨 8 塔柔和流畅的宽波浪丝带包络，消除生硬横带切边并呈现流动建筑媒体质感
+  const ribbonCurveA = sin(spanNorm.mul(6.4).sub(uTime.mul(1.25))).mul(0.24)
+    .add(cos(spanNorm.mul(3.2).add(uTime.mul(0.60))).mul(0.14))
     .add(0.48);
-  const ribbonBandA = pow(clamp(float(1.0).sub(abs(heightNorm.sub(ribbonCurveA)).mul(3.6)), 0.0, 1.0), 1.9);
+  const ribbonBandA = pow(clamp(float(1.0).sub(abs(heightNorm.sub(ribbonCurveA)).mul(3.0)), 0.0, 1.0), 1.45);
 
-  const ribbonCurveB = sin(spanNorm.mul(9.5).add(uTime.mul(1.15))).mul(0.22).add(0.56);
-  const ribbonBandB = pow(clamp(float(1.0).sub(abs(heightNorm.sub(ribbonCurveB)).mul(4.5)), 0.0, 1.0), 2.2);
+  const ribbonCurveB = sin(spanNorm.mul(8.2).add(uTime.mul(1.05))).mul(0.22).add(0.56);
+  const ribbonBandB = pow(clamp(float(1.0).sub(abs(heightNorm.sub(ribbonCurveB)).mul(3.6)), 0.0, 1.0), 1.6);
 
   const ascendScan = pow(
-    clamp(float(1.0).sub(abs(heightNorm.sub(fract(uTime.mul(0.18)))).mul(9.5)), 0.0, 1.0),
-    2.4,
+    clamp(float(1.0).sub(abs(heightNorm.sub(fract(uTime.mul(0.18)))).mul(11.0)), 0.0, 1.0),
+    2.6,
   );
   const starHash = fract(
     sin(floor(spanAxis.mul(0.48)).mul(127.1).add(floor(positionWorld.y.mul(0.28)).mul(311.7)))
@@ -113,33 +121,33 @@ export function createRafflesLightShow(
   );
   const sparkle = smoothstep(0.78, 0.97, sin(uTime.mul(3.2).add(starHash.mul(31.0))).mul(0.5).add(0.5));
 
-  // 幕一：赛博两江波浪（深蓝黑底 + 电光青巨浪 + 霓虹洋红/电紫丝带）
-  const colCyber = vec3(0.02, 0.09, 0.24)
-    .add(vec3(0.0, 0.82, 1.0).mul(ribbonBandA).mul(1.22))
-    .add(vec3(0.96, 0.14, 0.68).mul(ribbonBandB).mul(1.18))
-    .add(vec3(0.58, 0.20, 1.0).mul(ascendScan).mul(0.95));
+  // 幕一：赛博两江波浪（深海蓝底 + 饱和电光青巨浪 + 艳洋红/电紫丝带）
+  const colCyber = vec3(0.014, 0.055, 0.16)
+    .add(vec3(0.0, 0.72, 1.0).mul(ribbonBandA).mul(1.18))
+    .add(vec3(0.98, 0.08, 0.62).mul(ribbonBandB).mul(1.22))
+    .add(vec3(0.54, 0.14, 1.0).mul(ascendScan).mul(0.85));
 
-  // 幕二：鎏金巴渝星河（深琥珀黑底 + 炽金波浪 + 璀璨金星粒子）
-  const colGold = vec3(0.14, 0.05, 0.02)
-    .add(vec3(1.0, 0.56, 0.06).mul(ribbonBandA).mul(1.24))
-    .add(vec3(1.0, 0.84, 0.28).mul(ribbonBandB).mul(1.15))
-    .add(vec3(1.0, 0.94, 0.72).mul(sparkle).mul(0.92));
+  // 幕二：鎏金巴渝星河（深靛海玻璃暗底 + 炽琥珀金浪 + 朱红洋红副波 + 电青星辰，杜绝单色奶白泛白）
+  const colGold = vec3(0.02, 0.032, 0.095)
+    .add(vec3(1.0, 0.42, 0.02).mul(ribbonBandA).mul(1.22))
+    .add(vec3(0.96, 0.14, 0.38).mul(ribbonBandB).mul(1.16))
+    .add(vec3(0.06, 0.88, 1.0).mul(sparkle).mul(0.88));
 
-  // 幕三：极光翡翠矩阵（深海黑底 + 碧波翠青雨幕 + 冰青上升扫描激光）
+  // 幕三：极光翡翠矩阵（深海黑底 + 碧波翠青雨幕 + 深电蓝扫描激光）
   const rainFall = fract(
     heightNorm.mul(3.6).add(uTime.mul(0.46)).add(fract(sin(floor(spanAxis.mul(0.32)).mul(91.7)).mul(4375.5))),
   );
-  const rainHead = pow(float(1.0).sub(rainFall), 4.2);
-  const colEmerald = vec3(0.01, 0.10, 0.16)
-    .add(vec3(0.04, 0.96, 0.68).mul(rainHead).mul(1.26))
-    .add(vec3(0.08, 0.72, 1.0).mul(ribbonBandA).mul(0.82))
-    .add(vec3(0.54, 0.98, 1.0).mul(ascendScan).mul(1.15));
+  const rainHead = pow(float(1.0).sub(rainFall), 4.4);
+  const colEmerald = vec3(0.008, 0.07, 0.12)
+    .add(vec3(0.02, 0.92, 0.56).mul(rainHead).mul(1.22))
+    .add(vec3(0.04, 0.52, 1.0).mul(ribbonBandA).mul(0.92))
+    .add(vec3(0.18, 0.88, 1.0).mul(ascendScan).mul(0.95));
 
   // 幕四：盛世山城红金华彩（深酒红底 + 重庆朱红绸带 + 鎏金高光波峰）
-  const colCrimson = vec3(0.16, 0.02, 0.04)
-    .add(vec3(0.96, 0.12, 0.22).mul(ribbonBandA).mul(1.25))
-    .add(vec3(1.0, 0.74, 0.18).mul(ribbonBandB).mul(1.20))
-    .add(vec3(1.0, 0.90, 0.50).mul(ascendScan).mul(0.88));
+  const colCrimson = vec3(0.12, 0.014, 0.025)
+    .add(vec3(0.98, 0.08, 0.18).mul(ribbonBandA).mul(1.24))
+    .add(vec3(1.0, 0.64, 0.10).mul(ribbonBandB).mul(1.16))
+    .add(vec3(1.0, 0.82, 0.34).mul(ascendScan).mul(0.80));
 
   const mSum = mCyber.add(mGold).add(mEmerald).add(mCrimson).add(0.0001);
   const rawShowColor = colCyber
@@ -149,14 +157,14 @@ export function createRafflesLightShow(
     .add(colCrimson.mul(mCrimson))
     .div(mSum);
   // 软色调压缩防止多波峰叠加泛白，保留深海蓝玻璃暗部与饱和霓虹层次
-  const showColor = rawShowColor.div(rawShowColor.add(vec3(0.58, 0.58, 0.58))).mul(1.42);
+  const showColor = rawShowColor.div(rawShowColor.add(vec3(0.75, 0.75, 0.75))).mul(1.18);
 
-  // 高对比度单幕主色（供水晶连廊与拱肋边缘同步呼应）
-  const accentColor = vec3(0.04, 0.86, 1.0)
+  // 高对比度单幕主色（全四幕保持高饱和纯色相，避免浅黄与青色混合泛奶白）
+  const accentColor = vec3(0.04, 0.84, 1.0)
     .mul(mCyber)
-    .add(vec3(1.0, 0.76, 0.24).mul(mGold))
-    .add(vec3(0.08, 0.96, 0.72).mul(mEmerald))
-    .add(vec3(1.0, 0.30, 0.26).mul(mCrimson))
+    .add(vec3(1.0, 0.34, 0.04).mul(mGold))
+    .add(vec3(0.04, 0.92, 0.62).mul(mEmerald))
+    .add(vec3(0.98, 0.14, 0.44).mul(mCrimson))
     .div(mSum);
 
   const viewDir = normalize(cameraPosition.sub(positionWorld));
@@ -170,8 +178,8 @@ export function createRafflesLightShow(
     .mul(ledGrid.mul(0.90).add(0.10))
     .mul(towerZone.mul(0.90).add(0.10))
     .mul(isVertical)
-    .mul(1.08)
-    .add(accentColor.mul(rimGlow).mul(towerZone).mul(isVertical).mul(0.28))
+    .mul(0.96)
+    .add(accentColor.mul(rimGlow).mul(towerZone).mul(isVertical).mul(0.26))
     .add(officeEmit)
     .mul(uDusk);
 
@@ -200,56 +208,65 @@ export function createRafflesLightShow(
   const streamCross = pow(sin(spanNorm.mul(22.0).add(uTime.mul(2.4))).mul(0.5).add(0.5), 4.0);
   const tipAccent = smoothstep(0.70, 0.98, crystalDist);
 
-  const crystalEmissive = mix(vec3(0.12, 0.78, 1.0), accentColor, 0.74)
-    .mul(float(0.28).add(streamOut.mul(1.05)).add(streamCross.mul(0.55)).add(tipAccent.mul(0.52)))
+  const crystalEmissive = mix(vec3(0.04, 0.76, 1.0), accentColor, 0.34)
+    .mul(float(0.24).add(streamOut.mul(0.76)).add(streamCross.mul(0.38)))
+    .add(mix(vec3(0.76, 0.94, 1.0), accentColor, 0.3).mul(tipAccent).mul(0.46))
     .mul(uDusk);
 
   const crystalMaterial = new MeshStandardNodeMaterial({
     color: '#ffffff',
-    roughness: 0.10,
-    metalness: 0.28,
-    transparent: true,
-    opacity: 0.72,
-    depthWrite: false,
-    envMapIntensity: 1.25,
+    roughness: 0.12,
+    metalness: 0.58,
+    transparent: false,
+    depthWrite: true,
+    side: THREE.DoubleSide,
+    envMapIntensity: 1.45,
   });
   crystalMaterial.name = 'Mat_RFC_CrystalSkyGlass_TSL';
-  crystalMaterial.colorNode = mix(vec3(0.44, 0.76, 0.92), vec3(0.06, 0.18, 0.34), uDusk);
+  // 水晶连廊采用实体建筑反光幕墙玻璃（杜绝日间透底镂空线框感），并叠加密集幕墙法线保持与八塔一致的高端建筑质感
+  const crystalDayCol = mix(vec3(0.28, 0.54, 0.76), curtainAlbedo.mul(vec3(0.62, 0.84, 1.0)), 0.45);
+  const crystalDuskCol = vec3(0.05, 0.16, 0.32).add(curtainAlbedo.mul(vec3(0.03, 0.06, 0.10)));
+  crystalMaterial.colorNode = mix(crystalDayCol, crystalDuskCol, uDusk);
+  crystalMaterial.normalNode = normalMap(curtainNorm, vec2(0.35, 0.35));
   crystalMaterial.emissiveNode = crystalEmissive;
 
-  // 水晶连廊内部空中花园暖金甲板 & 8 塔避难层环带
+  // 水晶连廊内部空中花园甲板 & 8 塔避难层百叶格栅环带（加入竖向建筑百叶与克制融色，彻底消除生硬纯青/纯橙平涂横带）
   const gardenWave = sin(spanNorm.mul(10.0).sub(uTime.mul(1.9))).mul(0.5).add(0.5);
+  const gardenLouver = ledFin.mul(0.65).add(0.18);
   const skyGardenMaterial = new MeshStandardNodeMaterial({
     color: '#ffffff',
-    roughness: 0.28,
-    metalness: 0.14,
+    roughness: 0.38,
+    metalness: 0.35,
   });
   skyGardenMaterial.name = 'Mat_RFC_SkyGardenGlow_TSL';
-  skyGardenMaterial.colorNode = mix(vec3(0.48, 0.54, 0.62), vec3(0.95, 0.72, 0.36), uDusk);
-  skyGardenMaterial.emissiveNode = mix(vec3(1.0, 0.68, 0.24), accentColor, 0.22)
-    .mul(float(0.88).add(gardenWave.mul(0.46)))
-    .mul(mix(float(0.05), float(1.0), uDusk));
+  skyGardenMaterial.colorNode = mix(vec3(0.36, 0.44, 0.54), vec3(0.04, 0.08, 0.15), uDusk);
+  skyGardenMaterial.emissiveNode = mix(showColor, accentColor, 0.25)
+    .mul(gardenLouver)
+    .mul(float(0.14).add(gardenWave.mul(0.14)))
+    .mul(mix(float(0.02), float(1.0), uDusk));
 
-  // 来福士白钢外骨骼与裙楼（夜间水晶连廊 45 道拱肋流光 + 裙楼 1F–5F 暖金商业中庭带亮化，告别底部黑块）
+  // 来福士白钢外骨骼与裙楼（夜间水晶连廊拱肋克制流光 + 裙楼暖琥珀商业带，杜绝浅奶白大面积过曝）
   const exoCrystalZone = smoothstep(266.0, 276.0, positionWorld.y).mul(
     float(1.0).sub(smoothstep(298.0, 308.0, positionWorld.y)),
   );
   const podiumBandZone = smoothstep(14.0, 22.0, positionWorld.y).mul(
     float(1.0).sub(smoothstep(52.0, 58.0, positionWorld.y)),
   );
-  const podiumAtriumSlot = float(1.0)
-    .sub(smoothstep(0.16, 0.34, abs(fract(positionWorld.y.mul(0.20)).sub(0.5))))
-    .mul(float(1.0).sub(smoothstep(0.32, 0.45, abs(fract(spanAxis.mul(0.12)).sub(0.5)))));
+  const podiumAa = float(1.0).sub(smoothstep(150.0, 440.0, rfcViewDist));
+  const rawPodiumSlot = float(1.0)
+    .sub(smoothstep(0.18, 0.36, abs(fract(positionWorld.y.mul(0.24)).sub(0.5))))
+    .mul(float(1.0).sub(smoothstep(0.24, 0.40, abs(fract(spanAxis.mul(0.32)).sub(0.5)))));
+  const podiumAtriumSlot = mix(float(0.42), rawPodiumSlot, podiumAa);
   const podiumRim = pow(
     clamp(float(1.0).sub(abs(positionWorld.y.sub(58.0)).div(3.8)), 0.0, 1.0),
     2.0,
   );
   const exoWave = pow(sin(spanNorm.mul(14.0).sub(uTime.mul(2.4))).mul(0.5).add(0.5), 3.0);
   const exoEmissive = accentColor
-    .mul(exoCrystalZone.mul(float(0.42).add(exoWave.mul(0.78))))
-    .add(vec3(1.0, 0.72, 0.30).mul(podiumRim).mul(0.84))
-    .add(vec3(1.0, 0.68, 0.28).mul(podiumBandZone).mul(podiumAtriumSlot).mul(isVertical).mul(0.68))
-    .add(accentColor.mul(towerZone).mul(0.10))
+    .mul(exoCrystalZone.mul(float(0.34).add(exoWave.mul(0.58))))
+    .add(vec3(0.96, 0.52, 0.12).mul(podiumRim).mul(0.42))
+    .add(vec3(0.96, 0.52, 0.14).mul(podiumBandZone).mul(podiumAtriumSlot).mul(isVertical).mul(0.20))
+    .add(accentColor.mul(towerZone).mul(0.08))
     .mul(uDusk);
 
   const exoskeletonMaterial = new MeshStandardNodeMaterial({
@@ -272,7 +289,7 @@ export function createRafflesLightShow(
     const isDusk = preset === 'dusk';
     uDusk.value = isDusk ? 1 : 0;
     sailMaterial.envMapIntensity = isDusk ? 0.58 : 1.62;
-    crystalMaterial.envMapIntensity = isDusk ? 1.25 : 1.80;
+    crystalMaterial.envMapIntensity = isDusk ? 1.35 : 1.95;
     exoskeletonMaterial.envMapIntensity = isDusk ? 0.52 : 1.15;
   };
 

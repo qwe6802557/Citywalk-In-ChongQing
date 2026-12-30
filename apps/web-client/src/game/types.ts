@@ -46,6 +46,8 @@ export interface HudSnapshot {
   posZ: number;
   /** 当前水平移动或行驶速率（km/h） */
   speedKmh: number;
+  /** 载具沿车头方向的带符号纵速（m/s，用于驾驶挡位 D/N/R 展示） */
+  vehicleForwardSpeedMs: number;
   /** 玩家与可驾驶载具的距离是否处于可交互半径内 */
   canToggleVehicle: boolean;
   /** 鼠标指针是否已锁定于三维视口 */
@@ -62,6 +64,8 @@ export interface HudSnapshot {
   radarNav: RadarNavSummary;
   /** 当前轨道交通乘车观景状态文案（未乘车时为空字符串） */
   transitRideLabel: string;
+  /** 当前观光乘行载具大类（用于区分轨道、空中索道与江面夜游角标） */
+  transitKind: 'rail' | 'cableway' | 'ferry' | '';
   /** 第三人称主角当前骨骼动画状态 */
   characterAnimState: CharacterAnimState;
   /** 主角座驾远光聚光大灯是否开启 */
@@ -80,6 +84,8 @@ export interface HudSnapshot {
   vehicleId: DrivableVehicleId;
   /** 当前激活可驾驶载具完整中文名称 */
   vehicleName: string;
+  /** 车库切车提示气泡递增序列号 */
+  vehicleSwitchToastSeq: number;
   /** 当前载具仪表驱动/类型角标 */
   vehicleDrivetrainLabel: string;
   /** 当前载具结构完整度（0..100） */

@@ -278,7 +278,8 @@ export class RoadRetainingWallBuilder {
           const dropA = a[1] - Math.min(sampleTerrainY(a[0], a[2]), sampleTerrainY(toeEdge[i][0], toeEdge[i][2]));
           const dropB = b[1] - Math.min(sampleTerrainY(b[0], b[2]), sampleTerrainY(toeEdge[i + 1][0], toeEdge[i + 1][2]));
           const maxDrop = Math.max(dropA, dropB);
-          if (maxDrop < 0.35) {
+          // 仅在真正山体高差（>= 0.82m）处构建条石堡坎与防撞压顶，杜绝平地路口与三角导流岛冒出突兀截断水泥块
+          if (maxDrop < 0.82) {
             continue;
           }
           // 沿整段做 5 点顶缘 + 坡脚联合校验，严禁堡坎或压顶石侵入相邻交叉道路、下穿车道或建筑立面
@@ -397,11 +398,15 @@ export class RoadRetainingWallBuilder {
           const colBotB: [number, number, number] = [b[0], botHeights[i + 1], b[2]];
           this.pushQuad(barrierAcc, colTopA, colTopB, colBotB, colBotA, 0, 1, 0, 1, 1, outNx, 0, outNz);
 
-          // 顶缘微抬混凝土防撞路缘压顶石（+0.20m，视觉整齐且自然承托护栏立柱）
-          const cInA: [number, number, number] = [copingIn[i][0], a[1] + 0.2, copingIn[i][2]];
-          const cInB: [number, number, number] = [copingIn[i + 1][0], b[1] + 0.2, copingIn[i + 1][2]];
-          const cOutA: [number, number, number] = [copingOut[i][0], a[1] + 0.2, copingOut[i][2]];
-          const cOutB: [number, number, number] = [copingOut[i + 1][0], b[1] + 0.2, copingOut[i + 1][2]];
+          // 顶缘混凝土路缘压顶石在连续堡坎首尾段自然斜坡落平至路面，消除齐茬方头悬空感
+          const isStartCap = i === 0 || activeSeg[i - 1] === 0;
+          const isEndCap = i === segCount - 1 || activeSeg[i + 1] === 0;
+          const liftA = isStartCap ? 0.04 : 0.17;
+          const liftB = isEndCap ? 0.04 : 0.17;
+          const cInA: [number, number, number] = [copingIn[i][0], a[1] + liftA, copingIn[i][2]];
+          const cInB: [number, number, number] = [copingIn[i + 1][0], b[1] + liftB, copingIn[i + 1][2]];
+          const cOutA: [number, number, number] = [copingOut[i][0], a[1] + liftA, copingOut[i][2]];
+          const cOutB: [number, number, number] = [copingOut[i + 1][0], b[1] + liftB, copingOut[i + 1][2]];
           const cDropOutA: [number, number, number] = [copingOut[i][0], a[1] - 0.14, copingOut[i][2]];
           const cDropOutB: [number, number, number] = [copingOut[i + 1][0], b[1] - 0.14, copingOut[i + 1][2]];
           const cDropInA: [number, number, number] = [copingIn[i][0], a[1] - 0.04, copingIn[i][2]];
@@ -410,6 +415,12 @@ export class RoadRetainingWallBuilder {
           this.pushQuad(copingAcc, cInA, cInB, cOutB, cOutA, u0, u1, 0, 0.2, 0.2, 0, 1, 0);
           this.pushQuad(copingAcc, cOutA, cOutB, cDropOutB, cDropOutA, u0, u1, 0, 0.15, 0.15, outNx, 0, outNz);
           this.pushQuad(copingAcc, cDropInA, cDropInB, cInB, cInA, u0, u1, 0, 0.15, 0.15, -outNx, 0, -outNz);
+          if (isStartCap) {
+            this.pushQuad(copingAcc, cOutA, cInA, cDropInA, cDropOutA, 0, 0.2, 0, 0.15, 0.15, -outNz, 0, outNx);
+          }
+          if (isEndCap) {
+            this.pushQuad(copingAcc, cInB, cOutB, cDropOutB, cDropInB, 0, 0.2, 0, 0.15, 0.15, outNz, 0, -outNx);
+          }
           copingSegments.push({
             ax: (copingIn[i][0] + copingOut[i][0]) * 0.5,
             ay: a[1],

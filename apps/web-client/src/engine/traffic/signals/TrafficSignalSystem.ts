@@ -315,6 +315,10 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
     return this.intersections.length;
   }
 
+  public getIntersections(): readonly SignalIntersection[] {
+    return this.intersections;
+  }
+
   public getPolePlacements(): readonly SignalPolePlacement[] {
     return this.poles;
   }

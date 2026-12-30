@@ -28,6 +28,7 @@ export class YangtzeCablewaySystem {
   private terraceGlowMat: THREE.MeshStandardMaterial | null = null;
   private stationSignMat: THREE.MeshStandardMaterial | null = null;
   private stationSignTex: THREE.CanvasTexture | null = null;
+  private readonly terraceTextures: THREE.Texture[] = [];
 
   private readonly startAnchor = new THREE.Vector3(465, 58.1, 420);
   private readonly midAnchor = new THREE.Vector3(585, 52.15, 485);
@@ -78,6 +79,12 @@ export class YangtzeCablewaySystem {
     northStationWrapper.position.set(this.startAnchor.x, this.startAnchor.y - 7.1, this.startAnchor.z);
     northStationWrapper.rotation.y = this.lineYaw;
     const northStation = this.cloneWithTrackedMaterials(stationTpl);
+    northStation.traverse((node) => {
+      if (node instanceof THREE.Mesh) {
+        node.castShadow = true;
+        node.receiveShadow = true;
+      }
+    });
     northStationWrapper.add(northStation);
     this.mountStationSign(northStationWrapper);
     this.root.add(northStationWrapper);
@@ -98,13 +105,51 @@ export class YangtzeCablewaySystem {
     // 新华路北站观景露台（X 452, Z 396）临江侧安全护栏与暖金地脚灯带，保护游客视角并精致框定长江全景
     this.buildNorthViewingTerraceRailing();
 
-    // 北岸滨江门式钢混支塔与江心南岸深水支塔（鞍座顶高 34.15m 对齐索道锚高）
+    // 北岸滨江门式钢混支塔与江心南岸深水支塔（外包未缩放 Group 保护 Meshopt 量化平移，并补全塔顶鞍座横梁与水线潮湿护圈）
+    const saddleBeamMat = new THREE.MeshStandardMaterial({
+      color: '#2c3645',
+      roughness: 0.44,
+      metalness: 0.72,
+    });
+    const wetCollarMat = new THREE.MeshStandardMaterial({
+      color: '#262d36',
+      roughness: 0.42,
+      metalness: 0.08,
+    });
+    const foamMat = new THREE.MeshBasicMaterial({
+      color: '#dbeafe',
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+    });
+    const saddleGeo = new THREE.BoxGeometry(10.6, 0.72, 1.05);
+    const wetCollarGeo = new THREE.BoxGeometry(14.0, 2.6, 6.8);
+    const foamRingGeo = new THREE.RingGeometry(7.2, 8.8, 28);
+    foamRingGeo.rotateX(-Math.PI / 2);
+
     for (const anchor of [this.midAnchor, this.endAnchor]) {
+      const pylonWrapper = new THREE.Group();
+      pylonWrapper.position.set(anchor.x, anchor.y - 34.15, anchor.z);
+      pylonWrapper.rotation.y = this.lineYaw;
       const pylon = this.cloneWithTrackedMaterials(pylonTpl);
-      pylon.position.set(anchor.x, anchor.y - 34.15, anchor.z);
-      pylon.rotation.y = this.lineYaw;
-      this.root.add(pylon);
+      pylonWrapper.add(pylon);
+
+      const saddleBeam = new THREE.Mesh(saddleGeo, saddleBeamMat);
+      saddleBeam.position.set(0, 34.02, 0);
+      saddleBeam.castShadow = true;
+      pylonWrapper.add(saddleBeam);
+      this.root.add(pylonWrapper);
     }
+
+    // 南岸江心承台水线潮湿混凝土带与江流白沫圈，消除方墩直切水面的生硬感
+    const endWetCollar = new THREE.Mesh(wetCollarGeo, wetCollarMat);
+    endWetCollar.position.set(this.endAnchor.x, -2.1, this.endAnchor.z);
+    endWetCollar.rotation.y = this.lineYaw;
+    const endFoamRing = new THREE.Mesh(foamRingGeo, foamMat);
+    endFoamRing.position.set(this.endAnchor.x, -2.82, this.endAnchor.z);
+    endFoamRing.scale.set(1.05, 1, 0.65);
+    endFoamRing.rotation.y = this.lineYaw;
+    this.root.add(endWetCollar, endFoamRing);
 
     // 北岸滨江支塔落地混凝土承台（从塔脚 18.0m 深插至江岸基岩 0.5m，彻底消除 10.69m 悬空）
     const midCaissonGeo = new THREE.BoxGeometry(12.6, 18.0, 5.8);
@@ -144,19 +189,28 @@ export class YangtzeCablewaySystem {
       const mainCable = new THREE.Mesh(mainCableGeo, cableMat);
       this.root.add(mainCable);
 
-      // 略高于主承载索的牵引索细线
-      const tractionPts = pts.map((p) => new THREE.Vector3(p.x, p.y + 0.42, p.z));
+      // 紧贴主承载索上方的细牵引索，避免高挑穿切吊架桁架
+      const tractionPts = pts.map((p) => new THREE.Vector3(p.x, p.y + 0.24, p.z));
       const tractionGeo = new THREE.TubeGeometry(
         new THREE.CatmullRomCurve3(tractionPts),
         40,
-        0.05,
+        0.032,
         5,
         false,
       );
       this.root.add(new THREE.Mesh(tractionGeo, cableMat));
     }
 
-    // 两条索道上相向对开的 2 台红白全景轿厢
+    // 两条索道上相向对开的 2 台红白全景轿厢（补齐车顶抱索器滑轮小车与双钢结构吊臂，消除轿厢与钢索间浮空缝隙）
+    const hangerMat = new THREE.MeshStandardMaterial({
+      color: '#25303d',
+      roughness: 0.42,
+      metalness: 0.78,
+    });
+    const bogieGeo = new THREE.BoxGeometry(0.46, 0.36, 3.2);
+    const armGeo = new THREE.BoxGeometry(0.16, 2.2, 0.16);
+    const crossGeo = new THREE.BoxGeometry(0.22, 0.22, 2.5);
+
     const initialConfigs: Array<{ trackSign: 1 | -1; progress: number; direction: 1 | -1 }> = [
       { trackSign: 1, progress: 0.18, direction: 1 },
       { trackSign: -1, progress: 0.82, direction: -1 },
@@ -164,7 +218,24 @@ export class YangtzeCablewaySystem {
     for (const cfg of initialConfigs) {
       const carGroup = new THREE.Group();
       const cabinMesh = this.cloneWithTrackedMaterials(cabinTpl);
-      carGroup.add(cabinMesh);
+      cabinMesh.traverse((node) => {
+        if (node instanceof THREE.Mesh) {
+          node.castShadow = true;
+          node.receiveShadow = true;
+        }
+      });
+      const bogie = new THREE.Mesh(bogieGeo, hangerMat);
+      bogie.position.set(0, 0.12, 0);
+      bogie.castShadow = true;
+      const armFront = new THREE.Mesh(armGeo, hangerMat);
+      armFront.position.set(0, -0.98, 1.05);
+      armFront.castShadow = true;
+      const armRear = new THREE.Mesh(armGeo, hangerMat);
+      armRear.position.set(0, -0.98, -1.05);
+      armRear.castShadow = true;
+      const crossBar = new THREE.Mesh(crossGeo, hangerMat);
+      crossBar.position.set(0, -1.92, 0);
+      carGroup.add(cabinMesh, bogie, armFront, armRear, crossBar);
       this.root.add(carGroup);
 
       const state: CableCarState = {
@@ -198,7 +269,7 @@ export class YangtzeCablewaySystem {
         continue;
       }
 
-      const minT = 0.035;
+      const minT = 0.052;
       const maxT = 0.965;
       const distToEnd = car.direction === 1 ? maxT - car.progress : car.progress - minT;
       const brakeZone = 0.11;
@@ -234,8 +305,10 @@ export class YangtzeCablewaySystem {
   public applyLightingPreset(preset: LightingPreset): void {
     const isDusk = preset === 'dusk';
     for (const mat of this.warmGlowMats) {
-      mat.emissiveIntensity = isDusk ? 1.35 : 0.08;
-      mat.color.set(isDusk ? '#f5c774' : '#2a3442');
+      // 线性空间克制内舱暖光强度，让外层深色高反光玻璃呈现出天空与江面镜像而非实心奶黄板
+      mat.emissive.set('#d97706');
+      mat.emissiveIntensity = isDusk ? 0.22 : 0.04;
+      mat.color.set(isDusk ? '#4a2a0e' : '#16202e');
     }
     for (const mat of this.beaconMats) {
       mat.emissiveIntensity = isDusk ? 3.2 : 0.7;
@@ -310,6 +383,10 @@ export class YangtzeCablewaySystem {
     this.stationSignTex = null;
     this.stationSignMat = null;
     this.terraceGlowMat = null;
+    for (const tex of this.terraceTextures) {
+      tex.dispose();
+    }
+    this.terraceTextures.length = 0;
     this.root.traverse((node) => {
       if (node instanceof THREE.Mesh) {
         node.geometry.dispose();
@@ -363,14 +440,42 @@ export class YangtzeCablewaySystem {
     car.group.rotation.set(accelPitch, this.lineYaw, windSwayRoll, 'YXZ');
   }
 
-  /** 在新华路索道北站观景露台临崖边（X 452, Z 396 前方）修建深钢双横梁安全护栏与暖金地脚灯带 */
+  /** 在新华路索道北站观景露台临崖边修建实心悬挑观景平台、混凝土承重墩与紧贴台缘的安全护栏 */
   private buildNorthViewingTerraceRailing(): void {
     const railGroup = new THREE.Group();
     railGroup.name = 'Cableway_NorthTerrace_Railing';
-    // 沿露台临长江东南边缘横向布置 18m 连续安全护栏，距观景打卡点 (452, 56.6, 396) 约 6.8m
-    railGroup.position.set(457.8, 56.65, 399.8);
+    // 紧贴青石广场临江边缘落位并微向东北错开站房正立面，杜绝护栏横穿站房底层玻璃或凌空悬置
+    railGroup.position.set(457.2, 56.55, 398.6);
     railGroup.rotation.y = this.lineYaw;
 
+    const texLoader = new THREE.TextureLoader();
+    const loadTerraceTex = (url: string, isColor: boolean): THREE.Texture => {
+      const tex = texLoader.load(url);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(3.2, 1.4);
+      tex.anisotropy = 8;
+      if (isColor) {
+        tex.colorSpace = THREE.SRGBColorSpace;
+      }
+      this.terraceTextures.push(tex);
+      return tex;
+    };
+
+    const stoneMat = new THREE.MeshStandardMaterial({
+      color: '#cfd5dc',
+      map: loadTerraceTex('/textures/cq_terrain_plaza_albedo.jpg', true),
+      normalMap: loadTerraceTex('/textures/cq_terrain_plaza_normal.jpg', false),
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: loadTerraceTex('/textures/cq_terrain_plaza_roughness.jpg', false),
+      roughness: 0.78,
+      metalness: 0.05,
+    });
+    const pierMat = new THREE.MeshStandardMaterial({
+      color: '#636c78',
+      roughness: 0.88,
+      metalness: 0.05,
+    });
     const steelMat = new THREE.MeshStandardMaterial({
       color: '#2e3744',
       roughness: 0.42,
@@ -385,21 +490,158 @@ export class YangtzeCablewaySystem {
     });
     this.terraceGlowMat = glowMat;
 
-    const span = 18.0;
-    const topBar = new THREE.Mesh(new THREE.BoxGeometry(span, 0.08, 0.10), steelMat);
+    const span = 13.6;
+    const deckDepth = 5.6;
+    // 悬挑花岗岩观景露台板向内（-Z 朝向站前广场）衔接原生坡地，下挂混凝土围梁与三根落地支撑柱直插崖岩
+    const deckSlab = new THREE.Mesh(new THREE.BoxGeometry(span + 0.6, 0.48, deckDepth), stoneMat);
+    deckSlab.position.set(0, -0.22, -deckDepth * 0.5 + 0.25);
+    deckSlab.receiveShadow = true;
+    deckSlab.castShadow = true;
+    const edgeApron = new THREE.Mesh(new THREE.BoxGeometry(span + 0.6, 1.45, 0.42), pierMat);
+    edgeApron.position.set(0, -0.78, 0.04);
+    railGroup.add(deckSlab, edgeApron);
+
+    const pierGeo = new THREE.BoxGeometry(0.9, 10.5, 0.9);
+    for (const px of [-span * 0.42, 0, span * 0.42]) {
+      const pier = new THREE.Mesh(pierGeo, pierMat);
+      pier.position.set(px, -5.5, -0.35);
+      railGroup.add(pier);
+    }
+
+    const topBar = new THREE.Mesh(new THREE.BoxGeometry(span, 0.08, 0.1), steelMat);
     topBar.position.set(0, 1.06, 0);
+    topBar.castShadow = true;
     const midBar = new THREE.Mesh(new THREE.BoxGeometry(span, 0.06, 0.08), steelMat);
     midBar.position.set(0, 0.62, 0);
-    const curbStrip = new THREE.Mesh(new THREE.BoxGeometry(span, 0.14, 0.22), glowMat);
-    curbStrip.position.set(0, 0.09, 0);
+    midBar.castShadow = true;
+    const curbStrip = new THREE.Mesh(new THREE.BoxGeometry(span, 0.12, 0.2), glowMat);
+    curbStrip.position.set(0, 0.08, 0);
+    curbStrip.castShadow = true;
+    curbStrip.receiveShadow = true;
     railGroup.add(topBar, midBar, curbStrip);
 
-    const postGeo = new THREE.BoxGeometry(0.10, 1.12, 0.10);
-    for (let x = -span * 0.5; x <= span * 0.5 + 0.01; x += 2.25) {
+    const postGeo = new THREE.BoxGeometry(0.1, 1.12, 0.1);
+    for (let x = -span * 0.5; x <= span * 0.5 + 0.01; x += 2.26) {
       const post = new THREE.Mesh(postGeo, steelMat);
       post.position.set(x, 0.56, 0);
+      post.castShadow = true;
       railGroup.add(post);
     }
+
+    // 右侧 (-X) 回折安全栏杆向站房坡地自然收口，左侧 (+X) 畅通衔接延伸观景露台直至外侧封口护栏
+    const sideLen = deckDepth - 0.55;
+    const sideTopGeo = new THREE.BoxGeometry(0.1, 0.08, sideLen);
+    const sideMidGeo = new THREE.BoxGeometry(0.08, 0.06, sideLen);
+    const sideCurbGeo = new THREE.BoxGeometry(0.2, 0.12, sideLen);
+    for (const sx of [-span * 0.5]) {
+      const sTop = new THREE.Mesh(sideTopGeo, steelMat);
+      sTop.position.set(sx, 1.06, -sideLen * 0.5);
+      sTop.castShadow = true;
+      const sMid = new THREE.Mesh(sideMidGeo, steelMat);
+      sMid.position.set(sx, 0.62, -sideLen * 0.5);
+      sMid.castShadow = true;
+      const sCurb = new THREE.Mesh(sideCurbGeo, glowMat);
+      sCurb.position.set(sx, 0.08, -sideLen * 0.5);
+      sCurb.castShadow = true;
+      sCurb.receiveShadow = true;
+      railGroup.add(sTop, sMid, sCurb);
+      for (const sz of [-sideLen * 0.5, -sideLen]) {
+        const sPost = new THREE.Mesh(postGeo, steelMat);
+        sPost.position.set(sx, 0.56, sz);
+        sPost.castShadow = true;
+        railGroup.add(sPost);
+      }
+    }
+
+    // 沿露台右侧 (-X) 与左侧 (+X，索道站前宽幅广场临崖一侧) 完整延伸护栏、压顶石墩与深扎坡体的混凝土护崖裙墙
+    const addRimSegment = (
+      x0: number,
+      z0: number,
+      x1: number,
+      z1: number,
+      addCliffWall: boolean,
+    ): void => {
+      const segLen = Math.hypot(x1 - x0, z1 - z0);
+      if (segLen < 0.2) {
+        return;
+      }
+      const mx = (x0 + x1) * 0.5;
+      const mz = (z0 + z1) * 0.5;
+      const yaw = Math.atan2(x1 - x0, z1 - z0);
+
+      const tBar = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.08, segLen + 0.08), steelMat);
+      tBar.position.set(mx, 1.06, mz);
+      tBar.rotation.y = yaw;
+      tBar.castShadow = true;
+      const mBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, segLen + 0.08), steelMat);
+      mBar.position.set(mx, 0.62, mz);
+      mBar.rotation.y = yaw;
+      mBar.castShadow = true;
+      const cBar = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.14, segLen + 0.1), glowMat);
+      cBar.position.set(mx, 0.08, mz);
+      cBar.rotation.y = yaw;
+      cBar.castShadow = true;
+      cBar.receiveShadow = true;
+      railGroup.add(tBar, mBar, cBar);
+
+      if (addCliffWall) {
+        const wall = new THREE.Mesh(new THREE.BoxGeometry(0.46, 4.6, segLen + 0.14), pierMat);
+        wall.position.set(mx, -2.28, mz);
+        wall.rotation.y = yaw;
+        wall.castShadow = true;
+        wall.receiveShadow = true;
+        railGroup.add(wall);
+      }
+
+      const steps = Math.max(1, Math.round(segLen / 2.3));
+      for (let k = 1; k <= steps; k += 1) {
+        const frac = k / steps;
+        const p = new THREE.Mesh(postGeo, steelMat);
+        p.position.set(x0 + (x1 - x0) * frac, 0.56, z0 + (z1 - z0) * frac);
+        p.rotation.y = yaw;
+        p.castShadow = true;
+        railGroup.add(p);
+      }
+    };
+
+    // 屏幕左侧 (+X) 临崖直坠边：沿临江崖缘延展 19m 并顺沿台板深度 (-sideLen) 回折收口至站前广场自然接坡处，杜绝栏杆插埋斜坡混凝土
+    const eastEndX = span * 0.5 + 19.0;
+    addRimSegment(span * 0.5, 0, eastEndX, 0, true);
+    addRimSegment(eastEndX, 0, eastEndX, -sideLen, true);
+    // 同步加宽左侧 (+X) 站前观景石板与外缘混凝土承重梁，确保游客步入左侧延伸带时脚下实心平齐
+    const eastDeck = new THREE.Mesh(new THREE.BoxGeometry(19.0, 0.48, deckDepth), stoneMat);
+    eastDeck.position.set(span * 0.5 + 9.5, -0.22, -deckDepth * 0.5 + 0.25);
+    eastDeck.receiveShadow = true;
+    eastDeck.castShadow = true;
+    railGroup.add(eastDeck);
+    for (const px of [span * 0.5 + 6.0, span * 0.5 + 12.5, eastEndX - 0.6]) {
+      const pier = new THREE.Mesh(pierGeo, pierMat);
+      pier.position.set(px, -5.5, -0.35);
+      railGroup.add(pier);
+    }
+
+    // 在主观景露台背侧增设 2 张实木钢构观景长椅，增添打卡露台烟火与停留氛围
+    const benchWoodMat = new THREE.MeshStandardMaterial({
+      color: '#6e4c32',
+      roughness: 0.72,
+      metalness: 0.06,
+    });
+    const benchSeatGeo = new THREE.BoxGeometry(2.2, 0.09, 0.52);
+    const benchLegGeo = new THREE.BoxGeometry(0.14, 0.42, 0.46);
+    for (const bx of [-3.2, 3.2, 11.2]) {
+      const seat = new THREE.Mesh(benchSeatGeo, benchWoodMat);
+      seat.position.set(bx, 0.46, -4.4);
+      seat.castShadow = true;
+      seat.receiveShadow = true;
+      const legL = new THREE.Mesh(benchLegGeo, steelMat);
+      legL.position.set(bx - 0.85, 0.21, -4.4);
+      legL.castShadow = true;
+      const legR = new THREE.Mesh(benchLegGeo, steelMat);
+      legR.position.set(bx + 0.85, 0.21, -4.4);
+      legR.castShadow = true;
+      railGroup.add(seat, legL, legR);
+    }
+
     this.root.add(railGroup);
   }
 
@@ -477,6 +719,13 @@ export class YangtzeCablewaySystem {
           copy.transparent = true;
           copy.depthWrite = false;
           copy.side = THREE.DoubleSide;
+          if (copy.name.includes('Glass')) {
+            copy.color.set('#0c1c2e');
+            copy.roughness = 0.05;
+            copy.metalness = 0.85;
+            copy.envMapIntensity = 2.4;
+            copy.opacity = 0.84;
+          }
         }
         if (copy.name.includes('WarmGlow')) {
           this.warmGlowMats.push(copy);

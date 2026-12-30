@@ -56,6 +56,33 @@ function createTireSmokeTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+/** 生成柔边双纹轮胎印 Alpha 纹理，杜绝硬边黑色方块感 */
+function createSkidMarkTexture(): THREE.CanvasTexture {
+  const w = 64;
+  const h = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, w, h);
+    const grad = ctx.createLinearGradient(0, 0, w, 0);
+    grad.addColorStop(0.0, 'rgba(10, 12, 16, 0)');
+    grad.addColorStop(0.18, 'rgba(10, 12, 16, 0.85)');
+    grad.addColorStop(0.38, 'rgba(10, 12, 16, 0.45)');
+    grad.addColorStop(0.5, 'rgba(10, 12, 16, 0.72)');
+    grad.addColorStop(0.62, 'rgba(10, 12, 16, 0.45)');
+    grad.addColorStop(0.82, 'rgba(10, 12, 16, 0.85)');
+    grad.addColorStop(1.0, 'rgba(10, 12, 16, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /**
  * 主角超跑手刹漂移与急刹视效系统（固定 2 次 Draw Call，运行期零动态内存分配）
  * - 环形缓冲双后轮贴地黑色磨胎印带（自带断带保护，瞬移或腾空不拉丝）
@@ -63,8 +90,8 @@ function createTireSmokeTexture(): THREE.CanvasTexture {
  */
 export class VehicleDriftFx {
   private static readonly MAX_SKID_SEGMENTS = 360;
-  private static readonly SKID_HALF_WIDTH = 0.175;
-  private static readonly SKID_LIFT_Y = 0.11;
+  private static readonly SKID_HALF_WIDTH = 0.165;
+  private static readonly SKID_LIFT_Y = 0.025;
   private static readonly MIN_SKID_STEP = 0.22;
   private static readonly MAX_SKID_STEP = 2.4;
 
@@ -72,6 +99,7 @@ export class VehicleDriftFx {
 
   private readonly skidPositions: Float32Array;
   private readonly skidPosAttr: THREE.BufferAttribute;
+  private readonly skidTex: THREE.CanvasTexture;
   private readonly skidMesh: THREE.Mesh;
   private readonly skidMat: THREE.MeshBasicMaterial;
   private skidCursor = 0;
@@ -114,9 +142,19 @@ export class VehicleDriftFx {
   constructor(scene: THREE.Scene) {
     const segCount = VehicleDriftFx.MAX_SKID_SEGMENTS;
     this.skidPositions = new Float32Array(segCount * 4 * 3);
+    const skidUvs = new Float32Array(segCount * 4 * 2);
     const indices = new Uint16Array(segCount * 6);
     for (let i = 0; i < segCount; i += 1) {
       const v = i * 4;
+      const uvOff = v * 2;
+      skidUvs[uvOff] = 0;
+      skidUvs[uvOff + 1] = 0;
+      skidUvs[uvOff + 2] = 1;
+      skidUvs[uvOff + 3] = 0;
+      skidUvs[uvOff + 4] = 1;
+      skidUvs[uvOff + 5] = 1;
+      skidUvs[uvOff + 6] = 0;
+      skidUvs[uvOff + 7] = 1;
       const idx = i * 6;
       indices[idx] = v;
       indices[idx + 1] = v + 1;
@@ -130,12 +168,15 @@ export class VehicleDriftFx {
     this.skidPosAttr = new THREE.BufferAttribute(this.skidPositions, 3);
     this.skidPosAttr.setUsage(THREE.DynamicDrawUsage);
     skidGeom.setAttribute('position', this.skidPosAttr);
+    skidGeom.setAttribute('uv', new THREE.BufferAttribute(skidUvs, 2));
     skidGeom.setIndex(new THREE.BufferAttribute(indices, 1));
 
+    this.skidTex = createSkidMarkTexture();
     this.skidMat = new THREE.MeshBasicMaterial({
-      color: '#06070a',
+      color: '#ffffff',
+      map: this.skidTex,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.52,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -4,
@@ -191,10 +232,13 @@ export class VehicleDriftFx {
     scene.add(this.smokeMesh);
   }
 
-  /** 瞬移切换地标时立刻切断双后轮轨迹，防止跨城拉丝 */
+  /** 瞬移切换地标或救援脱困时清空双后轮胎印带，杜绝拉丝或残留孤立黑块 */
   public resetTrails(): void {
     this.rearTracks[0].hasPrev = false;
     this.rearTracks[1].hasPrev = false;
+    this.skidPositions.fill(0);
+    this.skidCursor = 0;
+    this.skidPosAttr.needsUpdate = true;
   }
 
   public update(params: {
@@ -269,6 +313,7 @@ export class VehicleDriftFx {
   public dispose(): void {
     this.skidMesh.geometry.dispose();
     this.skidMat.dispose();
+    this.skidTex.dispose();
     this.smokeMesh.geometry.dispose();
     this.smokeMat.dispose();
     this.smokeTex.dispose();

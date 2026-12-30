@@ -50,9 +50,10 @@ export const RACE_COURSES: readonly RaceCourseSpec[] = [
   {
     id: 'yuzhong_ridge_loop',
     name: '山城 8D 魔幻立体环线',
-    subtitle: '渝中山脊平街起跑 → 新华路 CBD → 陕西路弯道 → 65m 俯冲长江滨江路索道冲线',
+    subtitle: '民族路百米直道发车 → 新华路 CBD → 陕西路弯道 → 65m 俯冲长江滨江路索道冲线',
     viaAnchors: [
-      [58, 75.9, -29.8],
+      [99.4, 74.0, -20.4],
+      [205.3, 73.4, 22.7],
       [201, 78.0, 246],
       [444, 68.0, 207],
       [553, 68.0, -226],
@@ -153,9 +154,15 @@ export function buildRaceCourseFromRoadGraph(
 
   const startPose = sampleAt(0);
   const checkpoints: RaceCheckpointPose[] = [];
-  const stepCount = Math.max(4, Math.min(12, Math.round(totalLen / spec.checkpointSpacingMeters)));
+  // 在发车直道 55m 处强制布设首个起跑光门，确保两条赛道倒计时阶段均可在视野正前方一眼锁定 1 号门
+  const launchGateDist = totalLen > 140 ? 55 : 0;
+  if (launchGateDist > 0) {
+    checkpoints.push(sampleAt(launchGateDist));
+  }
+  const remainLen = Math.max(1, totalLen - launchGateDist);
+  const stepCount = Math.max(4, Math.min(11, Math.round(remainLen / spec.checkpointSpacingMeters)));
   for (let k = 1; k <= stepCount; k += 1) {
-    checkpoints.push(sampleAt((totalLen * k) / stepCount));
+    checkpoints.push(sampleAt(launchGateDist + (remainLen * k) / stepCount));
   }
 
   return {

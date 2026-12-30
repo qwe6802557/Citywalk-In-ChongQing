@@ -238,17 +238,24 @@ function formatBestTime(sec: number | null): string {
       </div>
 
       <div class="key-legend">
+        <span>1–6 地标</span>
         <span>WASD 移动/驾驶</span>
         <span>Space 跳跃/手刹</span>
-        <span>E 鸣笛</span>
-        <span>U 翻车救援</span>
-        <span>C 自由拍照</span>
-        <span>Q 车载电台</span>
-        <span>N 极速挑战</span>
         <span>F 上下车</span>
         <span>G 换车</span>
-        <span>R 细雨</span>
+        <span>E 鸣笛</span>
+        <span>U 脱困救援</span>
         <span>K 修车</span>
+        <span>H 车灯</span>
+        <span>L 昼夜</span>
+        <span>R 细雨</span>
+        <span>T 立体交通</span>
+        <span>C 拍照</span>
+        <span>Q 电台</span>
+        <span>N 计时赛</span>
+        <span>M 雷达</span>
+        <span>V 静音</span>
+        <span>P 遥测</span>
       </div>
     </section>
   </div>
@@ -269,13 +276,33 @@ function formatBestTime(sec: number | null): string {
 
 .tactical-sheet {
   width: min(880px, calc(100vw - 48px));
-  max-height: calc(100vh - 44px);
+  max-height: calc(100vh - 36px);
   overflow-y: auto;
-  background: rgba(11, 17, 30, 0.92);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.36) rgba(15, 23, 42, 0.4);
+  background: rgba(11, 17, 30, 0.94);
   border: 1px solid rgba(248, 250, 252, 0.14);
   border-radius: 12px;
-  padding: 24px 28px;
+  padding: 22px 26px;
   box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65);
+}
+
+.tactical-sheet::-webkit-scrollbar {
+  width: 7px;
+}
+
+.tactical-sheet::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.42);
+  border-radius: 999px;
+}
+
+.tactical-sheet::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.36);
+  border-radius: 999px;
+}
+
+.tactical-sheet::-webkit-scrollbar-thumb:hover {
+  background: rgba(245, 158, 11, 0.55);
 }
 
 .sheet-header {
@@ -586,12 +613,64 @@ function formatBestTime(sec: number | null): string {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 8px 20px;
-  margin-top: 18px;
-  padding-top: 14px;
+  gap: 6px 14px;
+  margin-top: 16px;
+  padding-top: 12px;
   border-top: 1px solid rgba(248, 250, 252, 0.1);
   font-family: var(--cq-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: rgba(226, 232, 240, 0.86);
+}
+
+@media (max-height: 780px) {
+  .tactical-sheet {
+    padding: 15px 20px;
+  }
+
+  .sheet-header {
+    padding-bottom: 10px;
+  }
+
+  .sheet-title {
+    font-size: 17px;
+  }
+
+  .sheet-grid {
+    gap: 18px;
+    margin-top: 12px;
+  }
+
+  .section-label {
+    margin-bottom: 7px;
+  }
+
+  .section-gap {
+    margin-top: 10px;
+  }
+
+  .landmark-list,
+  .control-list,
+  .race-list {
+    gap: 5px;
+  }
+
+  .landmark-row,
+  .control-row,
+  .race-card,
+  .garage-box {
+    padding: 6px 10px;
+  }
+
+  .ctrl-name,
+  .row-name {
+    font-size: 12.5px;
+  }
+
+  .key-legend {
+    margin-top: 10px;
+    padding-top: 9px;
+    font-size: 10.5px;
+    gap: 4px 12px;
+  }
 }
 </style>

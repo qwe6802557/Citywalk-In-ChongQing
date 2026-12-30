@@ -15,6 +15,12 @@ export interface StepHandrailChain {
   points: Array<[number, number, number]>;
 }
 
+/** 连续实心条石梯坎踏步与混凝土护肩基础链（高出坡面地形杜绝绿草掩埋） */
+export interface StepDeckChain {
+  points: Array<[number, number, number]>;
+  halfWidth: number;
+}
+
 /** 连续两江滨江防洪堤景观灯带与亲水栏杆折线链 */
 export interface BinjiangRibbonChain {
   points: Array<[number, number, number]>;
@@ -41,6 +47,7 @@ export interface StreetPropObstacle {
 
 /** 第三枪完整布局结果：梯坎扶手、滨江灯带、5 类街头烟火道具及行人避障圆清单 */
 export interface ChongqingStreetLifeLayout {
+  stepDeckChains: StepDeckChain[];
   stepHandrailChains: StepHandrailChain[];
   binjiangRibbonChains: BinjiangRibbonChain[];
   busShelters: StreetPropPlacement[];
@@ -58,6 +65,7 @@ export interface VisualGroundSample {
 
 interface IndexedRoadSeg {
   roadId: number;
+  isStairs: boolean;
   ax: number;
   ay: number;
   az: number;
@@ -146,6 +154,7 @@ class StreetLifeCollisionGuard {
         const b = road.pts[i + 1];
         const item: IndexedRoadSeg = {
           roadId: road.id,
+          isStairs: road.tier === 3,
           ax: a[0],
           ay: a[1],
           az: a[2],
@@ -234,6 +243,7 @@ class StreetLifeCollisionGuard {
     extraMargin: number,
     excludeRoadId = -1,
     verticalBand = 4.2,
+    ignoreStairs = false,
   ): boolean {
     const cx = Math.floor(x / GRID_CELL);
     const cz = Math.floor(z / GRID_CELL);
@@ -243,6 +253,9 @@ class StreetLifeCollisionGuard {
     }
     for (const seg of list) {
       if (excludeRoadId >= 0 && seg.roadId === excludeRoadId) {
+        continue;
+      }
+      if (ignoreStairs && seg.isStairs) {
         continue;
       }
       const { distSq, t } = distSqToSegXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
@@ -417,6 +430,7 @@ export function computeChongqingStreetLifeLayout(
 ): ChongqingStreetLifeLayout {
   const guard = new StreetLifeCollisionGuard(pack, viewpoints, furniture, copingSegments);
   const layout: ChongqingStreetLifeLayout = {
+    stepDeckChains: [],
     stepHandrailChains: [],
     binjiangRibbonChains: [],
     busShelters: [],
@@ -427,16 +441,101 @@ export function computeChongqingStreetLifeLayout(
     pedestrianObstacles: [],
   };
 
-  // 全城 120 条山城石阶梯坎（tier === 3）双侧不锈钢扶手与踏步微光地灯
+  // 全城 120 条山城石阶梯坎（tier === 3）按横断面 5 点地形包络抬升修建实心条石踏步台面与双侧扶手，彻底越过陡坡凸起草面
+  const sampleRaisedStepY = (
+    px: number,
+    py: number,
+    pz: number,
+    rx: number,
+    rz: number,
+    halfStep: number,
+  ): number => {
+    let bestY = py;
+    const probeOffsets = [0, -halfStep * 0.55, halfStep * 0.55, -(halfStep + 0.35), halfStep + 0.35];
+    for (let k = 0; k < probeOffsets.length; k += 1) {
+      const lat = probeOffsets[k];
+      const gx = px + rx * lat;
+      const gz = pz + rz * lat;
+      const hit = sampleVisualGround(gx, gz);
+      const gy = hit ? hit.y : sampleTerrainY(gx, gz);
+      if (Math.abs(gy - py) <= 2.8 && gy > bestY) {
+        bestY = gy;
+      }
+    }
+    return bestY + 0.36;
+  };
+
   for (const road of pack.roads) {
     if (road.tier !== 3 || road.pts.length < 2) {
       continue;
     }
     const halfStep = (road.width ?? 3.2) * 0.5;
-    const railOffset = Math.max(1.25, halfStep - 0.14);
+    const railOffset = Math.max(1.25, halfStep - 0.12);
+
+    // 按 <= 2.6m 细分梯坎中心折线并逐点贴合实际地形上缘，根除陡坡绿草吞没台阶与扶手悬空
+    const raisedCenter: Array<[number, number, number]> = [];
+    for (let i = 0; i < road.pts.length - 1; i += 1) {
+      const a = road.pts[i];
+      const b = road.pts[i + 1];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const dz = b[2] - a[2];
+      const horiz = Math.hypot(dx, dz);
+      if (horiz < 0.25) {
+        continue;
+      }
+      const rx = -dz / horiz;
+      const rz = dx / horiz;
+      const steps = Math.max(1, Math.ceil(horiz / 2.6));
+      for (let s = 0; s <= steps; s += 1) {
+        if (i > 0 && s === 0) {
+          continue;
+        }
+        const t = s / steps;
+        const px = a[0] + dx * t;
+        const py = a[1] + dy * t;
+        const pz = a[2] + dz * t;
+        raisedCenter.push([px, sampleRaisedStepY(px, py, pz, rx, rz, halfStep), pz]);
+      }
+    }
+    if (raisedCenter.length < 2) {
+      continue;
+    }
+
+    let deckChain: Array<[number, number, number]> = [];
+    const flushDeckChain = (): void => {
+      if (deckChain.length >= 2) {
+        layout.stepDeckChains.push({ points: deckChain, halfWidth: halfStep });
+      }
+      deckChain = [];
+    };
+    for (let i = 0; i < raisedCenter.length - 1; i += 1) {
+      const a = raisedCenter[i];
+      const b = raisedCenter[i + 1];
+      if (guard.isOutOfWorld(a[0], a[2]) || guard.isOutOfWorld(b[0], b[2])) {
+        flushDeckChain();
+        continue;
+      }
+      const mx = (a[0] + b[0]) * 0.5;
+      const my = (a[1] + b[1]) * 0.5;
+      const mz = (a[2] + b[2]) * 0.5;
+      if (
+        guard.isInsideRoadway(mx, my, mz, 0.25, road.id, 4.2, true) ||
+        guard.isInsideBuilding(mx, mz, 0.28)
+      ) {
+        flushDeckChain();
+        continue;
+      }
+      if (deckChain.length === 0) {
+        deckChain.push(a, b);
+      } else {
+        deckChain.push(b);
+      }
+    }
+    flushDeckChain();
 
     for (const side of [-1, 1] as const) {
-      const miterPts = computeMiterOffsets(road.pts, side, railOffset);
+      const miterPts = computeMiterOffsets(raisedCenter, side, railOffset);
       let currentChain: Array<[number, number, number]> = [];
 
       const flushStepChain = (): void => {
@@ -454,14 +553,14 @@ export function computeChongqingStreetLifeLayout(
           continue;
         }
         const segLen = Math.hypot(b[0] - a[0], b[2] - a[2]);
-        if (segLen < 0.6) {
+        if (segLen < 0.4) {
           continue;
         }
         const mx = (a[0] + b[0]) * 0.5;
         const my = (a[1] + b[1]) * 0.5;
         const mz = (a[2] + b[2]) * 0.5;
         if (
-          guard.isInsideRoadway(mx, my, mz, 0.25, road.id) ||
+          guard.isInsideRoadway(mx, my, mz, 0.25, road.id, 4.2, true) ||
           guard.isInsideBuilding(mx, mz, 0.28)
         ) {
           flushStepChain();
@@ -531,6 +630,11 @@ export function computeChongqingStreetLifeLayout(
         const midX = (a[0] + b[0]) * 0.5;
         const midY = (a[1] + b[1]) * 0.5;
         const midZ = (a[2] + b[2]) * 0.5;
+        // 李子坝嘉陵江滨江路北侧存在下层并行观景支路，跳过上层车道此段滨江栏杆杜绝打卡前景左下角断头短桩
+        if (midX >= -420 && midX <= -335 && midZ >= -176 && midZ <= -152) {
+          flushRibbon();
+          continue;
+        }
         const nearY = sampleTerrainY(
           (nearProbePts[i][0] + nearProbePts[i + 1][0]) * 0.5,
           (nearProbePts[i][2] + nearProbePts[i + 1][2]) * 0.5,
@@ -547,7 +651,7 @@ export function computeChongqingStreetLifeLayout(
         }
 
         if (
-          guard.isNearViewpoint(midX, midZ, 8.0) ||
+          guard.isNearViewpoint(midX, midZ, 2.0) ||
           guard.isInsideRoadway(midX, midY, midZ, 0.25, road.id, 1.9) ||
           guard.isInsideBuilding(midX, midZ, 0.55)
         ) {
@@ -632,6 +736,9 @@ export function computeChongqingStreetLifeLayout(
   const isInCommercialZone = (x: number, z: number): boolean =>
     commercialCenters.some((c) => (x - c.x) * (x - c.x) + (z - c.z) * (z - c.z) <= c.radius * c.radius);
 
+  const isBlockingJfbStorefrontSightline = (x: number, z: number): boolean =>
+    distSqToSegXZ(x, z, -328.0, 404.0, -360.6, 319.3).distSq < 11.5 * 11.5;
+
   const tryPlaceHotpotCluster = (
     cx: number,
     cz: number,
@@ -639,7 +746,7 @@ export function computeChongqingStreetLifeLayout(
     refY: number | null,
     maxCount: number,
   ): void => {
-    if (layout.hotpotTables.length >= maxCount) {
+    if (layout.hotpotTables.length >= maxCount || isBlockingJfbStorefrontSightline(cx, cz)) {
       return;
     }
     const gy = sampleFlatSpot(cx, cz, refY, 1.55, 0.91, true);
@@ -654,6 +761,9 @@ export function computeChongqingStreetLifeLayout(
     if (layout.hotpotTables.length < maxCount) {
       const tx = Math.cos(yaw) * 3.85;
       const tz = -Math.sin(yaw) * 3.85;
+      if (isBlockingJfbStorefrontSightline(cx + tx, cz + tz)) {
+        return;
+      }
       const gy2 = sampleFlatSpot(cx + tx, cz + tz, refY, 1.55, 0.91, true);
       if (gy2 !== null && isSpacingOk(layout.hotpotTables, cx + tx, gy2, cz + tz, 3.4)) {
         layout.hotpotTables.push({
@@ -676,9 +786,9 @@ export function computeChongqingStreetLifeLayout(
     { x: 47.0, z: -41.5, yaw: 2.15, kind: 'hotpot' },
     { x: 51.0, z: -53.5, yaw: -0.72, kind: 'kiosk' },
     { x: 70.5, z: -31.5, yaw: -0.7, kind: 'hotpot' },
-    // 解放碑步行街前广场左右两侧（红伞火锅坝坝茶 + 便民报刊亭 + 花岗岩防撞球列）
-    { x: -332.5, z: 386.5, yaw: -2.4, kind: 'hotpot' },
-    { x: -348.5, z: 396.5, yaw: 0.75, kind: 'hotpot' },
+    // 解放碑步行街前广场左侧开阔平缓花岗岩区（退离广场外侧混凝土地台台阶，彻底杜绝桌凳腿穿入台阶）
+    { x: -347.2, z: 396.2, yaw: 0.75, kind: 'hotpot' },
+    { x: -342.4, z: 403.5, yaw: 0.55, kind: 'hotpot' },
     { x: -358.0, z: 391.5, yaw: 0.9, kind: 'kiosk' },
     { x: -328.0, z: 377.5, yaw: -2.3, kind: 'kiosk' },
     { x: -337.0, z: 392.0, yaw: 0.75, kind: 'bollard_row' },

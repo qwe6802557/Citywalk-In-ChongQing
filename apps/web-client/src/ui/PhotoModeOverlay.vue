@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   PHOTO_FILTERS,
   type PhotoFilterId,
@@ -19,18 +19,30 @@ const emit = defineEmits<{
 }>();
 
 const flashing = ref(false);
+let flashTimer = 0;
+
+/** 将相机垂直 FOV 换算为全画幅 35mm 等效焦距（24mm 传感高对应 12mm 半高） */
+const focalLengthMm = computed(() => {
+  const rad = (Math.max(15, Math.min(110, props.photo.fov)) * Math.PI) / 360;
+  return Math.round(12 / Math.tan(rad));
+});
 
 watch(
   () => props.photo.shutterFlashSeq,
   (nextSeq, prevSeq) => {
     if (nextSeq > 0 && nextSeq !== prevSeq) {
       flashing.value = true;
-      window.setTimeout(() => {
+      window.clearTimeout(flashTimer);
+      flashTimer = window.setTimeout(() => {
         flashing.value = false;
       }, 170);
     }
   },
 );
+
+onBeforeUnmount(() => {
+  window.clearTimeout(flashTimer);
+});
 </script>
 
 <template>
@@ -42,12 +54,20 @@ watch(
       <span class="grid-h h2" />
     </div>
 
+    <div v-if="photo.includeStamp" class="cinema-stamp-preview" aria-hidden="true">
+      <div class="letterbox-bar is-top" />
+      <div class="letterbox-bar is-bottom">
+        <span>CITYWALK IN CHONGQING · 8D CYBER MOUNTAIN CITY</span>
+        <span>{{ focalLengthMm }}MM · {{ photo.filterLabel }}</span>
+      </div>
+    </div>
+
     <div class="shutter-flash" :class="{ 'is-flash': flashing }" aria-hidden="true" />
 
     <header class="photo-top">
       <div class="photo-badge">
         <span class="badge-dot" />
-        <span>山城摄影机 · {{ photo.fov }}MM</span>
+        <span>山城摄影机 · {{ focalLengthMm }}MM (FOV {{ photo.fov }}°)</span>
         <span class="album-counter">图鉴 {{ photo.unlockedIds.length }}/{{ photo.totalLandmarks }}</span>
       </div>
 
@@ -259,6 +279,7 @@ watch(
 
 .photo-dock {
   align-self: center;
+  margin-bottom: 16px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -328,5 +349,46 @@ watch(
   font-family: var(--cq-font-mono);
   font-size: 11px;
   color: rgba(203, 213, 225, 0.78);
+}
+
+.cinema-stamp-preview {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.letterbox-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: rgba(6, 9, 15, 0.62);
+}
+
+.letterbox-bar.is-top {
+  top: 0;
+  height: 12px;
+}
+
+.letterbox-bar.is-bottom {
+  bottom: 0;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 26px;
+  font-family: var(--cq-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: rgba(248, 250, 252, 0.64);
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 180ms ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
 }
 </style>

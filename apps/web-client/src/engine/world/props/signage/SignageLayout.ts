@@ -59,21 +59,22 @@ export function computeChongqingSignageLayout(
     });
   };
 
-  pushHydSign(0, 29.35, 22.1, 14.4, 3.6, 0);
-  pushHydSign(-35.5, 26.15, 21.8, 9.6, 2.4, 1);
-  pushHydSign(36.0, 25.95, 21.8, 9.6, 2.4, 2);
-  pushHydSign(-68.0, 23.95, 21.8, 8.8, 2.2, 4);
-  pushHydSign(69.0, 27.55, 21.8, 8.8, 2.2, 5);
+  // 主立面横排招牌微向外提并收紧高度，确保彻底避让下层飞檐瓦顶与窗棂
+  pushHydSign(0, 30.35, 22.9, 13.6, 3.1, 0);
+  pushHydSign(-35.5, 26.85, 22.2, 9.4, 2.3, 1);
+  pushHydSign(36.0, 26.65, 22.2, 9.4, 2.3, 2);
+  pushHydSign(-68.0, 24.45, 22.2, 8.6, 2.1, 4);
+  pushHydSign(69.0, 28.05, 22.2, 8.6, 2.1, 5);
 
-  pushHydSign(0, 22.55, 30.8, 10.8, 2.7, 3);
-  pushHydSign(-35.5, 19.35, 30.5, 8.8, 2.2, 6);
-  pushHydSign(36.0, 19.15, 30.5, 8.8, 2.2, 7);
+  pushHydSign(0, 23.15, 31.2, 10.6, 2.5, 3);
+  pushHydSign(-35.5, 19.85, 30.9, 8.6, 2.1, 6);
+  pushHydSign(36.0, 19.65, 30.9, 8.6, 2.1, 7);
 
-  // 竖排外挑酒招适度前探与抬升，彻底避开 5F 反宇飞檐翘角切穿
-  pushHydSign(-18.8, 31.2, 26.6, 1.75, 5.5, 20, true);
-  pushHydSign(18.8, 31.2, 26.6, 1.75, 5.5, 16, true);
-  pushHydSign(-50.8, 28.0, 26.0, 1.65, 5.2, 18, true);
-  pushHydSign(51.8, 28.0, 26.0, 1.65, 5.2, 19, true);
+  // 竖排外挑酒招抬高中心并收束高度，上下双向留足与 5F/8F 飞檐的净空，零触檐穿插
+  pushHydSign(-16.8, 27.6, 26.3, 1.40, 3.3, 20, true);
+  pushHydSign(16.8, 27.6, 26.3, 1.40, 3.3, 16, true);
+  pushHydSign(-54.5, 27.9, 27.1, 1.32, 3.1, 18, true);
+  pushHydSign(54.8, 27.2, 26.0, 1.38, 3.3, 19, true);
 
   // 李子坝轻轨穿楼大楼站厅与观景台规范灯箱（对齐 stationCenter = [-328, 35, -136.5]）
   const lzbOriginX = -328.0;
@@ -183,9 +184,30 @@ export function computeChongqingSignageLayout(
   const spacingCell = 12;
   const maxTotalSigns = 164;
 
+  const tryPushSign = (cand: SignPlacement): void => {
+    for (let i = 0; i < signs.length; i += 1) {
+      const s = signs[i];
+      const yGap = (cand.height + s.height) * 0.5 + 0.55;
+      if (Math.abs(cand.y - s.y) >= yGap) {
+        continue;
+      }
+      const horizGap = Math.max(cand.width, s.width) * 0.58 + 0.9;
+      const dx = cand.x - s.x;
+      const dz = cand.z - s.z;
+      if (dx * dx + dz * dz < horizGap * horizGap) {
+        return;
+      }
+    }
+    signs.push(cand);
+  };
+
   for (let bi = 0; bi < pack.buildings.length && signs.length < maxTotalSigns; bi += 1) {
     const b = pack.buildings[bi];
     if (b.hero || b.pts.length < 3) {
+      continue;
+    }
+    // 避让洪崖洞精装临江主立面，防止程序化商铺招牌与手工对齐的洪崖洞竖招重叠穿模
+    if (Math.hypot(b.cx - hydOriginX, b.cz - hydOriginZ) < 98) {
       continue;
     }
 
@@ -308,7 +330,7 @@ export function computeChongqingSignageLayout(
       const sz = bestEdge.mz + bestEdge.nz * 0.48;
       const minCenterY = sampleTerrainY ? sampleTerrainY(sx, sz) + boardH * 0.5 + 2.4 : -Infinity;
       const slotIndex = boardPool[deterministicPick(bi * 7.13 + bestEdge.mz, boardPool.length)];
-      signs.push({
+      tryPushSign({
         x: sx,
         y: Math.max(localGroundY + 12.6, minCenterY),
         z: sz,
@@ -329,7 +351,7 @@ export function computeChongqingSignageLayout(
       const minCenterY = sampleTerrainY ? sampleTerrainY(sx, sz) + signH * 0.5 + 2.2 : -Infinity;
       const mountY = Math.max(localGroundY + 7.6, minCenterY);
       const slotIndex = vertPool[deterministicPick(bi * 3.11 + bestEdge.mz, vertPool.length)];
-      signs.push({
+      tryPushSign({
         x: sx,
         y: mountY,
         z: sz,
@@ -348,7 +370,7 @@ export function computeChongqingSignageLayout(
       const minCenterY = sampleTerrainY ? sampleTerrainY(sx, sz) + signH * 0.5 + 2.2 : -Infinity;
       const mountY = Math.max(localGroundY + 4.8, minCenterY);
       const slotIndex = horizPool[deterministicPick(bi * 2.19 + bestEdge.mx, horizPool.length)];
-      signs.push({
+      tryPushSign({
         x: sx,
         y: mountY,
         z: sz,

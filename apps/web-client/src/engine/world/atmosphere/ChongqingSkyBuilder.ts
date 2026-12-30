@@ -56,10 +56,10 @@ export class ChongqingSkyBuilder {
     this.pmrem.dispose();
   }
 
-  /** 绘制渝中鎏金暮色 360° 全景图：深靛蓝天顶 -> 紫灰霞层 -> 熔金橘红晚霞地平线 -> 远岸暖金灯火反光带 */
+  /** 绘制渝中鎏金暮色 360° 高清 2K 全景图：深靛蓝天顶 -> 紫灰霞层 -> 熔金橘红晚霞地平线 -> 远岸暖金灯火反光带 */
   private paintDuskEquirectangular(): HTMLCanvasElement {
-    const w = 1024;
-    const h = 512;
+    const w = 2048;
+    const h = 1024;
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
@@ -68,23 +68,26 @@ export class ChongqingSkyBuilder {
       return canvas;
     }
 
+    // 平滑多段暮色霞光过渡，消除地平线上下陡变形成的硬边色带
     const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
     skyGrad.addColorStop(0.0, '#070c1c');
     skyGrad.addColorStop(0.22, '#0f1b36');
-    skyGrad.addColorStop(0.39, '#233258');
-    skyGrad.addColorStop(0.465, '#4b4568');
-    skyGrad.addColorStop(0.495, '#b86843');
-    skyGrad.addColorStop(0.515, '#d88b4e');
-    skyGrad.addColorStop(0.545, '#3b2e43');
-    skyGrad.addColorStop(0.64, '#1a2033');
+    skyGrad.addColorStop(0.38, '#233258');
+    skyGrad.addColorStop(0.445, '#3b3c60');
+    skyGrad.addColorStop(0.48, '#6e4e64');
+    skyGrad.addColorStop(0.505, '#a8654e');
+    skyGrad.addColorStop(0.525, '#8f554f');
+    skyGrad.addColorStop(0.555, '#533c4f');
+    skyGrad.addColorStop(0.60, '#2a283e');
+    skyGrad.addColorStop(0.67, '#181f32');
     skyGrad.addColorStop(1.0, '#0b101d');
     ctx.fillStyle = skyGrad;
     ctx.fillRect(0, 0, w, h);
 
-    // 嘉陵江落日方位主霞光晕（与主太阳方向对齐，形成水面与车漆的高光主源）
+    // 嘉陵江落日方位主霞光晕（按 2K 画布等比放大以保证平滑无色带）
     const sunX = w * 0.36;
     const sunY = h * 0.495;
-    const sunGlow = ctx.createRadialGradient(sunX, sunY, 4, sunX, sunY, 210);
+    const sunGlow = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 420);
     sunGlow.addColorStop(0.0, 'rgba(255, 224, 168, 0.92)');
     sunGlow.addColorStop(0.18, 'rgba(255, 162, 86, 0.56)');
     sunGlow.addColorStop(0.48, 'rgba(204, 96, 78, 0.24)');
@@ -102,20 +105,23 @@ export class ChongqingSkyBuilder {
     for (let i = 0; i < 42; i += 1) {
       const cx = rand() * w;
       const cy = h * (0.28 + rand() * 0.21);
-      const rx = 55 + rand() * 140;
-      const ry = 6 + rand() * 16;
+      const rx = 110 + rand() * 280;
+      const ry = 12 + rand() * 32;
       const nearSun = Math.max(0, 1 - Math.abs(cx - sunX) / (w * 0.32));
-      const cloudGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, rx);
-      if (nearSun > 0.35) {
-        cloudGrad.addColorStop(0, `rgba(255, 174, 108, ${0.14 + nearSun * 0.16})`);
-        cloudGrad.addColorStop(1, 'rgba(255, 140, 88, 0)');
-      } else {
-        cloudGrad.addColorStop(0, 'rgba(92, 112, 158, 0.16)');
-        cloudGrad.addColorStop(1, 'rgba(30, 44, 78, 0)');
-      }
       ctx.save();
       ctx.translate(cx, cy);
       ctx.scale(1, ry / rx);
+      // 渐变圆心须在 translate 后的局部原点 (0,0)，否则圆心偏移会切出无羽化的硬边椭圆弧
+      const cloudGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, rx);
+      if (nearSun > 0.35) {
+        cloudGrad.addColorStop(0, `rgba(255, 174, 108, ${0.14 + nearSun * 0.16})`);
+        cloudGrad.addColorStop(0.55, `rgba(255, 154, 96, ${(0.14 + nearSun * 0.16) * 0.35})`);
+        cloudGrad.addColorStop(1, 'rgba(255, 140, 88, 0)');
+      } else {
+        cloudGrad.addColorStop(0, 'rgba(92, 112, 158, 0.16)');
+        cloudGrad.addColorStop(0.55, 'rgba(56, 74, 112, 0.06)');
+        cloudGrad.addColorStop(1, 'rgba(30, 44, 78, 0)');
+      }
       ctx.fillStyle = cloudGrad;
       ctx.beginPath();
       ctx.arc(0, 0, rx, 0, Math.PI * 2);
@@ -123,13 +129,13 @@ export class ChongqingSkyBuilder {
       ctx.restore();
     }
 
-    // 穹顶微星点缀
-    ctx.fillStyle = 'rgba(235, 244, 255, 0.65)';
+    // 穹顶纤细微星点缀（2K 画布像素细腻不糊成光斑）
+    ctx.fillStyle = 'rgba(235, 244, 255, 0.52)';
     for (let i = 0; i < 120; i += 1) {
       const sx = rand() * w;
       const sy = rand() * h * 0.32;
-      const sz = rand() > 0.85 ? 1.5 : 0.9;
-      ctx.globalAlpha = 0.25 + rand() * 0.55;
+      const sz = rand() > 0.85 ? 1.4 : 0.9;
+      ctx.globalAlpha = 0.2 + rand() * 0.45;
       ctx.fillRect(sx, sy, sz, sz);
     }
     ctx.globalAlpha = 1;
@@ -138,7 +144,7 @@ export class ChongqingSkyBuilder {
     for (let i = 0; i < 65; i += 1) {
       const lx = rand() * w;
       const ly = h * (0.518 + rand() * 0.045);
-      const lr = 10 + rand() * 28;
+      const lr = 20 + rand() * 56;
       const lg = ctx.createRadialGradient(lx, ly, 1, lx, ly, lr);
       const warm = rand() > 0.28;
       lg.addColorStop(0, warm ? 'rgba(255, 182, 88, 0.36)' : 'rgba(120, 200, 255, 0.24)');
@@ -150,10 +156,10 @@ export class ChongqingSkyBuilder {
     return canvas;
   }
 
-  /** 绘制山城晴朗日光 360° 全景图：通透蔚蓝天顶 -> 长江谷地薄岚地平线 -> 柔和日轮与层积白云 */
+  /** 绘制山城晴朗日光 360° 全景图：通透蔚蓝天顶 -> 长江谷地薄岚地平线 -> 平滑高斯日轮与层积白云 */
   private paintDayEquirectangular(): HTMLCanvasElement {
-    const w = 1024;
-    const h = 512;
+    const w = 2048;
+    const h = 1024;
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
@@ -163,9 +169,10 @@ export class ChongqingSkyBuilder {
     }
 
     const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
-    skyGrad.addColorStop(0.0, '#2c68a8');
-    skyGrad.addColorStop(0.24, '#5995cc');
-    skyGrad.addColorStop(0.42, '#9ec3e2');
+    skyGrad.addColorStop(0.0, '#2a64a2');
+    skyGrad.addColorStop(0.18, '#4a88c4');
+    skyGrad.addColorStop(0.32, '#79aed9');
+    skyGrad.addColorStop(0.43, '#aacae4');
     skyGrad.addColorStop(0.495, '#dce8f2');
     skyGrad.addColorStop(0.52, '#c8d6df');
     skyGrad.addColorStop(0.62, '#697885');
@@ -173,36 +180,48 @@ export class ChongqingSkyBuilder {
     ctx.fillStyle = skyGrad;
     ctx.fillRect(0, 0, w, h);
 
-    // 高悬日光晕斑
+    // 多停点高斯衰减柔和日晕（确保日晕外沿严格留于 y=0 天顶极点下方，彻底消除等距圆柱极点截断形成的环形盖帽色带）
     const sunX = w * 0.38;
-    const sunY = h * 0.24;
-    const sunGlow = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 175);
-    sunGlow.addColorStop(0.0, 'rgba(255, 252, 240, 1)');
-    sunGlow.addColorStop(0.16, 'rgba(255, 244, 214, 0.62)');
-    sunGlow.addColorStop(0.55, 'rgba(255, 236, 200, 0.16)');
+    const sunY = h * 0.32;
+    const sunR = 250;
+    ctx.save();
+    ctx.translate(sunX, sunY);
+    ctx.scale(1.28, 1.0);
+    const sunGlow = ctx.createRadialGradient(0, 0, 4, 0, 0, sunR);
+    sunGlow.addColorStop(0.0, 'rgba(255, 253, 245, 0.95)');
+    sunGlow.addColorStop(0.08, 'rgba(255, 249, 232, 0.68)');
+    sunGlow.addColorStop(0.18, 'rgba(255, 244, 218, 0.38)');
+    sunGlow.addColorStop(0.34, 'rgba(255, 240, 210, 0.18)');
+    sunGlow.addColorStop(0.55, 'rgba(255, 238, 210, 0.07)');
+    sunGlow.addColorStop(0.78, 'rgba(255, 242, 224, 0.02)');
     sunGlow.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
     ctx.fillStyle = sunGlow;
-    ctx.fillRect(0, 0, w, h);
+    ctx.beginPath();
+    ctx.arc(0, 0, sunR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
 
-    // 柔和层积白云，打破塑料感单色天空并提供自然镜面高光
+    // 柔和层积白云，严格限定在中低仰角避免触碰天顶极点
     let seed = 4242;
     const rand = () => {
       seed = (seed * 16807) % 2147483647;
       return (seed - 1) / 2147483646;
     };
 
-    for (let i = 0; i < 54; i += 1) {
+    for (let i = 0; i < 64; i += 1) {
       const cx = rand() * w;
-      const cy = h * (0.24 + rand() * 0.23);
-      const rx = 45 + rand() * 125;
-      const ry = 8 + rand() * 18;
-      const cg = ctx.createRadialGradient(cx, cy, 4, cx, cy, rx);
-      cg.addColorStop(0, 'rgba(255, 255, 255, 0.38)');
-      cg.addColorStop(0.55, 'rgba(240, 247, 255, 0.18)');
-      cg.addColorStop(1, 'rgba(240, 247, 255, 0)');
+      const cy = h * (0.30 + rand() * 0.18);
+      const rx = 95 + rand() * 240;
+      const ry = 14 + rand() * 30;
       ctx.save();
       ctx.translate(cx, cy);
       ctx.scale(1, ry / rx);
+      // 渐变圆心严格置于局部原点 (0,0) 以自然羽化收尾，彻底根除天空顶部弧形亮环
+      const cg = ctx.createRadialGradient(0, 0, 8, 0, 0, rx);
+      cg.addColorStop(0, 'rgba(255, 255, 255, 0.28)');
+      cg.addColorStop(0.42, 'rgba(242, 248, 255, 0.13)');
+      cg.addColorStop(0.75, 'rgba(240, 247, 255, 0.04)');
+      cg.addColorStop(1, 'rgba(240, 247, 255, 0)');
       ctx.fillStyle = cg;
       ctx.beginPath();
       ctx.arc(0, 0, rx, 0, Math.PI * 2);

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { TransitAudioSource } from '@/engine/audio/TransitAudioSynth';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
+import { createContactShadowDecal } from '@/engine/entities/ContactShadowDecal';
 import type { LightingPreset } from '@/game/types';
 
 export interface TransitLineSpec {
@@ -108,6 +109,8 @@ interface ActiveTrainInstance {
   spec: TransitLineSpec;
   track: ArcLengthTrack3D;
   carMeshes: THREE.Group[];
+  headEndLamps: THREE.MeshStandardMaterial[];
+  tailEndLamps: THREE.MeshStandardMaterial[];
   centerS: number;
   direction: 1 | -1;
   currentSpeedMs: number;
@@ -188,9 +191,22 @@ export class TransitSystem {
       const midTpl = spec.kind === 'monorail' ? templates.monorailMid : templates.metroMid;
 
       const carMeshes: THREE.Group[] = [];
+      const headEndLamps: THREE.MeshStandardMaterial[] = [];
+      const tailEndLamps: THREE.MeshStandardMaterial[] = [];
+      const isMetro = spec.kind === 'metro';
+      if (isMetro) {
+        this.buildMetroTrackBed(scene, track);
+      }
       for (let c = 0; c < spec.carCount; c += 1) {
         const isEndCab = c === 0 || c === spec.carCount - 1;
-        const carGroup = this.instantiateCarriage(isEndCab ? headTpl : midTpl, isEndCab && c === 0);
+        const isZeroEnd = c === 0;
+        const lampBucket = isEndCab ? (isZeroEnd ? tailEndLamps : headEndLamps) : null;
+        const carGroup = this.instantiateCarriage(
+          isEndCab ? headTpl : midTpl,
+          isEndCab && isZeroEnd,
+          lampBucket,
+          isMetro,
+        );
         scene.add(carGroup);
         carMeshes.push(carGroup);
       }
@@ -205,6 +221,8 @@ export class TransitSystem {
         spec,
         track,
         carMeshes,
+        headEndLamps,
+        tailEndLamps,
         centerS: initialS,
         direction: 1,
         currentSpeedMs: spec.cruiseSpeedMs * 0.85,
@@ -319,22 +337,28 @@ export class TransitSystem {
 
     this.rideFwd.set(0, 0, tr.direction).applyQuaternion(leadMesh.quaternion).normalize();
     if (tr.spec.kind === 'metro') {
-      // 6 号线采用千厮门大桥西侧高空江面伴飞位，彻底避开桥腹黑顶板并顺览红塔桁架、列车、嘉陵江与洪崖洞夜景
-      const westX = -Math.abs(this.rideFwd.z);
-      const westZ = this.rideFwd.x * Math.sign(this.rideFwd.z || 1);
-      const westLen = Math.hypot(westX, westZ) || 1;
+      // 6 号线置身桥腹双线轨道走廊内侧前方 19.5m 逆向迎拍，彻底避开外侧黑桁架斜杆遮挡并让列车居于画面中右区域
+      const screenLeftX = -this.rideFwd.z;
+      const screenLeftZ = this.rideFwd.x;
+      const sideLen = Math.hypot(screenLeftX, screenLeftZ) || 1;
       this.ridePos
         .copy(leadMesh.position)
-        .addScaledVector(this.rideFwd, -16.0);
-      this.ridePos.x += (westX / westLen) * 28.0;
-      this.ridePos.z += (westZ / westLen) * 28.0;
-      this.ridePos.y += 10.5;
+        .addScaledVector(this.rideFwd, 19.5);
+      this.ridePos.x += (screenLeftX / sideLen) * 2.7;
+      this.ridePos.z += (screenLeftZ / sideLen) * 2.7;
+      this.ridePos.y += 2.35;
     } else {
-      const noseClearance = tr.spec.carLength * 0.5 + 1.15;
+      // 2 号线在嘉陵江北侧（-Z 临江开阔空域）后 3/4 外部伴飞，远离沿岸站台立柱防止画面右缘穿帮
+      const northSign = this.rideFwd.x >= 0 ? 1 : -1;
+      const northX = this.rideFwd.z * northSign;
+      const northZ = -this.rideFwd.x * northSign;
+      const northLen = Math.hypot(northX, northZ) || 1;
       this.ridePos
         .copy(leadMesh.position)
-        .addScaledVector(this.rideFwd, noseClearance);
-      this.ridePos.y += 2.18;
+        .addScaledVector(this.rideFwd, -13.5);
+      this.ridePos.x += (northX / northLen) * 19.5;
+      this.ridePos.z += (northZ / northLen) * 19.5;
+      this.ridePos.y += 5.2;
     }
 
     let statusText = '区间巡航运行中';
@@ -431,6 +455,10 @@ export class TransitSystem {
 
       const carObj = tr.carMeshes[i];
       carObj.position.copy(this.tempPos);
+      // 跨座式单轨车体微抬 0.24m，确保裙板与李子坝穿楼门洞红色门槛留足真实建筑净空不穿模
+      if (tr.spec.kind === 'monorail') {
+        carObj.position.y += 0.24;
+      }
 
       this.tempMatrix.lookAt(
         this.tempBogieRear,
@@ -441,9 +469,107 @@ export class TransitSystem {
       carObj.quaternion.setFromRotationMatrix(this.tempMatrix);
       carObj.rotateY(Math.PI);
     }
+
+    // 随双向折返动态切换领航车头纯白大灯与尾车红尾灯，消除反向行驶时车头显粉红的错位
+    const leadMats = tr.direction === 1 ? tr.headEndLamps : tr.tailEndLamps;
+    const trailMats = tr.direction === 1 ? tr.tailEndLamps : tr.headEndLamps;
+    for (const m of leadMats) {
+      m.color.set('#f8fafc');
+      m.emissive.set('#fff8e6');
+      m.emissiveIntensity = 2.6;
+    }
+    for (const m of trailMats) {
+      m.color.set('#fca5a5');
+      m.emissive.set('#ef4444');
+      m.emissiveIntensity = 1.9;
+    }
   }
 
-  private instantiateCarriage(template: THREE.Object3D, isTailEnd: boolean): THREE.Group {
+  /** 为千厮门大桥下层轨道 6 号线程序化铺设标准 1435mm 钢轨与合批混凝土轨枕，彻底消除裸板悬空感 */
+  private buildMetroTrackBed(scene: THREE.Scene, track: ArcLengthTrack3D): void {
+    const sleeperSpacing = 1.35;
+    const sleeperCount = Math.floor(track.totalLength / sleeperSpacing);
+    const sleeperGeo = new THREE.BoxGeometry(2.35, 0.14, 0.24);
+    const sleeperMat = new THREE.MeshStandardMaterial({
+      color: '#4b5563',
+      roughness: 0.9,
+      metalness: 0.08,
+    });
+    const sleepers = new THREE.InstancedMesh(sleeperGeo, sleeperMat, sleeperCount);
+    sleepers.receiveShadow = true;
+
+    const p = new THREE.Vector3();
+    const fwd = new THREE.Vector3();
+    const right = new THREE.Vector3();
+    const lookTarget = new THREE.Vector3();
+    const mtx = new THREE.Matrix4();
+    const quat = new THREE.Quaternion();
+    const scale = new THREE.Vector3(1, 1, 1);
+
+    const railLeftPts: THREE.Vector3[] = [];
+    const railRightPts: THREE.Vector3[] = [];
+    const gaugeHalf = 0.72;
+
+    for (let i = 0; i < sleeperCount; i += 1) {
+      const s = (i + 0.5) * sleeperSpacing;
+      track.sampleAt(s, p, fwd);
+      right.crossVectors(fwd, this.upAxis).normalize();
+
+      this.tempMatrix.lookAt(p, lookTarget.copy(p).add(fwd), this.upAxis);
+      quat.setFromRotationMatrix(this.tempMatrix);
+      this.tempPos.set(p.x, p.y + 0.05, p.z);
+      mtx.compose(this.tempPos, quat, scale);
+      sleepers.setMatrixAt(i, mtx);
+
+      if (i % 4 === 0 || i === sleeperCount - 1) {
+        railLeftPts.push(
+          new THREE.Vector3(p.x - right.x * gaugeHalf, p.y + 0.15, p.z - right.z * gaugeHalf),
+        );
+        railRightPts.push(
+          new THREE.Vector3(p.x + right.x * gaugeHalf, p.y + 0.15, p.z + right.z * gaugeHalf),
+        );
+      }
+    }
+    sleepers.instanceMatrix.needsUpdate = true;
+
+    const railMat = new THREE.MeshStandardMaterial({
+      color: '#9ca3af',
+      roughness: 0.34,
+      metalness: 0.82,
+    });
+    const railL = new THREE.Mesh(
+      new THREE.TubeGeometry(
+        new THREE.CatmullRomCurve3(railLeftPts),
+        Math.min(220, railLeftPts.length * 2),
+        0.055,
+        5,
+        false,
+      ),
+      railMat,
+    );
+    const railR = new THREE.Mesh(
+      new THREE.TubeGeometry(
+        new THREE.CatmullRomCurve3(railRightPts),
+        Math.min(220, railRightPts.length * 2),
+        0.055,
+        5,
+        false,
+      ),
+      railMat,
+    );
+
+    const trackGroup = new THREE.Group();
+    trackGroup.name = 'Metro6_SteelRails_Sleepers';
+    trackGroup.add(sleepers, railL, railR);
+    scene.add(trackGroup);
+  }
+
+  private instantiateCarriage(
+    template: THREE.Object3D,
+    isTailEnd: boolean,
+    lampBucket: THREE.MeshStandardMaterial[] | null,
+    addContactShadow: boolean,
+  ): THREE.Group {
     const group = new THREE.Group();
     const clone = template.clone(true);
     if (isTailEnd) {
@@ -465,13 +591,10 @@ export class TransitSystem {
         if (copy.name.includes('WindowGlow')) {
           this.windowGlowMats.push(copy);
         } else if (copy.name.includes('Headlight')) {
-          if (isTailEnd) {
-            copy.color.set('#fca5a5');
-            copy.emissive.set('#ef4444');
-            this.tailLightMats.push(copy);
-          } else {
-            this.headLightMats.push(copy);
+          if (lampBucket) {
+            lampBucket.push(copy);
           }
+          this.headLightMats.push(copy);
         } else if (copy.name.includes('Taillight')) {
           this.tailLightMats.push(copy);
         } else if (copy.name.includes('LedSign')) {
@@ -481,6 +604,12 @@ export class TransitSystem {
       });
       node.material = Array.isArray(node.material) ? clonedMats : clonedMats[0];
     });
+
+    if (addContactShadow) {
+      const shadow = createContactShadowDecal(3.2, 14.4, 0.78);
+      shadow.position.y = 0.14;
+      group.add(shadow);
+    }
 
     group.add(clone);
     return group;

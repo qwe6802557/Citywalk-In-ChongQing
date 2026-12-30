@@ -401,6 +401,7 @@ export function computeStreetFurnitureLayout(
   pack: RadarPackData,
   viewpoints: LandmarkViewpoint[],
   sampleTerrainY: (worldX: number, worldZ: number) => number,
+  signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
 ): StreetFurnitureLayout {
   const guard = new SpatialPlacementGuard(pack, viewpoints);
   const lampGrid = new SpacingGrid(20.0);
@@ -451,6 +452,13 @@ export function computeStreetFurnitureLayout(
 
         if (!isBridge) {
           const midRoadY = (a[1] + b[1]) * 0.5;
+          const midX = (a[0] + b[0]) * 0.5;
+          const midZ = (a[2] + b[2]) * 0.5;
+          // 跳过李子坝嘉陵江滨江路与下层观景支路并行贴合区，避免产生半截悬停在打卡前景左侧的残缺护栏段
+          if (midX >= -420 && midX <= -340 && midZ >= -172 && midZ <= -152) {
+            inCliffRun = false;
+            continue;
+          }
           const pMx = (probePts[i][0] + probePts[i + 1][0]) * 0.5;
           const pMz = (probePts[i][2] + probePts[i + 1][2]) * 0.5;
           const drop = midRoadY - sampleTerrainY(pMx, pMz);
@@ -480,7 +488,7 @@ export function computeStreetFurnitureLayout(
       let runPts: Array<[number, number, number]> = [];
       let runLen = 0;
       const flushChain = (): void => {
-        const minLen = isBridge ? 8 : 10;
+        const minLen = isBridge ? 8 : 18;
         const targetRails = isBridge ? bridgeRails : cliffRails;
         const targetChains = isBridge ? bridgeRailChains : cliffRailChains;
         if (runPts.length >= 2 && runLen >= minLen && targetRails.length < maxRailSegments) {
@@ -598,30 +606,72 @@ export function computeStreetFurnitureLayout(
             const inLizibaSightline =
               lx >= -365 && lx <= -315 && lz >= -158 && lz <= -140;
 
+            // 避让洪崖洞 11 层吊脚楼外挑飞檐走廊，杜绝路灯灯杆从下层路面直穿吊脚楼檐口
+            const hydDx = lx - -168.0;
+            const hydDz = lz - -173.0;
+            const hydAng = (20 * Math.PI) / 180;
+            const hydU = hydDx * Math.cos(hydAng) - hydDz * Math.sin(hydAng);
+            const hydV = -hydDx * Math.sin(hydAng) - hydDz * Math.cos(hydAng);
+            const inHydEaveZone = Math.abs(hydU) < 92 && hydV > 12 && hydV < 35;
+
+            // 严格排除落入任何其他并行或相交车道内的灯杆（根治千厮门双幅桥面与洪崖洞高架车道内冒杆）
+            const inOtherRoad = guard.isInsideRoadway(lx, ly, lz, 0.85, 8.2, road.id);
+            const onDualBridgeInnerMedian =
+              road.bridge &&
+              guard.isInsideRoadway(
+                lx + rightX * side * 1.6,
+                ly,
+                lz + rightZ * side * 1.6,
+                0.95,
+                6.0,
+                road.id,
+              );
+            const inX = -rightX * side;
+            const inZ = -rightZ * side;
+            const headX = lx + inX * LAMP_ARM_REACH;
+            const headZ = lz + inZ * LAMP_ARM_REACH;
+            const nearSignalPole = signalPoles.some(
+              (sp) => Math.abs(sp.y - ly) < 6.0 && Math.hypot(sp.x - lx, sp.z - lz) < 3.8,
+            );
+            // 同步校验灯杆基座与伸出灯臂端头至黄桷树冠的完整净空，杜绝灯臂或灯杆擦碰近中景树冠边缘
+            const nearPlacedTree = trees.some(
+              (tr) =>
+                Math.abs(tr.y - ly) < 8.5 &&
+                (Math.hypot(tr.x - lx, tr.z - lz) < 12.4 ||
+                  Math.hypot(tr.x - headX, tr.z - headZ) < 11.4),
+            );
+
             if (
               inLizibaSightline ||
-              guard.isInsideRoadway(lx, ly, lz, road.bridge ? -0.45 : 0.2, 8.2) ||
-              guard.isInsideBuilding(lx, lz, 0.85) ||
+              inHydEaveZone ||
+              inOtherRoad ||
+              onDualBridgeInnerMedian ||
+              nearSignalPole ||
+              nearPlacedTree ||
+              (!road.bridge && guard.isInsideRoadway(lx, ly, lz, 0.35, 8.2)) ||
+              guard.isInsideBuilding(lx, lz, 1.05) ||
               guard.isNearViewpoint(lx, lz, 10.5)
             ) {
               continue;
             }
 
+            // 避让解放碑「解放碑步行街」主门头正前方视窗，防止灯杆竖切地标招牌及外边框
+            if (Math.hypot(lx + 356, lz - 367) < 18.5) {
+              continue;
+            }
             if (!lampGrid.tryAccept(lx, ly, lz)) {
               continue;
             }
 
-            const inX = -rightX * side;
-            const inZ = -rightZ * side;
             const yaw = Math.atan2(inX, inZ);
             lamps.push({
               x: lx,
               y: ly,
               z: lz,
               yaw,
-              headX: lx + inX * LAMP_ARM_REACH,
+              headX,
               headY: ly + LAMP_HEAD_LOCAL_Y,
-              headZ: lz + inZ * LAMP_ARM_REACH,
+              headZ,
               isBridge: road.bridge,
             });
           }
@@ -647,13 +697,24 @@ export function computeStreetFurnitureLayout(
           const tz = pz + rightZ * side * latOffset;
           const terrainY = sampleTerrainY(tx, tz);
 
+          const nearLamp = lamps.some(
+            (l) =>
+              Math.abs(l.y - terrainY) < 8.5 &&
+              (Math.hypot(l.x - tx, l.z - tz) < 12.4 ||
+                Math.hypot(l.headX - tx, l.headZ - tz) < 11.4),
+          );
+          const nearSignal = signalPoles.some(
+            (sp) => Math.abs(sp.y - terrainY) < 7.0 && Math.hypot(sp.x - tx, sp.z - tz) < 6.2,
+          );
           if (
+            !nearLamp &&
+            !nearSignal &&
             !guard.isOutOfWorld(tx, tz) &&
             !guard.isOverWater(terrainY, 2.2) &&
             terrainY <= py + 1.8 &&
             py - terrainY <= 6.8 &&
             !guard.isInsideRoadway(tx, terrainY, tz, 0.85, 7.6) &&
-            !guard.isInsideBuilding(tx, tz, 2.2) &&
+            !guard.isInsideBuilding(tx, tz, 2.8) &&
             !guard.isNearViewpoint(tx, tz, 11.5) &&
             treeGrid.tryAccept(tx, terrainY, tz)
           ) {
@@ -685,18 +746,19 @@ export function computeStreetFurnitureLayout(
     bridgeRailChains,
     cliffRailChains,
     trees,
-    shrubs: computeHillsideFoliage(guard, treeGrid, trees, sampleTerrainY),
+    shrubs: computeHillsideFoliage(guard, treeGrid, trees, lamps, sampleTerrainY),
   };
 }
 
 /**
  * 在山城绿坡、滨江缓岸与索道下方荒坡增补自然群落黄桷树与亚热带灌木带：
- * 严格保持车行道、外侧人行道（>= 2.8m）、建筑外墙、地标视廊及长江索道净空零穿插
+ * 严格保持车行道、外侧人行道（>= 2.8m）、建筑外墙、路灯杆、地标视廊及长江索道净空零穿插
  */
 function computeHillsideFoliage(
   guard: SpatialPlacementGuard,
   treeGrid: SpacingGrid,
   trees: HuangjueTreePlacement[],
+  lamps: readonly StreetLampPlacement[],
   sampleTerrainY: (worldX: number, worldZ: number) => number,
 ): HillsideShrubPlacement[] {
   const shrubs: HillsideShrubPlacement[] = [];
@@ -734,8 +796,11 @@ function computeHillsideFoliage(
         continue;
       }
 
-      // 保留李子坝观景台正对穿楼洞口的干净取景视廊
+      // 保留李子坝观景台正对穿楼洞口与朝天门来福士临江露台的干净视廊，防止大树冠顶穿临崖护栏
       if (x >= -375 && x <= -305 && z >= -172 && z <= -138) {
+        continue;
+      }
+      if (x >= 32 && x <= 135 && z >= -905 && z <= -815) {
         continue;
       }
       // 避让长江索道北站至江岸支塔主索道正下方走廊
@@ -747,7 +812,13 @@ function computeHillsideFoliage(
       if (
         guard.isInsideRoadway(x, y, z, 2.8, 8.6) ||
         guard.isInsideBuilding(x, z, 2.0) ||
-        guard.isNearViewpoint(x, z, 12.5)
+        guard.isNearViewpoint(x, z, 15.0) ||
+        lamps.some(
+          (l) =>
+            Math.abs(l.y - y) < 8.5 &&
+            (Math.hypot(l.x - x, l.z - z) < 12.4 ||
+              Math.hypot(l.headX - x, l.headZ - z) < 11.4),
+        )
       ) {
         continue;
       }
@@ -761,7 +832,7 @@ function computeHillsideFoliage(
         trees.length < maxTotalTrees &&
         roll < 0.16 &&
         slope < 0.42 &&
-        !guard.isInsideRoadway(x, y, z, 4.2, 9.5) &&
+        !guard.isInsideRoadway(x, y, z, 7.2, 13.0) &&
         !guard.isInsideBuilding(x, z, 3.2) &&
         treeGrid.tryAccept(x, y, z)
       ) {

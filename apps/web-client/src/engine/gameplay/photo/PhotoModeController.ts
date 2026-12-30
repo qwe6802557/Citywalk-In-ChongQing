@@ -61,6 +61,9 @@ export class PhotoModeController {
   private readonly projScreenMat = new THREE.Matrix4();
   private readonly landmarkVec = new THREE.Vector3();
   private readonly ndcVec = new THREE.Vector3();
+  private readonly wallRaycaster = new THREE.Raycaster();
+  private readonly wallRayDir = new THREE.Vector3();
+  private readonly prevCamPos = new THREE.Vector3();
 
   private readonly unlockedIds: Set<string>;
   private framedLandmark: PhotoAlbumLandmark | null = null;
@@ -139,6 +142,7 @@ export class PhotoModeController {
     camera: THREE.PerspectiveCamera,
     input: PhotoMoveInput,
     sampleGroundY: (x: number, z: number) => number,
+    occluders: readonly THREE.Object3D[] = [],
   ): void {
     if (this.bannerTimerSec > 0) {
       this.bannerTimerSec = Math.max(0, this.bannerTimerSec - dt);
@@ -167,6 +171,7 @@ export class PhotoModeController {
     this.rightVec.set(Math.cos(input.yaw), 0, -Math.sin(input.yaw)).normalize();
 
     const moveSpeed = input.sprint ? 28 : 13;
+    this.prevCamPos.copy(this.camPos);
     this.camPos.addScaledVector(this.forwardVec, input.forward * moveSpeed * dt);
     this.camPos.addScaledVector(this.rightVec, input.right * moveSpeed * dt);
     this.camPos.y += input.up * moveSpeed * 0.78 * dt;
@@ -181,6 +186,24 @@ export class PhotoModeController {
     const minGroundY = sampleGroundY(this.camPos.x, this.camPos.z) + 0.9;
     if (this.camPos.y < minGroundY) {
       this.camPos.y = minGroundY;
+    }
+
+    // 检测自由镜头移动路径与建筑墙体碰撞，提前保留 1.1m 安全间距杜绝穿入楼内黑墙
+    if (occluders.length > 0) {
+      this.wallRayDir.subVectors(this.camPos, this.prevCamPos);
+      const stepLen = this.wallRayDir.length();
+      if (stepLen > 0.01) {
+        this.wallRayDir.divideScalar(stepLen);
+        this.wallRaycaster.firstHitOnly = true;
+        this.wallRaycaster.set(this.prevCamPos, this.wallRayDir);
+        this.wallRaycaster.near = 0.05;
+        this.wallRaycaster.far = stepLen + 1.15;
+        const hits = this.wallRaycaster.intersectObjects(occluders as THREE.Object3D[], false);
+        if (hits.length > 0) {
+          const safeDist = Math.max(0, hits[0].distance - 1.15);
+          this.camPos.copy(this.prevCamPos).addScaledVector(this.wallRayDir, safeDist);
+        }
+      }
     }
 
     camera.position.copy(this.camPos);

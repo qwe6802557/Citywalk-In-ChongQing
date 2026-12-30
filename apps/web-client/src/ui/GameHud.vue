@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { LocomotionMode } from '@chongqing/protocol';
 import type { DrivableVehicleId } from '@/engine/entities/vehicle/VehicleCatalog';
 import type { PhotoFilterId } from '@/engine/gameplay/photo/PhotoCatalog';
@@ -44,7 +44,14 @@ const emit = defineEmits<{
   clearRadarWaypoint: [];
 }>();
 
-const centerInteractHint = computed(() => {
+const transitTopBanner = computed(() => {
+  if (props.snapshot.mode !== LocomotionMode.Transit || !props.snapshot.transitRideLabel) {
+    return '';
+  }
+  return `${props.snapshot.transitRideLabel} · [T] 换乘 · [F] 返回`;
+});
+
+const lowerInteractHint = computed(() => {
   if (
     props.snapshot.vehicleFlipped &&
     props.snapshot.nearHeroVehicle &&
@@ -52,13 +59,41 @@ const centerInteractHint = computed(() => {
   ) {
     return '载具侧翻 · 按 [U] 一键扶正并道路救援';
   }
-  if (props.snapshot.mode === LocomotionMode.Transit) {
-    return `${props.snapshot.transitRideLabel} · [T] 换乘 · [F] 返回`;
-  }
   if (props.snapshot.mode === LocomotionMode.OnFoot && props.snapshot.canToggleVehicle) {
     return `[F] 驾驶${props.snapshot.vehicleName} · [G] 换车`;
   }
   return '';
+});
+
+const gearIndicator = computed<'R' | 'N' | 'D'>(() => {
+  if (props.snapshot.vehicleForwardSpeedMs < -0.45) {
+    return 'R';
+  }
+  if (props.snapshot.speedKmh < 1.2) {
+    return 'N';
+  }
+  return 'D';
+});
+
+const vehicleToastVisible = ref(false);
+let vehicleToastTimer = 0;
+
+watch(
+  () => props.snapshot.vehicleSwitchToastSeq,
+  (nextSeq) => {
+    if (nextSeq <= 0) {
+      return;
+    }
+    vehicleToastVisible.value = true;
+    window.clearTimeout(vehicleToastTimer);
+    vehicleToastTimer = window.setTimeout(() => {
+      vehicleToastVisible.value = false;
+    }, 2400);
+  },
+);
+
+onBeforeUnmount(() => {
+  window.clearTimeout(vehicleToastTimer);
 });
 
 const showDamageStrip = computed(
@@ -133,12 +168,43 @@ const showSpeedometer = computed(
       </div>
     </header>
 
-    <div class="hud-center-lower">
+    <transition name="fade">
+      <div
+        v-if="transitTopBanner && !snapshot.menuOpen && snapshot.timeTrial.state === 'idle'"
+        class="transit-top-pill"
+      >
+        {{ transitTopBanner }}
+      </div>
+    </transition>
+
+    <transition name="fade">
+      <div v-if="vehicleToastVisible && !snapshot.menuOpen" class="vehicle-switch-toast">
+        <span class="toast-kicker">山城车库 · [G]</span>
+        <strong class="toast-name">{{ snapshot.vehicleName }}</strong>
+      </div>
+    </transition>
+
+    <div class="hud-lower-dock">
       <transition name="fade">
-        <div v-if="centerInteractHint && !snapshot.menuOpen" class="interact-chip">
-          {{ centerInteractHint }}
+        <div v-if="lowerInteractHint && !snapshot.menuOpen" class="interact-chip">
+          {{ lowerInteractHint }}
         </div>
       </transition>
+
+      <div
+        v-if="!snapshot.pointerLocked && !snapshot.menuOpen"
+        class="whisper-hint"
+      >
+        <template v-if="snapshot.mode === LocomotionMode.Driving">
+          <kbd>WASD</kbd> 驾驶 · <kbd>Space</kbd> 手刹漂移 · <kbd>Q</kbd> 电台 · <kbd>H</kbd> 车灯 · <kbd>U</kbd> 救援
+        </template>
+        <template v-else-if="snapshot.mode === LocomotionMode.Transit">
+          点击画面自由环视 · 按 <kbd>T</kbd> 切换观光路线 · <kbd>F</kbd> 返回街区
+        </template>
+        <template v-else>
+          点击画面自由环视 · 按 <kbd>Tab</kbd> 打开地标巡礼与昼夜控制
+        </template>
+      </div>
     </div>
 
     <footer class="hud-bottom">
@@ -149,13 +215,6 @@ const showSpeedometer = computed(
         @set-canvas-waypoint="(pt) => emit('setRadarWaypoint', pt)"
         @clear-waypoint="emit('clearRadarWaypoint')"
       />
-
-      <div
-        v-if="!snapshot.pointerLocked && !snapshot.menuOpen"
-        class="whisper-hint"
-      >
-        点击画面自由环视 · 按 <kbd>Tab</kbd> 打开地标巡礼与昼夜控制
-      </div>
 
       <div class="speed-cluster" :class="{ 'is-hidden': !showSpeedometer && !showDamageStrip }">
         <div v-if="showDamageStrip" class="integrity-strip">
@@ -196,13 +255,14 @@ const showSpeedometer = computed(
           </span>
           <span
             v-if="snapshot.mode === LocomotionMode.Driving"
-            class="indicator-tag"
+            class="indicator-tag is-beam-pill"
             :class="{ 'is-lit': snapshot.headlightsOn }"
             title="远光车灯 [H]"
           >
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9">
               <path d="M13 6c3.5 0 6 2.5 6 6s-2.5 6-6 6h-2V6h2zM3 9h5M3 12h5M3 15h5" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
+            <span>远光</span>
           </span>
           <span v-if="snapshot.mode === LocomotionMode.Driving" class="drive-tag">
             {{ snapshot.vehicleDrivetrainLabel }}
@@ -211,6 +271,13 @@ const showSpeedometer = computed(
         </div>
 
         <div class="speed-readout">
+          <span
+            v-if="snapshot.mode === LocomotionMode.Driving"
+            class="gear-badge"
+            :class="`is-${gearIndicator.toLowerCase()}`"
+          >
+            {{ gearIndicator }}
+          </span>
           <span class="speed-num">{{ snapshot.speedKmh.toFixed(0) }}</span>
           <span class="speed-unit">KM/H</span>
         </div>
@@ -308,29 +375,83 @@ const showSpeedometer = computed(
   background: rgba(10, 15, 28, 0.72);
 }
 
-.hud-center-lower {
-  margin-top: auto;
-  margin-bottom: 14px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-}
-
-.interact-chip {
+.transit-top-pill {
+  position: fixed;
+  top: 22px;
+  left: 50%;
+  transform: translateX(-50%);
   padding: 7px 16px;
-  border-radius: 6px;
-  background: rgba(9, 14, 24, 0.72);
+  border-radius: 999px;
+  background: rgba(9, 14, 24, 0.78);
   backdrop-filter: blur(10px);
-  border: 1px solid rgba(245, 158, 11, 0.36);
-  color: rgba(254, 243, 199, 0.96);
+  border: 1px solid rgba(52, 211, 153, 0.44);
+  color: rgba(236, 253, 245, 0.96);
   font-size: 12.5px;
   font-weight: 500;
   letter-spacing: 0.04em;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  z-index: 16;
+}
+
+.vehicle-switch-toast {
+  position: fixed;
+  top: 72px;
+  right: 26px;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 15px;
+  border-radius: 9px;
+  background: rgba(9, 14, 24, 0.82);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(245, 158, 11, 0.44);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 17;
+}
+
+.toast-kicker {
+  font-family: var(--cq-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--cq-accent-amber);
+}
+
+.toast-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.hud-lower-dock {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 560px);
+  z-index: 12;
+}
+
+.interact-chip {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(9, 14, 24, 0.78);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  color: rgba(254, 243, 199, 0.96);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
 }
 
 .hud-bottom {
+  margin-top: auto;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -338,15 +459,15 @@ const showSpeedometer = computed(
 }
 
 .whisper-hint {
-  margin-bottom: 4px;
   padding: 5px 12px;
   border-radius: 6px;
-  background: rgba(9, 14, 24, 0.62);
+  background: rgba(9, 14, 24, 0.68);
   backdrop-filter: blur(8px);
-  border: 1px solid rgba(248, 250, 252, 0.12);
+  border: 1px solid rgba(248, 250, 252, 0.14);
   font-size: 11.5px;
   letter-spacing: 0.04em;
-  color: rgba(241, 245, 249, 0.86);
+  white-space: nowrap;
+  color: rgba(241, 245, 249, 0.9);
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
 }
 
@@ -366,14 +487,40 @@ const showSpeedometer = computed(
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
-  margin-right: 36px;
   padding: 8px 14px;
   border-radius: 8px;
-  background: rgba(9, 14, 24, 0.56);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(248, 250, 252, 0.12);
+  background: rgba(9, 14, 24, 0.62);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(248, 250, 252, 0.14);
   transition: opacity 220ms ease;
   text-shadow: 0 2px 12px rgba(2, 6, 23, 0.85);
+}
+
+.gear-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  font-size: 13px;
+  font-weight: 700;
+  align-self: center;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+}
+
+.gear-badge.is-n {
+  background: rgba(148, 163, 184, 0.18);
+  border-color: rgba(148, 163, 184, 0.42);
+  color: #cbd5e1;
+}
+
+.gear-badge.is-r {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fecaca;
 }
 
 .speed-cluster.is-hidden {
@@ -399,12 +546,24 @@ const showSpeedometer = computed(
 .indicator-tag {
   display: inline-flex;
   align-items: center;
-  color: rgba(148, 163, 184, 0.55);
+  gap: 4px;
+  color: rgba(148, 163, 184, 0.65);
+}
+
+.indicator-tag.is-beam-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(9, 14, 24, 0.56);
+  border: 1px solid rgba(148, 163, 184, 0.24);
 }
 
 .indicator-tag.is-lit {
   color: var(--cq-accent-amber);
-  filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.55));
+  border-color: rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.14);
+  filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.45));
 }
 
 .indicator-tag.is-rain {
@@ -415,29 +574,35 @@ const showSpeedometer = computed(
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 4px;
-  width: 100%;
-  margin-bottom: 2px;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(9, 13, 22, 0.68);
+  border: 1px solid rgba(248, 250, 252, 0.16);
+  margin-bottom: 3px;
 }
 
 .integrity-label {
   font-family: var(--cq-font-mono);
-  font-size: 10px;
+  font-size: 10.5px;
+  font-weight: 600;
   letter-spacing: 0.06em;
-  color: rgba(241, 245, 249, 0.85);
+  color: rgba(248, 250, 252, 0.94);
 }
 
 .integrity-track {
-  width: 122px;
-  height: 4px;
+  width: 128px;
+  height: 6px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.26);
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(248, 250, 252, 0.22);
   overflow: hidden;
 }
 
 .integrity-fill {
   height: 100%;
   border-radius: 999px;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
   transition: width 160ms ease, background-color 180ms ease;
 }
 

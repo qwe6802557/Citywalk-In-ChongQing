@@ -21,8 +21,6 @@ interface FabricMapSet {
 interface SkeletalSlot {
   gender: PedestrianGender;
   root: THREE.Object3D;
-  meshes: THREE.Mesh[];
-  castsShadow: boolean;
   mixer: THREE.AnimationMixer;
   actions: Record<ActionKey, THREE.AnimationAction>;
   strideMeters: { primary: number; relaxed: number };
@@ -36,8 +34,8 @@ interface SkeletalSlot {
 }
 
 /**
- * 现代男女双性别近距真实骨骼蒙皮 NPC 对象池（7 男 + 7 女共 14 槽，单 SkinnedMesh + 22 核心骨）
- * 采用真实 Mixamo 人类动捕重定向与步长精确对齐（零滑步），26m 内开启实时投影、26–54m 自动关闭投影兼顾视野覆盖与帧率
+ * 现代男女双性别近距真实骨骼蒙皮 NPC 对象池（10 男 + 10 女共 20 槽，单 SkinnedMesh + 22 核心骨）
+ * 采用真实 Mixamo 人类动捕重定向与步长精确对齐（零滑步），方向影由 PedestrianCrowdRenderer 刚体代理统一投射以绕过 WebGPU 蒙皮阴影缺陷并稳保帧率
  */
 export class NearSkeletalNpcPool {
   private readonly slots: SkeletalSlot[] = [];
@@ -45,8 +43,7 @@ export class NearSkeletalNpcPool {
   private readonly activeMark = new Set<number>();
   private readonly sharedTextures: THREE.Texture[] = [];
 
-  private static readonly SLOTS_PER_GENDER = 7;
-  private static readonly SHADOW_CUTOFF_SQ = 26 * 26;
+  private static readonly SLOTS_PER_GENDER = 10;
 
   public async load(scene: THREE.Scene, assetLoader: AssetLoader): Promise<void> {
     const [maleGltf, femaleGltf] = await Promise.all([
@@ -211,15 +208,6 @@ export class NearSkeletalNpcPool {
     slot.root.rotation.y = params.yaw;
     slot.root.scale.setScalar(params.heightScale);
 
-    // 仅 26m 内开启实时阴影投射，中距骨骼模型免阴影通道以稳保 50+ FPS
-    const wantShadow = params.distSq <= NearSkeletalNpcPool.SHADOW_CUTOFF_SQ;
-    if (wantShadow !== slot.castsShadow) {
-      slot.castsShadow = wantShadow;
-      for (const m of slot.meshes) {
-        m.castShadow = wantShadow;
-      }
-    }
-
     if (desiredKey !== slot.activeKey) {
       const prevAction = slot.actions[slot.activeKey];
       const nextAction = slot.actions[desiredKey];
@@ -312,7 +300,6 @@ export class NearSkeletalNpcPool {
       const cloned = SkeletonUtils.clone(sourceScene);
       cloned.visible = false;
 
-      const meshes: THREE.Mesh[] = [];
       let jacketMat: THREE.MeshStandardMaterial | null = null;
       let innerMat: THREE.MeshStandardMaterial | null = null;
       let pantsMat: THREE.MeshStandardMaterial | null = null;
@@ -322,9 +309,9 @@ export class NearSkeletalNpcPool {
         if (!(node instanceof THREE.Mesh)) {
           return;
         }
-        node.castShadow = true;
+        // WebGPU 阴影覆盖通道下 SkinnedMesh 不产出深度，统一交由刚体分体代理投射以彻底消除近景无影与冗余蒙皮开销
+        node.castShadow = false;
         node.receiveShadow = false;
-        meshes.push(node);
         if (node instanceof THREE.SkinnedMesh) {
           node.frustumCulled = false;
         }
@@ -387,8 +374,6 @@ export class NearSkeletalNpcPool {
       this.slots.push({
         gender,
         root: cloned,
-        meshes,
-        castsShadow: true,
         mixer,
         actions,
         strideMeters,

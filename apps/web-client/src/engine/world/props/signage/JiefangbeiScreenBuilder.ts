@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   abs,
+  cameraPosition,
   clamp,
   cos,
   float,
@@ -8,6 +9,7 @@ import {
   length,
   mix,
   positionLocal,
+  positionWorld,
   pow,
   sin,
   smoothstep,
@@ -83,7 +85,7 @@ export class JiefangbeiScreenBuilder {
     group.position.set(-360.6 + nx * 0.72, 106.8, 319.3 + nz * 0.72);
     group.rotation.y = yaw;
 
-    // 深色金属外框（营造裸眼 3D 内凹景深框体感）
+    // 深色金属外框与后置结构支撑梁（与商厦主体立面紧密咬合，消除大屏边缘凌空感）
     const bezelGeo = new THREE.BoxGeometry(screenW + 1.1, screenH + 1.1, 0.75);
     const bezelMat = new THREE.MeshStandardMaterial({
       color: '#111827',
@@ -94,7 +96,16 @@ export class JiefangbeiScreenBuilder {
     bezelMesh.position.z = -0.38;
     group.add(bezelMesh);
 
-    // 裸眼 3D 巨屏主画布：内凹透视空间网格 + 跃出画面边缘的立体赛博波环 + 真实 LED 像素扫描栅格
+    const strutGeo = new THREE.BoxGeometry(0.42, 0.42, 1.8);
+    for (const sx of [-screenW * 0.36, screenW * 0.36]) {
+      for (const sy of [-screenH * 0.34, screenH * 0.34]) {
+        const strut = new THREE.Mesh(strutGeo, bezelMat);
+        strut.position.set(sx, sy, -1.25);
+        group.add(strut);
+      }
+    }
+
+    // 裸眼 3D 巨屏主画布：8D 山城流动山江光浪 + 斜拉桥全息丝带 + 建筑级 LED 细密像素灯栅
     const screenGeo = new THREE.PlaneGeometry(screenW, screenH);
     const uTime = this.uTime;
     const uDusk = this.uDusk;
@@ -103,50 +114,61 @@ export class JiefangbeiScreenBuilder {
     const centered = pUv.sub(vec2(0.5, 0.5)).mul(vec2(screenW / screenH, 1.0));
     const r = length(centered);
 
-    // 透视隧道网格营造强纵深裸眼 3D 室腔错觉
-    const tunnelDepth = float(0.65).div(r.add(0.18)).add(uTime.mul(0.85));
-    const depthGrid = float(1.0).sub(smoothstep(0.06, 0.16, abs(fract(tunnelDepth).sub(0.5))));
+    // 透视建筑地平线纵深网格营造裸眼 3D 空间室腔
+    const perspY = abs(pUv.y.sub(0.46)).add(0.14);
+    const horizDepth = float(0.28).div(perspY).add(uTime.mul(0.55));
+    const depthGrid = float(1.0).sub(smoothstep(0.06, 0.16, abs(fract(horizDepth).sub(0.5))));
     const radialLines = float(1.0).sub(
       smoothstep(
         0.04,
-        0.12,
-        abs(fract(centered.x.mul(5.0).add(centered.y.mul(5.0))).sub(0.5)),
+        0.13,
+        abs(fract(centered.x.div(perspY.mul(1.8)).mul(1.6)).sub(0.5)),
       ),
     );
 
-    // 双频立体全息能量环与横向扫描光浪
-    const ringWaveA = pow(
-      clamp(float(1.0).sub(abs(r.sub(sin(uTime.mul(1.1)).mul(0.14).add(0.32))).mul(12.0)), 0.0, 1.0),
+    // 非对称双层赛博山城流光丝带与跨江光弧（告别同心靶环占位感）
+    const waveCurveA = sin(pUv.x.mul(7.5).sub(uTime.mul(1.25))).mul(0.16)
+      .add(cos(pUv.x.mul(3.4).add(uTime.mul(0.6))).mul(0.08))
+      .add(0.52);
+    const ribbonWaveA = pow(
+      clamp(float(1.0).sub(abs(pUv.y.sub(waveCurveA)).mul(7.5)), 0.0, 1.0),
+      1.8,
+    );
+    const waveCurveB = cos(pUv.x.mul(9.2).add(uTime.mul(1.0))).mul(0.14)
+      .add(sin(pUv.x.mul(4.6).sub(uTime.mul(0.8))).mul(0.06))
+      .add(0.42);
+    const ribbonWaveB = pow(
+      clamp(float(1.0).sub(abs(pUv.y.sub(waveCurveB)).mul(8.8)), 0.0, 1.0),
       2.0,
     );
-    const ringWaveB = pow(
-      clamp(float(1.0).sub(abs(r.sub(cos(uTime.mul(0.85)).mul(0.18).add(0.48))).mul(10.0)), 0.0, 1.0),
-      2.2,
-    );
+    const horizonPulse = pow(clamp(float(1.0).sub(r.mul(1.15)), 0.0, 1.0), 2.2);
     const scanBand = pow(
-      clamp(float(1.0).sub(abs(pUv.y.sub(fract(uTime.mul(0.24)))).mul(9.0)), 0.0, 1.0),
+      clamp(float(1.0).sub(abs(pUv.y.sub(fract(uTime.mul(0.22)))).mul(10.0)), 0.0, 1.0),
       2.0,
     );
 
-    // 真实 LED 巨幕细密像素灯栅（杜绝平涂发光）
+    // 真实 LED 巨幕细密像素灯栅（中远景随距离平滑淡出防 720p 摩尔纹混叠）
+    const screenViewDist = length(cameraPosition.sub(positionWorld));
+    const ledDistFade = float(1.0).sub(smoothstep(22.0, 72.0, screenViewDist));
     const ledH = float(1.0).sub(smoothstep(0.18, 0.38, abs(fract(pUv.y.mul(48.0)).sub(0.5))));
     const ledV = float(1.0).sub(smoothstep(0.18, 0.38, abs(fract(pUv.x.mul(88.0)).sub(0.5))));
-    const ledMask = ledH.mul(ledV.mul(0.55).add(0.45));
+    const ledMask = mix(float(1.0), ledH.mul(ledV.mul(0.55).add(0.45)), ledDistFade);
 
     // 内凹 3D 白色边界框线强化“出屏”视错觉
     const frameEdgeX = smoothstep(0.455, 0.472, abs(pUv.x.sub(0.5)));
     const frameEdgeY = smoothstep(0.44, 0.468, abs(pUv.y.sub(0.5)));
     const innerFrame = clamp(frameEdgeX.add(frameEdgeY), 0.0, 1.0);
 
-    const holoCol = vec3(0.02, 0.06, 0.16)
-      .add(vec3(0.04, 0.72, 1.0).mul(depthGrid).mul(0.62))
-      .add(vec3(0.62, 0.22, 0.96).mul(radialLines).mul(0.24))
-      .add(vec3(1.0, 0.72, 0.22).mul(ringWaveA).mul(1.25))
-      .add(vec3(0.06, 0.94, 0.82).mul(ringWaveB).mul(1.05))
-      .add(vec3(0.98, 0.28, 0.68).mul(scanBand).mul(0.55))
+    const holoCol = vec3(0.018, 0.055, 0.14)
+      .add(vec3(0.04, 0.64, 0.96).mul(depthGrid).mul(0.46))
+      .add(vec3(0.46, 0.20, 0.88).mul(radialLines).mul(0.22))
+      .add(vec3(0.08, 0.52, 0.95).mul(horizonPulse).mul(0.32))
+      .add(vec3(1.0, 0.62, 0.14).mul(ribbonWaveA).mul(1.18))
+      .add(vec3(0.04, 0.92, 0.84).mul(ribbonWaveB).mul(1.08))
+      .add(vec3(0.96, 0.24, 0.62).mul(scanBand).mul(0.44))
       .add(vec3(0.92, 0.96, 1.0).mul(innerFrame).mul(0.42));
 
-    const toneMapped = holoCol.div(holoCol.add(vec3(0.62, 0.62, 0.62))).mul(1.38);
+    const toneMapped = holoCol.div(holoCol.add(vec3(0.68, 0.68, 0.68))).mul(1.26);
 
     const screenMat = new MeshStandardNodeMaterial({
       color: '#0b1220',
@@ -163,27 +185,29 @@ export class JiefangbeiScreenBuilder {
     group.add(screenMesh);
 
     this.root.add(group);
-    this.disposables.push(bezelGeo, bezelMat, screenGeo, screenMat);
+    this.disposables.push(bezelGeo, bezelMat, strutGeo, screenGeo, screenMat);
   }
 
   private buildStorefrontColonnades(): void {
     const uDusk = this.uDusk;
 
-    // 步行街商厦 1F–2F 通透玻璃橱窗暖光带（带立柱分隔与室内渐变层次）
+    // 步行街商厦 1F–2F 通透玻璃橱窗暖金纵深光带（克制自发光防奶白过曝，加入水平陈列明暗节奏）
     const mullionX = float(1.0).sub(smoothstep(0.36, 0.46, abs(fract(positionLocal.x.mul(0.32)).sub(0.5))));
     const transomY = float(1.0).sub(smoothstep(0.38, 0.47, abs(fract(uv().y.mul(2.0)).sub(0.5))));
-    const warmGrad = mix(vec3(1.0, 0.66, 0.28), vec3(1.0, 0.90, 0.68), uv().y);
+    const bayDepth = sin(positionLocal.x.mul(0.52)).mul(0.22).add(0.78);
+    const warmGrad = mix(vec3(0.96, 0.56, 0.16), vec3(1.0, 0.80, 0.46), uv().y);
 
     const storeMat = new MeshStandardNodeMaterial({
       color: '#1e293b',
       roughness: 0.16,
-      metalness: 0.42,
+      metalness: 0.48,
     });
     storeMat.name = 'Mat_JFB_StorefrontGlow_TSL';
     storeMat.emissiveNode = warmGrad
-      .mul(mullionX.mul(transomY).mul(0.84).add(0.16))
-      .mul(0.76)
-      .mul(mix(float(0.06), float(1.0), uDusk));
+      .mul(mullionX.mul(transomY).mul(0.82).add(0.18))
+      .mul(bayDepth)
+      .mul(0.44)
+      .mul(mix(float(0.05), float(1.0), uDusk));
 
     this.disposables.push(storeMat);
 

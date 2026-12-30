@@ -4,6 +4,7 @@ import type { PedestrianObstacleGuard } from '@/engine/pedestrians/PedestrianGra
 /** 参与动态避障与防穿模求解的行人最小状态契约 */
 export interface AvoidableAgent {
   id: number;
+  companionId?: number;
   position: THREE.Vector3;
   forward: THREE.Vector3;
   speedMs: number;
@@ -49,9 +50,10 @@ export function probeLateralCorridor(
   rightZ: number,
   isElevatedWalkway: boolean,
   guard: PedestrianObstacleGuard | null,
+  maxLimit = MAX_DETOUR_OFFSET,
 ): { maxPosLat: number; maxNegLat: number } {
   if (!guard) {
-    return { maxPosLat: MAX_DETOUR_OFFSET, maxNegLat: -MAX_DETOUR_OFFSET };
+    return { maxPosLat: maxLimit, maxNegLat: -maxLimit };
   }
 
   const isBlocked = (x: number, y: number, z: number): boolean =>
@@ -63,8 +65,8 @@ export function probeLateralCorridor(
   let maxNegLat = 0;
   const step = 0.22;
 
-  for (let d = step; d <= MAX_DETOUR_OFFSET + 1e-4; d += step) {
-    const clamped = Math.min(d, MAX_DETOUR_OFFSET);
+  for (let d = step; d <= maxLimit + 1e-4; d += step) {
+    const clamped = Math.min(d, maxLimit);
     if (!isBlocked(baseX + rightX * clamped, baseY, baseZ + rightZ * clamped)) {
       maxPosLat = clamped;
     } else {
@@ -72,8 +74,8 @@ export function probeLateralCorridor(
     }
   }
 
-  for (let d = step; d <= MAX_DETOUR_OFFSET + 1e-4; d += step) {
-    const clamped = Math.min(d, MAX_DETOUR_OFFSET);
+  for (let d = step; d <= maxLimit + 1e-4; d += step) {
+    const clamped = Math.min(d, maxLimit);
     if (!isBlocked(baseX - rightX * clamped, baseY, baseZ - rightZ * clamped)) {
       maxNegLat = -clamped;
     } else {
@@ -101,6 +103,7 @@ export function solvePedestrianDetour(params: {
   baseDesiredSpeed: number;
   dt: number;
   isElevatedWalkway?: boolean;
+  isStairs?: boolean;
   npcClearanceScale?: number;
   guard: PedestrianObstacleGuard | null;
 }): AvoidanceOutput {
@@ -116,6 +119,7 @@ export function solvePedestrianDetour(params: {
     baseDesiredSpeed,
     dt,
     isElevatedWalkway = false,
+    isStairs = false,
     npcClearanceScale = 1,
     guard,
   } = params;
@@ -123,6 +127,8 @@ export function solvePedestrianDetour(params: {
   // 在 Three.js 右手 Y-Up 坐标系中，(-fwdZ, fwdX) 严格指向角色右手侧
   const rightX = -fwdZ;
   const rightZ = fwdX;
+  // 山城梯坎两侧扶手间距约 2.9m，严格限制石阶横移上限至 ±0.45m 防止错身时越出栏杆踩上山坡草地
+  const maxLimit = isStairs ? 0.45 : MAX_DETOUR_OFFSET;
   const { maxPosLat, maxNegLat } = probeLateralCorridor(
     basePos.x,
     basePos.y,
@@ -131,6 +137,7 @@ export function solvePedestrianDetour(params: {
     rightZ,
     isElevatedWalkway,
     guard,
+    maxLimit,
   );
 
   const agVx = fwdX * Math.max(agent.speedMs, baseDesiredSpeed * 0.65);
@@ -156,6 +163,8 @@ export function solvePedestrianDetour(params: {
     obsFwdX: number,
     obsFwdZ: number,
     isPlayer: boolean,
+    isCompanion: boolean,
+    obsId: number,
   ): void => {
     if (Math.abs(obsY - agent.position.y) > VERTICAL_TOLERANCE) {
       return;
@@ -164,7 +173,7 @@ export function solvePedestrianDetour(params: {
     const rx = obsX - agent.position.x;
     const rz = obsZ - agent.position.z;
     const distSq = rx * rx + rz * rz;
-    if (distSq > LOOKAHEAD_DIST * LOOKAHEAD_DIST || distSq < 1e-6) {
+    if (distSq > LOOKAHEAD_DIST * LOOKAHEAD_DIST) {
       return;
     }
 
@@ -185,9 +194,9 @@ export function solvePedestrianDetour(params: {
     const cpaZ = rz + vrz * tCpa;
     const cpaDist = Math.hypot(cpaX, cpaZ);
 
-    // 预测轨迹不会接近且当前不在贴身区内则无需绕行
-    const hardR = isPlayer ? PED_HARD_CLEARANCE : npcHardClear;
-    const comfortR = isPlayer ? PED_COMFORT_CLEARANCE + 0.1 : npcComfortClear;
+    // 结伴同行伙伴采用 0.68m 亲密并肩净距，陌生人保持舒适社交距离；预测轨迹不会接近则无需绕行
+    const hardR = isPlayer ? PED_HARD_CLEARANCE : isCompanion ? 0.68 : npcHardClear;
+    const comfortR = isPlayer ? PED_COMFORT_CLEARANCE + 0.1 : isCompanion ? 0.78 : npcComfortClear;
     if (cpaDist >= comfortR && dist >= comfortR + 0.2) {
       return;
     }
@@ -221,6 +230,9 @@ export function solvePedestrianDetour(params: {
       if (isOncomingPed) {
         // 对向相遇统一遵循靠右通行（+1 为角色右手侧），彻底消除双方选同侧反复对晃
         pickSide = 1;
+      } else if (!isPlayer && dist < hardR) {
+        // 极近距重叠时按稳定 ID 破对称分向错开，防止双人同向锁死重影
+        pickSide = agent.id < obsId ? 1 : -1;
       } else if (detourSide !== 0) {
         pickSide = detourSide;
       } else {
@@ -284,6 +296,8 @@ export function solvePedestrianDetour(params: {
     0,
     0,
     true,
+    false,
+    -1,
   );
 
   for (let j = 0; j < agents.length; j += 1) {
@@ -300,6 +314,8 @@ export function solvePedestrianDetour(params: {
       other.forward.x,
       other.forward.z,
       false,
+      agent.companionId !== undefined && agent.companionId === other.id,
+      other.id,
     );
   }
 
@@ -364,7 +380,14 @@ export function enforceHardNonPenetration(params: {
   let blockedForward = false;
   let blockedByPlayer = false;
 
-  const resolveAgainst = (obsX: number, obsY: number, obsZ: number, isPlayer: boolean): void => {
+  const resolveAgainst = (
+    obsX: number,
+    obsY: number,
+    obsZ: number,
+    isPlayer: boolean,
+    isCompanion: boolean,
+    obsId: number,
+  ): void => {
     if (Math.abs(obsY - basePos.y) > VERTICAL_TOLERANCE) {
       return;
     }
@@ -374,7 +397,7 @@ export function enforceHardNonPenetration(params: {
     const dx = px - obsX;
     const dz = pz - obsZ;
     const distSq = dx * dx + dz * dz;
-    const minDist = isPlayer ? PED_HARD_CLEARANCE + 0.04 : npcMinDist;
+    const minDist = isPlayer ? PED_HARD_CLEARANCE + 0.04 : isCompanion ? 0.68 : npcMinDist;
     if (distSq >= minDist * minDist) {
       return;
     }
@@ -391,7 +414,9 @@ export function enforceHardNonPenetration(params: {
     const gapNeg = Math.abs(tryNeg - obsLat);
 
     let desiredLat = finalLat;
-    if (agent.detourSide === 1 && gapPos >= PED_HARD_CLEARANCE * 0.85) {
+    if (!isPlayer && Math.abs(finalLat - obsLat) < 0.14) {
+      desiredLat = agent.id < obsId ? (gapPos >= gapNeg * 0.7 ? tryPos : tryNeg) : (gapNeg >= gapPos * 0.7 ? tryNeg : tryPos);
+    } else if (agent.detourSide === 1 && gapPos >= PED_HARD_CLEARANCE * 0.85) {
       desiredLat = tryPos;
     } else if (agent.detourSide === -1 && gapNeg >= PED_HARD_CLEARANCE * 0.85) {
       desiredLat = tryNeg;
@@ -414,7 +439,7 @@ export function enforceHardNonPenetration(params: {
       finalLat = nextLat;
     }
 
-    // 未完全脱离安全圈前禁止继续向前迈入，主角贴身顶近时按步行节奏平稳后撤让位
+    // 未完全脱离安全圈前禁止继续向前迈入，主角或重合 NPC 贴身顶近时按步行节奏平稳错位退让消除躯干穿模
     const nx = basePos.x + rightX * finalLat;
     const nz = basePos.z + rightZ * finalLat;
     const remDist = Math.hypot(nx - obsX, nz - obsZ);
@@ -430,18 +455,29 @@ export function enforceHardNonPenetration(params: {
         const stepBack = Math.min(maxBackStep, minDist - remDist);
         const dirSign = obsAhead >= 0 ? -1 : 1;
         finalS = Math.max(0.05, finalS + dirSign * stepBack);
+      } else if (remDist < minDist * 0.86) {
+        const stepBack = Math.min(maxBackStep * 0.9, (minDist - remDist) * 0.65);
+        const dirSign = Math.abs(obsAhead) > 0.04 ? (obsAhead >= 0 ? -1 : 1) : agent.id > obsId ? -1 : 1;
+        finalS = Math.max(0.05, finalS + dirSign * stepBack);
       }
     }
   };
 
-  resolveAgainst(playerPos.x, playerPos.y, playerPos.z, true);
+  resolveAgainst(playerPos.x, playerPos.y, playerPos.z, true, false, -1);
 
   for (let j = 0; j < agents.length; j += 1) {
     const other = agents[j];
     if (other.id === agent.id) {
       continue;
     }
-    resolveAgainst(other.position.x, other.position.y, other.position.z, false);
+    resolveAgainst(
+      other.position.x,
+      other.position.y,
+      other.position.z,
+      false,
+      agent.companionId !== undefined && agent.companionId === other.id,
+      other.id,
+    );
   }
 
   return { finalS, finalLat, blockedForward, blockedByPlayer };

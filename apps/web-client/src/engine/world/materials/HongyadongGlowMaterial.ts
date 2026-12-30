@@ -6,6 +6,7 @@ import {
   float,
   floor,
   fract,
+  length,
   mix,
   normalMap,
   normalWorld,
@@ -61,9 +62,9 @@ export function createHongyadongGlowMaterials(
   const viewDir = normalize(cameraPosition.sub(positionWorld));
   const rimFresnel = pow(clamp(float(1.0).sub(abs(normalWorld.dot(viewDir))), 0.0, 1.0), 2.4);
 
-  // 每层约 4.2m 高的檐下洗墙射灯周期带（楼层底部与飞檐下沿受光最暖）
+  // 每层约 4.2m 高的檐下洗墙射灯周期带（严格保持 smoothstep low < high 以符合 WGSL 规范）
   const floorCycle = fract(positionWorld.y.mul(0.24));
-  const underEaveWash = smoothstep(0.55, 0.0, floorCycle);
+  const underEaveWash = float(1.0).sub(smoothstep(0.0, 0.55, floorCycle));
   const upwardGrazing = clamp(float(1.0).sub(normalWorld.y.mul(0.85)), 0.15, 1.0);
   const hydHeightBand = smoothstep(14.0, 24.0, positionWorld.y).mul(
     float(1.0).sub(smoothstep(74.0, 86.0, positionWorld.y)),
@@ -89,6 +90,7 @@ export function createHongyadongGlowMaterials(
     roughness: 0.78,
     metalness: 0.06,
     envMapIntensity: 0.72,
+    side: THREE.DoubleSide,
   });
   timberMaterial.name = 'Mat_HYD_DarkTimber_TSL';
   timberMaterial.colorNode = mix(
@@ -104,33 +106,38 @@ export function createHongyadongGlowMaterials(
   );
   timberMaterial.emissiveNode = timberEmissive;
 
-  // 巴渝反宇飞檐小青瓦：翘角与檐底边缘泛暖琥珀反光，雨夜呈现温润瓦面镜光
+  // 巴渝反宇飞檐小青瓦：顶面严格保持深炭青瓦质感（零暖黄自发光），仅最底侧檐腹保留极克制线性暖铜反光
   const tileUv = uv();
   const tileTex = texture(pack.tileAlbedo, tileUv).rgb;
   const tileNorm = texture(pack.tileNormal, tileUv);
   const tileRough = texture(pack.tileRoughness, tileUv).r;
 
-  const eaveUnder = smoothstep(0.45, -0.35, normalWorld.y);
-  const roofAmber = mix(vec3(0.68, 0.22, 0.04), vec3(0.96, 0.48, 0.12), eaveUnder.mul(0.6).add(rimFresnel.mul(0.4)));
-  const roofEmissive = roofAmber
-    .mul(eaveUnder.mul(0.68).add(rimFresnel.mul(0.28)).add(0.08))
-    .mul(hydHeightBand.mul(0.85).add(0.15))
-    .mul(0.20)
+  const eaveUnder = float(1.0).sub(smoothstep(-0.55, -0.15, normalWorld.y));
+  const roofEmissive = vec3(0.85, 0.34, 0.06)
+    .mul(eaveUnder)
+    .mul(hydHeightBand.mul(0.7).add(0.3))
+    .mul(0.024)
     .mul(uDusk);
 
   const roofMaterial = new MeshStandardNodeMaterial({
     color: '#ffffff',
-    roughness: 0.64,
-    metalness: 0.12,
-    envMapIntensity: 0.92,
+    roughness: 0.78,
+    metalness: 0.06,
+    envMapIntensity: 0.38,
+    // 仰视 11 层大挑檐时渲染屋面底侧，确保每个飞檐翘角灯笼都清晰悬垂于实体瓦檐之下
+    side: THREE.DoubleSide,
   });
   roofMaterial.name = 'Mat_HYD_GrayTileRoof_TSL';
-  roofMaterial.colorNode = tileTex.mul(vec3(0.37, 0.42, 0.49));
+  roofMaterial.colorNode = mix(
+    tileTex.mul(vec3(0.34, 0.38, 0.45)),
+    tileTex.mul(vec3(0.11, 0.13, 0.18)),
+    uDusk,
+  );
   roofMaterial.normalNode = normalMap(tileNorm, vec2(1.05, 1.05));
   roofMaterial.roughnessNode = clamp(
-    mix(tileRough.mul(0.66).add(0.14), float(0.20), uWetness.mul(0.72)),
-    0.16,
-    0.85,
+    mix(tileRough.mul(0.55).add(0.34), float(0.62), uWetness.mul(0.45)),
+    0.58,
+    0.92,
   );
   roofMaterial.emissiveNode = roofEmissive;
 
@@ -157,48 +164,65 @@ export function createHongyadongGlowMaterials(
   cliffMaterial.roughnessNode = clamp(mix(float(0.90), float(0.36), uWetness), 0.30, 0.95);
   cliffMaterial.emissiveNode = cliffEmissive;
 
-  // 吊脚楼暖光窗格：深木窗棂网格 + 逐间色温与亮度起伏，呈现立体灯火质感
+  // 吊脚楼暖光窗格：深木窗棂网格按视距平滑抗锯齿过渡，消除跨江与长焦视角下的高频摩尔纹闪烁
+  const hydViewDist = length(cameraPosition.sub(positionWorld));
+  const latticeAa = float(1.0).sub(smoothstep(55.0, 190.0, hydViewDist));
   const paneX = abs(fract(positionWorld.x.mul(1.15).add(positionWorld.z.mul(0.45))).sub(0.5));
   const paneY = abs(fract(positionWorld.y.mul(0.85)).sub(0.5));
-  const latticeMask = float(1.0)
+  const rawLatticeMask = float(1.0)
     .sub(smoothstep(0.36, 0.46, paneX))
     .mul(float(1.0).sub(smoothstep(0.36, 0.46, paneY)));
+  const latticeMask = mix(float(0.64), rawLatticeMask, latticeAa);
 
   const roomHash = fract(
-    sin(floor(positionWorld.x.mul(0.32)).mul(127.1).add(floor(positionWorld.y.mul(0.24)).mul(311.7)))
-      .mul(43758.5453),
+    sin(
+      floor(positionWorld.x.mul(0.32).add(positionWorld.z.mul(0.21)))
+        .mul(127.1)
+        .add(floor(positionWorld.y.mul(0.24)).mul(311.7)),
+    ).mul(43758.5453),
   );
-  const warmCol = mix(vec3(1.0, 0.56, 0.16), vec3(1.0, 0.84, 0.44), roomHash);
-  const roomIntensity = float(0.68).add(roomHash.mul(0.52));
+  // 在线性 HDR 空间严格拉开 30% 暗木未亮房 / 40% 深橘灯笼房 / 30% 暖金明房三档反差，防 ACES 漂成均质淡黄
+  const warmCol = mix(vec3(0.92, 0.24, 0.02), vec3(1.0, 0.56, 0.10), roomHash);
+  const roomLit = smoothstep(0.28, 0.42, roomHash);
+  const roomIntensity = mix(float(0.012), float(0.16).add(roomHash.mul(0.56)), roomLit);
 
   const windowMaterial = new MeshStandardNodeMaterial({
     color: '#ffffff',
     roughness: 0.26,
     metalness: 0.20,
-    envMapIntensity: 0.85,
+    envMapIntensity: 0.75,
   });
   windowMaterial.name = 'Mat_HYD_WarmWindowGlow_TSL';
-  windowMaterial.colorNode = mix(vec3(0.14, 0.16, 0.20), vec3(0.96, 0.70, 0.32), uDusk);
+  windowMaterial.colorNode = mix(vec3(0.14, 0.16, 0.20), vec3(0.09, 0.06, 0.04), uDusk);
   windowMaterial.emissiveNode = warmCol
     .mul(roomIntensity)
-    .mul(latticeMask.mul(0.84).add(0.16))
-    .mul(1.18)
-    .mul(mix(float(0.02), float(1.0), uDusk));
+    .mul(latticeMask.mul(0.9).add(0.1))
+    .mul(mix(float(0.01), float(1.0), uDusk));
+
+  let currentDusk = initialPreset === 'dusk';
+  let currentWetness = 0;
+
+  const syncMaterialEnv = (): void => {
+    timberMaterial.envMapIntensity = currentDusk
+      ? THREE.MathUtils.lerp(0.55, 0.98, currentWetness)
+      : THREE.MathUtils.lerp(1.05, 1.55, currentWetness);
+    roofMaterial.envMapIntensity = currentDusk
+      ? THREE.MathUtils.lerp(0.28, 0.46, currentWetness)
+      : THREE.MathUtils.lerp(1.05, 1.35, currentWetness);
+    cliffMaterial.envMapIntensity = THREE.MathUtils.lerp(0.65, 1.35, currentWetness);
+    windowMaterial.envMapIntensity = currentDusk ? 0.75 : 0.42;
+  };
 
   const applyLightingPreset = (preset: LightingPreset): void => {
-    const isDusk = preset === 'dusk';
-    uDusk.value = isDusk ? 1 : 0;
-    timberMaterial.envMapIntensity = isDusk ? 0.65 : 1.05;
-    roofMaterial.envMapIntensity = isDusk ? 0.85 : 1.35;
-    windowMaterial.envMapIntensity = isDusk ? 0.85 : 0.42;
+    currentDusk = preset === 'dusk';
+    uDusk.value = currentDusk ? 1 : 0;
+    syncMaterialEnv();
   };
 
   const setWeatherState = (wetness: number): void => {
-    const w = THREE.MathUtils.clamp(wetness, 0, 1);
-    uWetness.value = w;
-    timberMaterial.envMapIntensity = THREE.MathUtils.lerp(0.72, 1.55, w);
-    roofMaterial.envMapIntensity = THREE.MathUtils.lerp(0.92, 1.85, w);
-    cliffMaterial.envMapIntensity = THREE.MathUtils.lerp(0.65, 1.55, w);
+    currentWetness = THREE.MathUtils.clamp(wetness, 0, 1);
+    uWetness.value = currentWetness;
+    syncMaterialEnv();
   };
 
   applyLightingPreset(initialPreset);

@@ -14,6 +14,8 @@ import type { VehicleImpactEvent } from '@/engine/entities/vehicle/VehicleDamage
 import type { VehicleDoorSide } from '@/engine/entities/vehicle/VehicleDoorRig';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
 import type { RadarPackData, RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import type { StreetPoiAnchor } from '@/engine/pedestrians/PedestrianTypes';
+import type { SignalIntersection } from '@/engine/traffic/signals/IntersectionDetector';
 import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import { RiverFerrySystem } from '@/engine/traffic/RiverFerrySystem';
 import type { TransitRideView } from '@/engine/traffic/TransitSystem';
@@ -111,13 +113,23 @@ export class YuzhongWorldScene {
   private sunLight!: THREE.DirectionalLight;
   private sunTarget!: THREE.Object3D;
   private waterNode: THREE.Object3D | null = null;
+  private waterNodeBaseY = -3.0;
   private terrainMesh: THREE.Mesh | null = null;
+  private readonly groundSurfaceEntries: Array<{ mesh: THREE.Mesh; normalMatrix: THREE.Matrix3 }> =
+    [];
   private readonly buildingMeshes: THREE.Mesh[] = [];
-  private readonly terrainNormalMatrix = new THREE.Matrix3();
   private readonly tempGroundNormal = new THREE.Vector3();
   private readonly groundRaycaster = new THREE.Raycaster();
   private readonly groundRayOrigin = new THREE.Vector3();
   private readonly groundRayDir = new THREE.Vector3(0, -1, 0);
+  // 41° 南偏东开阔日光（与来福士 24° 露台栏杆形成 49° 交角、与解放碑机位形成 31° 侧向夹角，确保全城受光行人、主角、长椅与护栏均投射醒目侧向方向影）
+  private readonly sunLightOffset = new THREE.Vector3(115, 348, 385);
+  private readonly sunLightDir = new THREE.Vector3(115, 348, 385).normalize();
+  private readonly sunLightRight = new THREE.Vector3();
+  private readonly sunLightUp = new THREE.Vector3();
+  private lanternHangerMesh: THREE.InstancedMesh | null = null;
+  private lanternHangerMat: THREE.MeshStandardMaterial | null = null;
+  private lanternHangerDisposables: Array<{ dispose: () => void }> = [];
   private baseWaterY = -3.0;
   private chunkAsset: ParsedChunkAsset | null = null;
   private foliageGeometries: SculptedFoliageGeometries | null = null;
@@ -169,19 +181,45 @@ export class YuzhongWorldScene {
 
     this.groundRaycaster.firstHitOnly = true;
     this.buildingMeshes.length = 0;
+    this.groundSurfaceEntries.length = 0;
     for (const mesh of parsed.cameraOccluders) {
       if (mesh.name === 'Vis_Water_TwoRivers') {
         this.waterNode = mesh;
+        this.waterNodeBaseY = mesh.position.y;
         continue;
       }
       if (mesh.name === 'Vis_Terrain_Yuzhong') {
         this.terrainMesh = mesh;
-        this.terrainNormalMatrix.getNormalMatrix(mesh.matrixWorld);
+        this.groundSurfaceEntries.push({
+          mesh,
+          normalMatrix: new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld),
+        });
+      } else if (
+        mesh.name === 'Vis_Roads_Yuzhong' ||
+        mesh.name === 'Vis_Bridges_Yuzhong' ||
+        mesh.name === 'Vis_Steps_Yuzhong'
+      ) {
+        this.groundSurfaceEntries.push({
+          mesh,
+          normalMatrix: new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld),
+        });
       } else if (mesh.name.startsWith('Vis_Bldg_')) {
         this.buildingMeshes.push(mesh);
       }
       this.occluders.push(mesh);
     }
+
+    const rafflesDeck = this.jiangbeizuiSkyline.getRafflesDeckMesh();
+    if (rafflesDeck) {
+      rafflesDeck.updateMatrixWorld(true);
+      this.groundSurfaceEntries.push({
+        mesh: rafflesDeck,
+        normalMatrix: new THREE.Matrix3().getNormalMatrix(rafflesDeck.matrixWorld),
+      });
+      this.occluders.push(rafflesDeck);
+    }
+
+    this.buildHongyadongLanternHangers(parsed.visualRoot, scene);
 
     for (const colMesh of parsed.colliderMeshes) {
       if (colMesh.name === 'Col_Roads_Bridges') {
@@ -213,33 +251,75 @@ export class YuzhongWorldScene {
       const wallCol = physics.addStaticTrimeshFromMesh(this.retainingWallColliderMesh);
       onColliderRegistered?.(wallCol.handle, this.retainingWallColliderMesh.name);
     }
+    const rafflesDeck = this.jiangbeizuiSkyline.getRafflesDeckMesh();
+    if (rafflesDeck) {
+      const deckCol = physics.addStaticTrimeshFromMesh(rafflesDeck);
+      onColliderRegistered?.(deckCol.handle, rafflesDeck.name);
+    }
   }
 
-  /** 利用 Vis_Terrain_Yuzhong 预建 BVH 射线毫米级采样路边人行道真实视觉地面高程与坡度法线 */
+  /** 联合采样地形、沥青路面、跨江桥面与石阶梯坎的真实视觉顶面高程、坡度法线及沥青车行道标识 */
   public sampleVisualGroundSurface(
     worldX: number,
     worldZ: number,
-  ): { y: number; normalY: number } | null {
-    if (!this.terrainMesh) {
+    refY?: number,
+  ): { y: number; normalX: number; normalY: number; normalZ: number; isRoadAsphalt: boolean } | null {
+    if (this.groundSurfaceEntries.length === 0) {
       return null;
     }
-    this.groundRayOrigin.set(worldX, 320, worldZ);
+    const rayTopY = refY !== undefined ? refY + 2.4 : 320;
+    this.groundRayOrigin.set(worldX, rayTopY, worldZ);
     this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
-    this.groundRaycaster.far = 480;
-    const hits = this.groundRaycaster.intersectObject(this.terrainMesh, false);
-    if (hits.length === 0) {
+    this.groundRaycaster.far = refY !== undefined ? 18 : 480;
+
+    let bestY = -Infinity;
+    let bestNx = 0;
+    let bestNy = 1;
+    let bestNz = 0;
+    let bestIsRoadAsphalt = false;
+    let found = false;
+
+    for (let i = 0; i < this.groundSurfaceEntries.length; i += 1) {
+      const entry = this.groundSurfaceEntries[i];
+      const hits = this.groundRaycaster.intersectObject(entry.mesh, false);
+      if (hits.length === 0) {
+        continue;
+      }
+      const hit = hits[0];
+      if (hit.point.y > bestY) {
+        bestY = hit.point.y;
+        bestIsRoadAsphalt =
+          entry.mesh.name === 'Vis_Roads_Yuzhong' || entry.mesh.name === 'Vis_Bridges_Yuzhong';
+        found = true;
+        if (hit.face) {
+          this.tempGroundNormal
+            .copy(hit.face.normal)
+            .applyMatrix3(entry.normalMatrix)
+            .normalize();
+          if (this.tempGroundNormal.y < 0) {
+            this.tempGroundNormal.negate();
+          }
+          bestNx = this.tempGroundNormal.x;
+          bestNy = this.tempGroundNormal.y;
+          bestNz = this.tempGroundNormal.z;
+        } else {
+          bestNx = 0;
+          bestNy = 1;
+          bestNz = 0;
+        }
+      }
+    }
+
+    if (!found) {
       return null;
     }
-    const hit = hits[0];
-    let normalY = 1;
-    if (hit.face) {
-      this.tempGroundNormal
-        .copy(hit.face.normal)
-        .applyMatrix3(this.terrainNormalMatrix)
-        .normalize();
-      normalY = Math.abs(this.tempGroundNormal.y);
-    }
-    return { y: hit.point.y, normalY };
+    return {
+      y: bestY,
+      normalX: bestNx,
+      normalY: bestNy,
+      normalZ: bestNz,
+      isRoadAsphalt: bestIsRoadAsphalt,
+    };
   }
 
   /** 根据玩家平面坐标匹配当前所处的重庆真实地标片区 */
@@ -274,9 +354,13 @@ export class YuzhongWorldScene {
     return this.heroCharacter.drainFootstepEvents(out);
   }
 
-  /** 基于真实 OSM 三维路网样条合批构建全城双黄中线与白色虚线车道标线 */
-  public buildRoadMarkings(scene: THREE.Scene, roads: RadarRoadSegment[]): void {
-    this.roadMarkings.build(scene, roads);
+  /** 基于真实 OSM 三维路网样条与信号灯路口真源合批构建全城道路标线、斑马线、停止线与导向箭头 */
+  public buildRoadMarkings(
+    scene: THREE.Scene,
+    roads: RadarRoadSegment[],
+    intersections: readonly SignalIntersection[] = [],
+  ): void {
+    this.roadMarkings.build(scene, roads, intersections);
   }
 
   /** 基于全城路网、地形高程与建筑轮廓批量构建山城堡坎挡土墙、路灯、护栏、黄桷树、屋顶生态、梯坎扶手、滨江灯带、街头烟火道具与重庆招牌 */
@@ -284,10 +368,12 @@ export class YuzhongWorldScene {
     scene: THREE.Scene,
     pack: RadarPackData,
     sampleTerrainY: (worldX: number, worldZ: number) => number,
+    signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
   ): {
     copingSegments: CopingSegment[];
     furnitureLayout: StreetFurnitureLayout;
     streetPropObstacles: StreetPropObstacle[];
+    streetPoiAnchors: StreetPoiAnchor[];
   } {
     const wallResult = this.retainingWalls.build(scene, pack, sampleTerrainY);
     this.retainingWallColliderMesh = wallResult.colliderMesh;
@@ -304,6 +390,7 @@ export class YuzhongWorldScene {
       sampleTerrainY,
       this.currentPreset,
       this.foliageGeometries,
+      signalPoles,
     );
     const streetLifeLayout = this.streetLife.build(
       scene,
@@ -325,10 +412,25 @@ export class YuzhongWorldScene {
     );
     this.chongqingSignage.build(scene, pack, this.currentPreset, sampleTerrainY);
     this.jiefangbeiScreen.build(scene, this.currentPreset);
+    const streetPoiAnchors: StreetPoiAnchor[] = [
+      ...streetLifeLayout.hotpotTables.map((p) => ({
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        kind: 'hotpot' as const,
+      })),
+      ...streetLifeLayout.kiosks.map((p) => ({
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        kind: 'kiosk' as const,
+      })),
+    ];
     return {
       copingSegments: wallResult.copingSegments,
       furnitureLayout,
       streetPropObstacles: streetLifeLayout.pedestrianObstacles,
+      streetPoiAnchors,
     };
   }
 
@@ -414,6 +516,15 @@ export class YuzhongWorldScene {
     this.rooftopEcology.dispose();
     this.chongqingSignage.dispose();
     this.jiefangbeiScreen.dispose();
+    if (this.lanternHangerMesh) {
+      this.lanternHangerMesh.removeFromParent();
+      this.lanternHangerMesh = null;
+    }
+    this.lanternHangerMat = null;
+    for (const item of this.lanternHangerDisposables) {
+      item.dispose();
+    }
+    this.lanternHangerDisposables.length = 0;
     this.skyBuilder?.dispose();
     disposeSharedContactShadowTexture();
   }
@@ -429,7 +540,8 @@ export class YuzhongWorldScene {
     isTransit = false,
   ): void {
     if (this.waterNode) {
-      this.waterNode.position.y = Math.sin(elapsedTime * 0.85) * 0.07;
+      // 保留 GLB 节点自带的 waterY(-3.0) 基准高程再叠加微浪起伏，防止水面抬升 3m 淹没渡轮船体与开尔文尾迹
+      this.waterNode.position.y = this.waterNodeBaseY + Math.sin(elapsedTime * 0.85) * 0.07;
     }
     this.weather?.update(dt, cameraPos, focusPos, sampleTerrainY, isTransit);
     const wetness = this.getWetness();
@@ -447,18 +559,31 @@ export class YuzhongWorldScene {
     // 细雨天气柔和加重山城江雾纵深并轻压直射日光，凸显湿滑路面霓虹反光
     const isDusk = this.currentPreset === 'dusk';
     if (scene.fog instanceof THREE.FogExp2) {
-      const baseDensity = isDusk ? 0.00068 : 0.00056;
-      const rainDensity = isDusk ? 0.00105 : 0.00112;
+      const baseDensity = isDusk ? 0.00066 : 0.00032;
+      const rainDensity = isDusk ? 0.00102 : 0.00084;
       scene.fog.density = THREE.MathUtils.lerp(baseDensity, rainDensity, rainIntensity);
     }
-    const baseSun = isDusk ? 1.48 : 2.35;
+    const baseSun = isDusk ? 1.48 : 3.35;
     this.sunLight.intensity = THREE.MathUtils.lerp(baseSun, baseSun * 0.62, rainIntensity);
 
-    const snap = 8;
-    const sx = Math.round(focusPos.x / snap) * snap;
-    const sz = Math.round(focusPos.z / snap) * snap;
-    this.sunTarget.position.set(sx, focusPos.y, sz);
-    this.sunLight.position.set(sx + 140, focusPos.y + 220, sz + 110);
+    // 在太阳光源正交空间内按精确 16 纹素步长锁定三轴（含坡道垂直高程 Y），彻底根除移动时的建筑阴影闪影与 8m 跳变
+    const extent = 118;
+    const texelStep = ((extent * 2) / 4096) * 16;
+    const u = Math.round(focusPos.dot(this.sunLightRight) / texelStep) * texelStep;
+    const v = Math.round(focusPos.dot(this.sunLightUp) / texelStep) * texelStep;
+    const w = Math.round(focusPos.dot(this.sunLightDir) / texelStep) * texelStep;
+    const sx =
+      this.sunLightRight.x * u + this.sunLightUp.x * v + this.sunLightDir.x * w;
+    const sy =
+      this.sunLightRight.y * u + this.sunLightUp.y * v + this.sunLightDir.y * w;
+    const sz =
+      this.sunLightRight.z * u + this.sunLightUp.z * v + this.sunLightDir.z * w;
+    this.sunTarget.position.set(sx, sy, sz);
+    this.sunLight.position.set(
+      sx + this.sunLightOffset.x,
+      sy + this.sunLightOffset.y,
+      sz + this.sunLightOffset.z,
+    );
   }
 
   public getBaseWaterY(): number {
@@ -481,10 +606,11 @@ export class YuzhongWorldScene {
       const pair = this.skyBuilder.getPresetTextures(preset);
       scene.background = pair.background;
       scene.environment = pair.environment;
-      scene.environmentIntensity = preset === 'dusk' ? 0.72 : 0.92;
+      scene.environmentIntensity = preset === 'dusk' ? 0.72 : 0.54;
     }
 
     this.materialUpgrader.applyLightingPreset(preset);
+    this.heroCharacter.applyLightingPreset(preset);
     this.streetFurniture.applyLightingPreset(preset);
     this.streetLife.applyLightingPreset(preset);
     this.rooftopEcology.applyLightingPreset(preset);
@@ -494,6 +620,9 @@ export class YuzhongWorldScene {
     this.ferries.applyLightingPreset(preset);
     this.jiangbeizuiSkyline.applyLightingPreset(preset);
     this.weather?.applyLightingPreset(preset);
+    if (this.lanternHangerMat) {
+      this.lanternHangerMat.emissiveIntensity = preset === 'dusk' ? 0.36 : 0.0;
+    }
 
     if (preset === 'dusk') {
       scene.fog = new THREE.FogExp2('#1b2640', 0.00068);
@@ -503,12 +632,12 @@ export class YuzhongWorldScene {
       this.sunLight.color.set('#ffa966');
       this.sunLight.intensity = 1.48;
     } else {
-      scene.fog = new THREE.FogExp2('#c3d8e8', 0.00056);
-      this.hemiLight.color.set('#e2f0ff');
-      this.hemiLight.groundColor.set('#5a6774');
-      this.hemiLight.intensity = 0.85;
-      this.sunLight.color.set('#fff4df');
-      this.sunLight.intensity = 2.35;
+      scene.fog = new THREE.FogExp2('#c3d8e8', 0.00032);
+      this.hemiLight.color.set('#dcecff');
+      this.hemiLight.groundColor.set('#4c5a68');
+      this.hemiLight.intensity = 0.50;
+      this.sunLight.color.set('#fff3db');
+      this.sunLight.intensity = 3.35;
     }
   }
 
@@ -520,21 +649,169 @@ export class YuzhongWorldScene {
     this.sunTarget = new THREE.Object3D();
     scene.add(this.sunTarget);
 
-    this.sunLight = new THREE.DirectionalLight('#fff5e4', 2.45);
-    this.sunLight.position.set(140, 280, 110);
+    // 预计算太阳光正交基底，并保持 534m 光距与 855m 深度跨度以越过 WFC(394m) 与来福士(373m) 塔顶
+    const worldUp = new THREE.Vector3(0, 1, 0);
+    this.sunLightRight.crossVectors(worldUp, this.sunLightDir).normalize();
+    this.sunLightUp.crossVectors(this.sunLightDir, this.sunLightRight).normalize();
+
+    this.sunLight = new THREE.DirectionalLight('#fff3db', 3.35);
+    this.sunLight.position.copy(this.sunLightOffset);
     this.sunLight.target = this.sunTarget;
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.camera.near = 20;
-    this.sunLight.shadow.camera.far = 560;
-    const extent = 165;
+    this.sunLight.shadow.mapSize.set(4096, 4096);
+    // 按 5 点 Vogel 盘 PCF 步长精确标定 bias/normalBias，杜绝水平地台自阴影淹没与 8–10cm 护栏杆件消影
+    this.sunLight.shadow.camera.near = 25;
+    this.sunLight.shadow.camera.far = 880;
+    const extent = 118;
     this.sunLight.shadow.camera.left = -extent;
     this.sunLight.shadow.camera.right = extent;
     this.sunLight.shadow.camera.top = extent;
     this.sunLight.shadow.camera.bottom = -extent;
-    this.sunLight.shadow.bias = -0.0004;
-    this.sunLight.shadow.normalBias = 0.06;
+    this.sunLight.shadow.camera.updateProjectionMatrix();
+    this.sunLight.shadow.bias = -0.00012;
+    this.sunLight.shadow.normalBias = 0.036;
+    this.sunLight.shadow.radius = 1.1;
     scene.add(this.sunLight);
+  }
+
+  /** 为洪崖洞全部檐下红灯笼按顶点聚类自动补齐铁艺竖向吊杆，彻底消除飞檐下灯笼悬空脱节感（单次合批 Draw Call） */
+  private buildHongyadongLanternHangers(visualRoot: THREE.Object3D, scene: THREE.Scene): void {
+    const clusters: Array<{
+      sx: number;
+      sy: number;
+      sz: number;
+      maxY: number;
+      count: number;
+      cx: number;
+      cy: number;
+      cz: number;
+    }> = [];
+    const tmp = new THREE.Vector3();
+
+    visualRoot.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) {
+        return;
+      }
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      const hasLantern = mats.some((m) => m?.name === 'Mat_HYD_CrimsonLantern');
+      if (!hasLantern) {
+        return;
+      }
+      const posAttr = node.geometry.getAttribute('position');
+      if (!posAttr) {
+        return;
+      }
+      const groups = node.geometry.groups;
+      const indexAttr = node.geometry.getIndex();
+      const visitVertex = (vi: number): void => {
+        tmp.fromBufferAttribute(posAttr, vi).applyMatrix4(node.matrixWorld);
+        let found: (typeof clusters)[number] | undefined;
+        for (let k = 0; k < clusters.length; k += 1) {
+          const c = clusters[k];
+          const dx = c.cx - tmp.x;
+          const dy = c.cy - tmp.y;
+          const dz = c.cz - tmp.z;
+          if (dx * dx + dy * dy + dz * dz < 0.95 * 0.95) {
+            found = c;
+            break;
+          }
+        }
+        if (!found) {
+          clusters.push({
+            sx: tmp.x,
+            sy: tmp.y,
+            sz: tmp.z,
+            maxY: tmp.y,
+            count: 1,
+            cx: tmp.x,
+            cy: tmp.y,
+            cz: tmp.z,
+          });
+        } else {
+          found.sx += tmp.x;
+          found.sy += tmp.y;
+          found.sz += tmp.z;
+          found.count += 1;
+          if (tmp.y > found.maxY) {
+            found.maxY = tmp.y;
+          }
+          found.cx = found.sx / found.count;
+          found.cy = found.sy / found.count;
+          found.cz = found.sz / found.count;
+        }
+      };
+
+      if (groups.length > 0 && indexAttr) {
+        for (const g of groups) {
+          const mat = mats[g.materialIndex ?? 0];
+          if (mat?.name !== 'Mat_HYD_CrimsonLantern') {
+            continue;
+          }
+          const end = g.start + g.count;
+          for (let i = g.start; i < end; i += 1) {
+            visitVertex(indexAttr.getX(i));
+          }
+        }
+      } else if (mats.length === 1) {
+        for (let i = 0; i < posAttr.count; i += 1) {
+          visitVertex(i);
+        }
+      }
+    });
+
+    if (clusters.length === 0) {
+      return;
+    }
+    // 向上发射射线实测每盏灯笼正上方飞檐底面精确净距，按实测高度独立缩放吊杆，彻底杜绝穿破屋瓦露头
+    const upRay = new THREE.Raycaster();
+    upRay.firstHitOnly = true;
+    const upDir = new THREE.Vector3(0, 1, 0);
+    const upOrig = new THREE.Vector3();
+    const validRods: Array<{ cx: number; baseY: number; height: number; cz: number }> = [];
+    for (let i = 0; i < clusters.length; i += 1) {
+      const c = clusters[i];
+      upOrig.set(c.cx, c.maxY + 0.06, c.cz);
+      upRay.set(upOrig, upDir);
+      upRay.near = 0.02;
+      upRay.far = 1.85;
+      const hits = upRay.intersectObjects(this.occluders, false);
+      if (hits.length === 0) {
+        continue;
+      }
+      const rodH = Math.min(1.45, Math.max(0.18, hits[0].distance + 0.08));
+      validRods.push({ cx: c.cx, baseY: c.maxY - 0.02, height: rodH, cz: c.cz });
+    }
+    if (validRods.length === 0) {
+      return;
+    }
+
+    const rodGeo = new THREE.CylinderGeometry(0.052, 0.062, 1.0, 6);
+    const rodMat = new THREE.MeshStandardMaterial({
+      color: '#5a3a26',
+      emissive: '#9a4a18',
+      emissiveIntensity: this.currentPreset === 'dusk' ? 0.36 : 0.0,
+      roughness: 0.52,
+      metalness: 0.52,
+    });
+    const inst = new THREE.InstancedMesh(rodGeo, rodMat, validRods.length);
+    inst.name = 'HYD_Lantern_Hangers';
+    inst.frustumCulled = false;
+    const mtx = new THREE.Matrix4();
+    const posV = new THREE.Vector3();
+    const quatV = new THREE.Quaternion();
+    const sclV = new THREE.Vector3();
+    for (let i = 0; i < validRods.length; i += 1) {
+      const r = validRods[i];
+      posV.set(r.cx, r.baseY + r.height * 0.5, r.cz);
+      sclV.set(1, r.height, 1);
+      mtx.compose(posV, quatV, sclV);
+      inst.setMatrixAt(i, mtx);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    scene.add(inst);
+    this.lanternHangerMesh = inst;
+    this.lanternHangerMat = rodMat;
+    this.lanternHangerDisposables.push(rodGeo, rodMat);
   }
 
   /** 将 Meshopt/KHR_mesh_quantization 量化后的单网格节点全属性反量化展开为 Float32Array 并烘焙世界矩阵 */

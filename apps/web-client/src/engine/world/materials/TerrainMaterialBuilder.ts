@@ -9,12 +9,15 @@ import {
   mix,
   normalMap,
   normalWorld,
+  normalize,
   positionWorld,
+  pow,
   sin,
   smoothstep,
   texture,
   uniform,
   vec2,
+  vec3,
 } from 'three/tsl';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
 import type { LightingPreset } from '@/game/types';
@@ -52,6 +55,7 @@ export function createChongqingTerrainMaterial(
   initialPreset: LightingPreset,
 ): TerrainSurfaceController {
   const uWetness = uniform(0);
+  const uDusk = uniform(initialPreset === 'dusk' ? 1 : 0);
 
   const worldXZ = positionWorld.xz;
   const worldY = positionWorld.y;
@@ -135,8 +139,31 @@ export function createChongqingTerrainMaterial(
   );
   const finalAlbedo = dryAlbedo.mul(wetDarken);
 
-  const wetTargetRough = mix(float(0.62), float(0.24), clamp(plazaWeight.add(rockWeight.mul(0.7)), 0.0, 1.0));
-  const finalRough = clamp(mix(dryRough, wetTargetRough, effectiveWet), 0.22, 0.96);
+  const wetTargetRough = mix(float(0.62), float(0.11), clamp(plazaWeight.add(rockWeight.mul(0.55)), 0.0, 1.0));
+  const finalRough = clamp(mix(dryRough, wetTargetRough, effectiveWet), 0.1, 0.96);
+
+  // 雨夜高海拔花岗岩广场（解放碑步行街等）形成有机浅积水膜与城市霓虹掠射反光，告别雨天石砖干涩感
+  const plazaPuddle = smoothstep(
+    0.05,
+    0.58,
+    sin(worldXZ.x.mul(0.12).add(worldXZ.y.mul(0.09)))
+      .mul(0.55)
+      .add(cos(worldXZ.x.mul(0.23).sub(worldXZ.y.mul(0.18))).mul(0.45)),
+  );
+  const plazaViewDir = normalize(cameraPosition.sub(positionWorld));
+  const plazaFresnel = pow(clamp(float(1.0).sub(abs(plazaViewDir.y)), 0.0, 1.0), 2.0);
+  const plazaNeonTint = mix(
+    vec3(0.98, 0.56, 0.18),
+    vec3(0.26, 0.72, 0.98),
+    sin(worldXZ.x.mul(0.08).sub(worldXZ.y.mul(0.07))).mul(0.5).add(0.5).mul(0.45),
+  );
+  const plazaWetSheen = plazaNeonTint
+    .mul(plazaWeight)
+    .mul(plazaPuddle.mul(0.75).add(0.25))
+    .mul(plazaFresnel.mul(0.72).add(0.28))
+    .mul(uWetness)
+    .mul(uDusk)
+    .mul(0.2);
 
   const baseNormStrength = mix(float(0.82), float(0.62), plazaWeight);
   const finalNormStrength = baseNormStrength.mul(clamp(distNormalFade.mul(0.82).add(0.18), 0.18, 1.0));
@@ -151,15 +178,17 @@ export function createChongqingTerrainMaterial(
   material.colorNode = finalAlbedo;
   material.roughnessNode = finalRough;
   material.normalNode = normalMap(blendedNorm, vec2(finalNormStrength));
+  material.emissiveNode = plazaWetSheen;
 
   let currentPreset: LightingPreset = initialPreset;
   let currentWetness = 0;
 
   const syncEnv = (): void => {
     const dryEnv = currentPreset === 'dusk' ? 0.62 : 0.68;
-    const wetEnv = currentPreset === 'dusk' ? 1.75 : 1.48;
+    const wetEnv = currentPreset === 'dusk' ? 1.95 : 1.52;
     material.envMapIntensity = THREE.MathUtils.lerp(dryEnv, wetEnv, currentWetness);
-    material.metalness = THREE.MathUtils.lerp(0.03, 0.14, currentWetness);
+    material.metalness = THREE.MathUtils.lerp(0.03, 0.18, currentWetness);
+    uDusk.value = currentPreset === 'dusk' ? 1 : 0;
   };
 
   syncEnv();

@@ -5,6 +5,7 @@ import {
   clamp,
   float,
   fract,
+  length,
   mix,
   normalMap,
   normalWorld,
@@ -66,7 +67,12 @@ export function createWfcSkylineMaterials(
     ),
     2.5,
   );
-  const floorMask = float(1.0).sub(smoothstep(0.16, 0.34, abs(fract(positionWorld.y.mul(0.28)).sub(0.5))));
+  const wfcViewDist = length(cameraPosition.sub(positionWorld));
+  const floorAa = float(1.0).sub(smoothstep(200.0, 620.0, wfcViewDist));
+  const rawFloorMask = float(1.0).sub(
+    smoothstep(0.16, 0.34, abs(fract(positionWorld.y.mul(0.28)).sub(0.5))),
+  );
+  const floorMask = mix(float(0.66), rawFloorMask, floorAa);
   const secondaryWave = sin(wfcHeightNorm.mul(10.0).sub(uTime.mul(1.25))).mul(0.5).add(0.5);
   const viewDir = normalize(cameraPosition.sub(positionWorld));
   const edgeFresnel = pow(clamp(float(1.0).sub(abs(normalWorld.dot(viewDir))), 0.0, 1.0), 2.5);

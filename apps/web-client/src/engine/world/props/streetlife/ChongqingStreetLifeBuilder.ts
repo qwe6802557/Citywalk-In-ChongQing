@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createContactShadowMaterial } from '@/engine/entities/ContactShadowDecal';
 import type { RadarPackData } from '@/engine/minimap/RadarTypes';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 import type { CopingSegment } from '@/engine/world/props/RoadRetainingWallBuilder';
@@ -7,6 +8,7 @@ import {
   computeChongqingStreetLifeLayout,
   type BinjiangRibbonChain,
   type ChongqingStreetLifeLayout,
+  type StepDeckChain,
   type StepHandrailChain,
   type StreetPropPlacement,
   type VisualGroundSample,
@@ -178,6 +180,7 @@ export class ChongqingStreetLifeBuilder {
     );
     this.root.name = 'Chongqing_Street_Life';
 
+    this.buildStepDecks(layout.stepDeckChains);
     this.buildStepHandrails(layout.stepHandrailChains);
     this.buildBinjiangRibbons(layout.binjiangRibbonChains);
     this.buildInstancedStreetProps(layout, props);
@@ -205,7 +208,7 @@ export class ChongqingStreetLifeBuilder {
       this.hotpotGlowMat.emissiveIntensity = isDusk ? 1.85 : 0.12;
     }
     if (this.kioskGlowMat) {
-      this.kioskGlowMat.emissiveIntensity = isDusk ? 1.38 : 0.14;
+      this.kioskGlowMat.emissiveIntensity = isDusk ? 0.92 : 0.16;
     }
   }
 
@@ -220,6 +223,199 @@ export class ChongqingStreetLifeBuilder {
     this.hotpotGlowMat = null;
     this.kioskGlowMat = null;
     this.root.removeFromParent();
+  }
+
+  /** 生成重庆街头便民报刊亭货架、窗框格栅与饮品冷饮陈列纹理，替代纯白过曝色块 */
+  private buildKioskStorefrontTexture(): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d')!;
+
+    // 暖调室内货架背景
+    const bg = ctx.createLinearGradient(0, 0, 0, 256);
+    bg.addColorStop(0, '#4e3c2c');
+    bg.addColorStop(0.55, '#7a5c3c');
+    bg.addColorStop(1, '#3b2c20');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 256, 256);
+
+    // 上下三层陈列架与红/蓝/翠绿瓶装冷饮与书报色块
+    const bottlePalette = ['#d9462f', '#2563eb', '#10b981', '#f59e0b', '#e2e8f0', '#ea580c'];
+    for (let row = 0; row < 3; row += 1) {
+      const shelfY = 66 + row * 68;
+      ctx.fillStyle = '#2d231b';
+      ctx.fillRect(0, shelfY, 256, 9);
+      for (let col = 0; col < 10; col += 1) {
+        const bx = 10 + col * 24;
+        const bh = 28 + ((row * 7 + col * 5) % 16);
+        ctx.fillStyle = bottlePalette[(row * 5 + col) % bottlePalette.length];
+        ctx.fillRect(bx, shelfY - bh, 15, bh);
+        ctx.fillStyle = 'rgba(255, 245, 220, 0.35)';
+        ctx.fillRect(bx + 2, shelfY - bh + 3, 4, bh - 8);
+      }
+    }
+
+    // 顶部暖光灯箱字样横带与深铝窗格竖棂
+    ctx.fillStyle = 'rgba(255, 232, 172, 0.24)';
+    ctx.fillRect(0, 0, 256, 22);
+    ctx.fillStyle = '#1f2937';
+    ctx.fillRect(0, 0, 8, 256);
+    ctx.fillRect(248, 0, 8, 256);
+    ctx.fillRect(124, 0, 8, 256);
+    ctx.fillRect(0, 0, 256, 8);
+    ctx.fillRect(0, 248, 256, 8);
+
+    // 柔和室内暖光灯管晕染
+    const lamp = ctx.createLinearGradient(0, 8, 0, 88);
+    lamp.addColorStop(0, 'rgba(255, 234, 176, 0.55)');
+    lamp.addColorStop(1, 'rgba(255, 214, 140, 0)');
+    ctx.fillStyle = lamp;
+    ctx.fillRect(8, 8, 240, 80);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    this.disposables.push(tex);
+    return tex;
+  }
+
+  /** 合批构建全城梯坎实心青石条石踏步面、两侧护肩与深扎坡体的混凝土挡墙基础，彻底根除草坡掩埋台阶与扶手悬空 */
+  private buildStepDecks(chains: StepDeckChain[]): void {
+    if (chains.length === 0) {
+      return;
+    }
+    const buf = createEmptyBuf();
+    const stoneLightRgb: [number, number, number] = [0.64, 0.67, 0.71];
+    const stoneDarkRgb: [number, number, number] = [0.54, 0.57, 0.61];
+    const curbRgb: [number, number, number] = [0.46, 0.49, 0.53];
+    const skirtRgb: [number, number, number] = [0.36, 0.39, 0.43];
+    const skirtDepth = 2.45;
+    const curbW = 0.2;
+    const curbH = 0.08;
+
+    const appendLandingPad = (cx: number, cy: number, cz: number, padR: number): void => {
+      const yTop = cy + 0.015;
+      const yBot = cy - skirtDepth;
+      const c0: [number, number, number] = [cx - padR, yTop, cz - padR];
+      const c1: [number, number, number] = [cx - padR, yTop, cz + padR];
+      const c2: [number, number, number] = [cx + padR, yTop, cz + padR];
+      const c3: [number, number, number] = [cx + padR, yTop, cz - padR];
+      pushQuad(buf, c0, c1, c2, c3, 0, 1, 0, padR * 2, padR * 2, stoneLightRgb);
+      const sides: Array<[[number, number, number], [number, number, number], number, number]> = [
+        [c0, c1, -1, 0],
+        [c1, c2, 0, 1],
+        [c2, c3, 1, 0],
+        [c3, c0, 0, -1],
+      ];
+      for (const [p0, p1, nx, nz] of sides) {
+        const b0: [number, number, number] = [p0[0], yBot, p0[2]];
+        const b1: [number, number, number] = [p1[0], yBot, p1[2]];
+        pushQuad(buf, p0, p1, b1, b0, nx, 0, nz, padR * 2, skirtDepth, skirtRgb);
+      }
+    };
+
+    for (const chain of chains) {
+      const pts = chain.points;
+      const hw = chain.halfWidth;
+      let stepCounter = 0;
+
+      // 在梯坎起终点及急弯折返拐角补全实心石阶休息平台与深扎坡体裙边，彻底封堵折返转角草坡三角缺口
+      for (let i = 0; i < pts.length; i += 1) {
+        if (i === 0 || i === pts.length - 1) {
+          appendLandingPad(pts[i][0], pts[i][1], pts[i][2], hw + 0.12);
+          continue;
+        }
+        const prev = pts[i - 1];
+        const curr = pts[i];
+        const next = pts[i + 1];
+        const dx0 = curr[0] - prev[0];
+        const dz0 = curr[2] - prev[2];
+        const dx1 = next[0] - curr[0];
+        const dz1 = next[2] - curr[2];
+        const l0 = Math.hypot(dx0, dz0);
+        const l1 = Math.hypot(dx1, dz1);
+        if (l0 > 0.2 && l1 > 0.2 && (dx0 * dx1 + dz0 * dz1) / (l0 * l1) < 0.85) {
+          appendLandingPad(curr[0], curr[1], curr[2], hw + 0.18);
+        }
+      }
+
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const dz = b[2] - a[2];
+        const horiz = Math.hypot(dx, dz);
+        if (horiz < 0.25) {
+          continue;
+        }
+        const rx = -dz / horiz;
+        const rz = dx / horiz;
+        const subCount = Math.max(1, Math.round(horiz / 0.48));
+        const treadHw = hw - curbW;
+
+        for (let s = 0; s < subCount; s += 1) {
+          const t0 = s / subCount;
+          const t1 = (s + 1) / subCount;
+          const ax = a[0] + dx * t0;
+          const ay = a[1] + dy * t0;
+          const az = a[2] + dz * t0;
+          const bx = a[0] + dx * t1;
+          const by = a[1] + dy * t1;
+          const bz = a[2] + dz * t1;
+          const rgb = stepCounter % 2 === 0 ? stoneLightRgb : stoneDarkRgb;
+          stepCounter += 1;
+
+          const pL0: [number, number, number] = [ax - rx * treadHw, ay, az - rz * treadHw];
+          const pR0: [number, number, number] = [ax + rx * treadHw, ay, az + rz * treadHw];
+          const pR1: [number, number, number] = [bx + rx * treadHw, by, bz + rz * treadHw];
+          const pL1: [number, number, number] = [bx - rx * treadHw, by, bz - rz * treadHw];
+          pushQuad(buf, pL0, pL1, pR1, pR0, 0, 1, 0, horiz / subCount, treadHw * 2, rgb);
+        }
+
+        // 左右两侧混凝土护肩与直扎山坡 2.2m 的基础挡墙裙边
+        for (const side of [-1, 1] as const) {
+          const inOff = side * (hw - curbW);
+          const outOff = side * hw;
+          const aIn: [number, number, number] = [a[0] + rx * inOff, a[1] + curbH, a[2] + rz * inOff];
+          const aOut: [number, number, number] = [a[0] + rx * outOff, a[1] + curbH, a[2] + rz * outOff];
+          const bOut: [number, number, number] = [b[0] + rx * outOff, b[1] + curbH, b[2] + rz * outOff];
+          const bIn: [number, number, number] = [b[0] + rx * inOff, b[1] + curbH, b[2] + rz * inOff];
+          if (side > 0) {
+            pushQuad(buf, aIn, bIn, bOut, aOut, 0, 1, 0, horiz, curbW, curbRgb);
+          } else {
+            pushQuad(buf, aOut, bOut, bIn, aIn, 0, 1, 0, horiz, curbW, curbRgb);
+          }
+
+          const aBot: [number, number, number] = [aOut[0], a[1] - skirtDepth, aOut[2]];
+          const bBot: [number, number, number] = [bOut[0], b[1] - skirtDepth, bOut[2]];
+          if (side > 0) {
+            pushQuad(buf, aOut, bOut, bBot, aBot, rx, 0, rz, horiz, skirtDepth, skirtRgb);
+          } else {
+            pushQuad(buf, bOut, aOut, aBot, bBot, -rx, 0, -rz, horiz, skirtDepth, skirtRgb);
+          }
+        }
+      }
+    }
+
+    if (buf.indices.length > 0) {
+      const geo = finalizeColoredGeometry(buf);
+      const mat = new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        vertexColors: true,
+        roughness: 0.88,
+        metalness: 0.04,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.root.add(mesh);
+      this.disposables.push(geo, mat);
+    }
   }
 
   /** 合批生成全城 120 条梯坎的不锈钢双道扶手、严格竖直立柱与踏步微光地灯 */
@@ -274,7 +470,7 @@ export class ChongqingStreetLifeBuilder {
           cursor += postSpacing;
         }
         distAcc = (distAcc + horiz) % postSpacing;
-        if (i === pts.length - 2 && distAcc > 0.7) {
+        if (i === pts.length - 2 && distAcc > 0.25) {
           appendVerticalPost(steelBuf, b[0], b[1] - 0.25, b[1] + 0.98, b[2], 0.034, postRgb);
         }
       }
@@ -290,6 +486,7 @@ export class ChongqingStreetLifeBuilder {
       });
       const mesh = new THREE.Mesh(geo, mat);
       mesh.frustumCulled = false;
+      mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.root.add(mesh);
       this.disposables.push(geo, mat);
@@ -372,6 +569,10 @@ export class ChongqingStreetLifeBuilder {
           lightRgb,
         );
 
+        if (i === 0) {
+          appendVerticalPost(frameBuf, a[0], a[1] - 0.24, a[1] + 0.92, a[2], 0.048, bronzeRgb);
+          appendVerticalPost(glowBuf, a[0], a[1] + 0.92, a[1] + 0.99, a[2], 0.036, lightRgb);
+        }
         let cursor = postSpacing - distAcc;
         while (cursor <= horiz) {
           const t = cursor / horiz;
@@ -383,6 +584,10 @@ export class ChongqingStreetLifeBuilder {
           cursor += postSpacing;
         }
         distAcc = (distAcc + horiz) % postSpacing;
+        if (i === pts.length - 2 && distAcc > 0.35) {
+          appendVerticalPost(frameBuf, b[0], b[1] - 0.24, b[1] + 0.92, b[2], 0.048, bronzeRgb);
+          appendVerticalPost(glowBuf, b[0], b[1] + 0.92, b[1] + 0.99, b[2], 0.036, lightRgb);
+        }
       }
     }
 
@@ -396,6 +601,7 @@ export class ChongqingStreetLifeBuilder {
       });
       const mesh = new THREE.Mesh(geo, mat);
       mesh.frustumCulled = false;
+      mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.root.add(mesh);
       this.disposables.push(geo, mat);
@@ -476,7 +682,7 @@ export class ChongqingStreetLifeBuilder {
     this.busShelterGlowMat = busGlowMat;
     addBatch(props.busShelterGlowGeo, layout.busShelters, busGlowMat, false);
 
-    // 山城红伞露天火锅/茶摊桌椅 + 伞下暖黄串灯
+    // 山城红伞露天火锅/茶摊桌椅 + 伞下暖黄串灯（双面阴影投射确保单薄八角伞面在日光下投出饱满伞影）
     addBatch(
       props.hotpotTableGeo,
       layout.hotpotTables,
@@ -485,6 +691,7 @@ export class ChongqingStreetLifeBuilder {
         vertexColors: true,
         roughness: 0.72,
         metalness: 0.14,
+        shadowSide: THREE.DoubleSide,
       }),
       true,
     );
@@ -498,6 +705,29 @@ export class ChongqingStreetLifeBuilder {
     this.hotpotGlowMat = hotpotGlowMat;
     addBatch(props.hotpotGlowGeo, layout.hotpotTables, hotpotGlowMat, false);
 
+    // 为露天火锅伞桌与四凳补齐单批次贴地柔和接触 AO 贴片，即使在摩天大楼阴影区内亦呈现扎实接地感
+    if (layout.hotpotTables.length > 0) {
+      const aoGeo = new THREE.PlaneGeometry(3.2, 3.2);
+      aoGeo.rotateX(-Math.PI * 0.5);
+      const aoMat = createContactShadowMaterial(0.56);
+      const aoInst = new THREE.InstancedMesh(aoGeo, aoMat, layout.hotpotTables.length);
+      aoInst.renderOrder = 2;
+      aoInst.frustumCulled = false;
+      const aoDummy = new THREE.Object3D();
+      for (let i = 0; i < layout.hotpotTables.length; i += 1) {
+        const p = layout.hotpotTables[i];
+        aoDummy.position.set(p.x, p.y + 0.025, p.z);
+        aoDummy.rotation.set(0, 0, 0);
+        aoDummy.scale.set(p.scale, 1, p.scale);
+        aoDummy.updateMatrix();
+        aoInst.setMatrixAt(i, aoDummy.matrix);
+      }
+      aoInst.instanceMatrix.needsUpdate = true;
+      aoInst.computeBoundingSphere();
+      this.root.add(aoInst);
+      this.disposables.push(aoGeo, aoMat);
+    }
+
     // 重庆老城便民报刊/冷饮亭 + 售货窗暖光
     addBatch(
       props.kioskGeo,
@@ -510,12 +740,15 @@ export class ChongqingStreetLifeBuilder {
       }),
       true,
     );
+    const kioskWindowTex = this.buildKioskStorefrontTexture();
     const kioskGlowMat = new THREE.MeshStandardMaterial({
-      color: '#fff0c2',
-      vertexColors: true,
-      emissive: '#ffc15e',
-      emissiveIntensity: 1.65,
-      roughness: 0.25,
+      color: '#ffffff',
+      map: kioskWindowTex,
+      emissive: '#ffdca0',
+      emissiveMap: kioskWindowTex,
+      emissiveIntensity: 0.92,
+      roughness: 0.34,
+      metalness: 0.12,
     });
     this.kioskGlowMat = kioskGlowMat;
     addBatch(props.kioskGlowGeo, layout.kiosks, kioskGlowMat, false);
@@ -530,7 +763,7 @@ export class ChongqingStreetLifeBuilder {
         roughness: 0.46,
         metalness: 0.52,
       }),
-      false,
+      true,
     );
 
     // 花岗岩步行街石材防撞球
@@ -543,7 +776,7 @@ export class ChongqingStreetLifeBuilder {
         roughness: 0.54,
         metalness: 0.18,
       }),
-      false,
+      true,
     );
   }
 }

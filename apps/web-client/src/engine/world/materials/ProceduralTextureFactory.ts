@@ -35,7 +35,7 @@ function makeSeededRand(seedInit: number): () => number {
 function configureTexture(
   canvas: HTMLCanvasElement,
   isColor: boolean,
-  anisotropy = 8,
+  anisotropy = 16,
 ): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
@@ -105,11 +105,11 @@ function buildFacadeSet(options: {
 
   for (let r = 0; r < options.rows; r += 1) {
     const rowY = r * cellH;
-    // 水平楼层腰线与窗檐投影
+    // 柔和楼层腰线与微弱窗檐阴影（避免 2px 纯黑细线在远景斜视下激发强烈水平扫描线摩尔纹）
     aCtx.fillStyle = options.ledgeColor;
-    aCtx.fillRect(0, rowY, size, Math.max(4, cellH * 0.12));
-    aCtx.fillStyle = 'rgba(0,0,0,0.22)';
-    aCtx.fillRect(0, rowY + Math.max(4, cellH * 0.12), size, 2);
+    aCtx.fillRect(0, rowY, size, Math.max(5, cellH * 0.13));
+    aCtx.fillStyle = 'rgba(0,0,0,0.08)';
+    aCtx.fillRect(0, rowY + Math.max(5, cellH * 0.13), size, 2);
 
     const floorLitBias = rand() < 0.32 ? 0.16 : -0.06;
 
@@ -362,16 +362,16 @@ export function createCityTextureLibrary(): CityTextureLibrary {
     seed: 101,
     wallColor: '#37485c',
     roofColor: '#2a3442',
-    ledgeColor: '#586c82',
-    mullionColor: '#1d2734',
-    glassDarkColor: '#1b2b3d',
-    glassTintColor: '#365472',
+    ledgeColor: '#44576d',
+    mullionColor: '#283646',
+    glassDarkColor: '#223346',
+    glassTintColor: '#385470',
     warmLightRatio: 0.46,
     litProbability: 0.3,
-    wallRoughnessHex: '#7d7d7d',
-    glassRoughnessHex: '#242424',
-    cols: 10,
-    rows: 8,
+    wallRoughnessHex: '#848484',
+    glassRoughnessHex: '#505050',
+    cols: 8,
+    rows: 6,
   });
 
   const modernMidrise = buildFacadeSet({

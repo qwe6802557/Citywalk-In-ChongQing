@@ -142,8 +142,38 @@ export class RoadGraphNavigator {
     wy: number | null,
     wz: number,
     requireDrivable = true,
-  ): { x: number; y: number; z: number; yaw: number; roadName: string } | null {
-    const snap = this.snapToNearestNode(wx, wy, wz, requireDrivable);
+    minEscapeDistMeters = 0,
+  ): { x: number; y: number; z: number; yaw: number; roadName: string; tier: number } | null {
+    let bestNode: GraphNode | null = null;
+    let bestScore = Infinity;
+
+    for (const node of this.nodes) {
+      if (requireDrivable && !node.hasDrivableEdge) {
+        continue;
+      }
+      const dPlanar = Math.hypot(node.x - wx, node.z - wz);
+      if (minEscapeDistMeters > 0 && dPlanar < minEscapeDistMeters) {
+        continue;
+      }
+      const hasMainEdge = node.edges.some((e) => e.tier <= 1);
+      const arterialBonus = minEscapeDistMeters > 0 && hasMainEdge ? 0 : minEscapeDistMeters > 0 ? 10 : 0;
+      const dVert = wy === null ? 0 : Math.abs(node.y - wy) * 2.2;
+      const score = dPlanar + dVert + arterialBonus;
+      if (score < bestScore) {
+        bestScore = score;
+        bestNode = node;
+      }
+    }
+
+    const snap = bestNode
+      ? {
+          x: bestNode.x,
+          y: bestNode.y,
+          z: bestNode.z,
+          roadName: bestNode.roadName,
+          nodeId: bestNode.id,
+        }
+      : this.snapToNearestNode(wx, wy, wz, requireDrivable);
     if (!snap) {
       return null;
     }
@@ -151,6 +181,7 @@ export class RoadGraphNavigator {
     let bestDirX = 0;
     let bestDirZ = 1;
     let bestLenSq = 0;
+    let bestTier = 2;
     for (const edge of node.edges) {
       if (requireDrivable && edge.tier === 3) {
         continue;
@@ -163,6 +194,7 @@ export class RoadGraphNavigator {
         bestLenSq = lenSq;
         bestDirX = dx;
         bestDirZ = dz;
+        bestTier = edge.tier;
       }
     }
     const yaw = bestLenSq > 1e-4 ? Math.atan2(bestDirX, bestDirZ) : 0;
@@ -172,6 +204,7 @@ export class RoadGraphNavigator {
       z: snap.z,
       yaw,
       roadName: snap.roadName,
+      tier: bestTier,
     };
   }
 

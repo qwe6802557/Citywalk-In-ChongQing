@@ -35,18 +35,32 @@ export class RaceCheckpointRenderer {
     this.activeRingMesh = new THREE.Mesh(gateRingGeo, activeRingMat);
     this.activeRingMesh.position.y = 4.4;
 
-    const beamGeo = new THREE.CylinderGeometry(3.8, 6.2, 58, 20, 1, true);
-    beamGeo.translate(0, 29, 0);
+    // 26m 高度柔和渐隐琥珀金光柱，高速冲刺临近光门时自然消融于顶部 HUD 之下不遮字
+    const beamHeight = 26;
+    const beamGeo = new THREE.CylinderGeometry(4.4, 6.2, beamHeight, 24, 12, true);
+    beamGeo.translate(0, beamHeight * 0.5, 0);
+    const beamPos = beamGeo.getAttribute('position');
+    const beamColors = new Float32Array(beamPos.count * 3);
+    for (let i = 0; i < beamPos.count; i += 1) {
+      const t = THREE.MathUtils.clamp(beamPos.getY(i) / beamHeight, 0, 1);
+      const fade = Math.pow(1 - t, 2.2) * Math.min(1, t * 8.0 + 0.14);
+      beamColors[i * 3] = fade;
+      beamColors[i * 3 + 1] = fade * 0.78;
+      beamColors[i * 3 + 2] = fade * 0.22;
+    }
+    beamGeo.setAttribute('color', new THREE.BufferAttribute(beamColors, 3));
     const beamMat = new THREE.MeshBasicMaterial({
-      color: '#f59e0b',
+      color: '#ffffff',
+      vertexColors: true,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.26,
       side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       fog: false,
     });
     this.activeBeamMesh = new THREE.Mesh(beamGeo, beamMat);
+    this.activeBeamMesh.renderOrder = 7;
 
     const groundGeo = new THREE.RingGeometry(4.8, 6.6, 36);
     groundGeo.rotateX(-Math.PI / 2);

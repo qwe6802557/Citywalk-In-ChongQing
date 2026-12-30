@@ -213,6 +213,7 @@ export class CityMaterialUpgrader {
         node.material = this.ensureRafflesLightShow(initialPreset).sailMaterial;
         return;
       } else if (matNames.includes('Mat_RFC_CrystalSkyGlass')) {
+        applyWorldBoxUvs(node, 12, 12);
         node.material = this.ensureRafflesLightShow(initialPreset).crystalMaterial;
         return;
       } else if (matNames.includes('Mat_RFC_SkyGardenGlow')) {
@@ -474,41 +475,58 @@ export class CityMaterialUpgrader {
         const stoneAlbedo = this.loadFlowTexture('/textures/cq_jfb_limestone_albedo.jpg', true);
         const stoneNormal = this.loadFlowTexture('/textures/cq_jfb_limestone_normal.jpg', false);
         const stoneRough = this.loadFlowTexture('/textures/cq_jfb_limestone_roughness.jpg', false);
-        mat.color.set('#f4eee0');
+        mat.color.set('#dfd8ca');
         mat.map = stoneAlbedo;
         mat.normalMap = stoneNormal;
         mat.normalScale = new THREE.Vector2(0.88, 0.88);
         mat.roughnessMap = stoneRough;
-        mat.roughness = 0.66;
+        mat.roughness = 0.74;
         mat.metalness = 0.04;
-        mat.envMapIntensity = 0.82;
+        mat.envMapIntensity = 0.64;
         mat.needsUpdate = true;
         this.wetMaterials.push({
           material: mat,
-          dryRoughness: 0.66,
-          wetRoughness: 0.28,
-          dryEnv: 0.82,
-          wetEnv: 1.65,
+          dryRoughness: 0.74,
+          wetRoughness: 0.3,
+          dryEnv: 0.64,
+          wetEnv: 1.4,
         });
         break;
       }
       case 'Mat_JFB_MarblePlinth': {
         const plinthNormal = this.loadFlowTexture('/textures/cq_jfb_limestone_normal.jpg', false);
         const plinthRough = this.loadFlowTexture('/textures/cq_jfb_limestone_roughness.jpg', false);
-        mat.color.set('#dce2ec');
+        mat.color.set('#b8c2ce');
         mat.normalMap = plinthNormal;
-        mat.normalScale = new THREE.Vector2(0.52, 0.52);
+        mat.normalScale = new THREE.Vector2(0.56, 0.56);
         mat.roughnessMap = plinthRough;
-        mat.roughness = 0.52;
-        mat.metalness = 0.08;
-        mat.envMapIntensity = 0.95;
+        mat.roughness = 0.64;
+        mat.metalness = 0.06;
+        mat.envMapIntensity = 0.62;
         mat.needsUpdate = true;
         this.wetMaterials.push({
           material: mat,
-          dryRoughness: 0.52,
-          wetRoughness: 0.18,
-          dryEnv: 0.95,
-          wetEnv: 1.9,
+          dryRoughness: 0.64,
+          wetRoughness: 0.22,
+          dryEnv: 0.62,
+          wetEnv: 1.45,
+        });
+        break;
+      }
+      case 'Mat_JFB_DarkBronze': {
+        // 提亮解放碑碑座铭文浮雕青铜质感，消除暮色下缩成死黑方块的观感
+        mat.color.set('#5a4a3a');
+        mat.roughness = 0.44;
+        mat.metalness = 0.58;
+        mat.envMapIntensity = 1.35;
+        mat.emissive.set('#382b1e');
+        mat.needsUpdate = true;
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 0.16,
+          dayIntensity: 0.0,
+          duskColor: '#66533f',
+          dayColor: '#5a4a3a',
         });
         break;
       }
@@ -516,19 +534,28 @@ export class CityMaterialUpgrader {
       case 'Mat_Bridge_PierConcrete': {
         const concAlbedo = this.loadFlowTexture('/textures/cq_concrete_facade_albedo.jpg', true);
         const concNormal = this.loadFlowTexture('/textures/cq_concrete_facade_normal.jpg', false);
-        mat.color.set('#b4bcc6');
+        mat.color.set('#cbd3dc');
         mat.map = concAlbedo;
         mat.normalMap = concNormal;
         mat.normalScale = new THREE.Vector2(0.65, 0.65);
-        mat.roughness = 0.82;
+        mat.roughness = 0.80;
         mat.metalness = 0.06;
+        mat.envMapIntensity = 0.96;
+        mat.emissive.set('#38465a');
         mat.needsUpdate = true;
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 0.16,
+          dayIntensity: 0.0,
+          duskColor: '#cbd3dc',
+          dayColor: '#c4ccd6',
+        });
         this.wetMaterials.push({
           material: mat,
-          dryRoughness: 0.82,
+          dryRoughness: 0.80,
           wetRoughness: 0.36,
-          dryEnv: 0.72,
-          wetEnv: 1.45,
+          dryEnv: 0.96,
+          wetEnv: 1.55,
         });
         break;
       }
@@ -608,7 +635,10 @@ export class CityMaterialUpgrader {
     mat.map = set.map;
     mat.roughnessMap = set.roughnessMap;
     mat.normalMap = facadeDetailNormal;
-    mat.normalScale = new THREE.Vector2(0.45, 0.45);
+    mat.normalScale = new THREE.Vector2(
+      mat.name === 'Mat_Bldg_GlassTower' ? 0.12 : 0.2,
+      mat.name === 'Mat_Bldg_GlassTower' ? 0.12 : 0.2,
+    );
     mat.emissive.set('#ffffff');
     mat.emissiveMap = set.emissiveMap;
     mat.roughness = 0.9;

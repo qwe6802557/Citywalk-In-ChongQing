@@ -18,6 +18,12 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 
 const modeLabel = computed(() => {
   if (props.snapshot.mode === LocomotionMode.Transit) {
+    if (props.snapshot.transitKind === 'cableway') {
+      return '空中索道';
+    }
+    if (props.snapshot.transitKind === 'ferry') {
+      return props.snapshot.lightingPreset === 'day' ? '江面游船' : '江面夜游';
+    }
     return '轨道乘行';
   }
   return props.snapshot.mode === LocomotionMode.Driving ? '载具驾驶' : '街头漫游';
@@ -233,6 +239,7 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
   height: 186px;
+  overflow: hidden;
   background: #081b28;
   transition: height 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -387,5 +394,56 @@ onBeforeUnmount(() => {
   font-family: var(--cq-font-sans);
   font-size: 10.5px;
   color: rgba(148, 163, 184, 0.78);
+}
+
+@media (max-height: 780px) {
+  .gta-radar-shell {
+    width: 246px;
+  }
+
+  .gta-radar-shell.is-peninsula {
+    width: 298px;
+  }
+
+  .radar-viewport {
+    height: 120px;
+  }
+
+  .gta-radar-shell.is-peninsula .radar-viewport {
+    height: 158px;
+  }
+
+  .radar-topbar {
+    padding: 5px 7px;
+    gap: 4px;
+  }
+
+  .radar-status-left {
+    gap: 4px;
+    overflow: hidden;
+  }
+
+  .mode-pill {
+    font-size: 10px;
+    padding: 1px 5px;
+  }
+
+  .stratum-tag {
+    display: none;
+  }
+
+  .alt-readout {
+    font-size: 10.5px;
+  }
+
+  .zoom-toggle-btn {
+    flex-shrink: 0;
+    font-size: 10px;
+    padding: 2px 5px;
+  }
+
+  .coord-hint {
+    display: none;
+  }
 }
 </style>

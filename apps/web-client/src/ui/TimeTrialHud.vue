@@ -140,12 +140,18 @@ const medalLabel = computed(() => {
 
 .countdown-banner {
   position: fixed;
-  top: 34%;
+  top: 32%;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  text-shadow: 0 8px 28px rgba(0, 0, 0, 0.85);
+  padding: 18px 34px 20px;
+  border-radius: 14px;
+  background: rgba(8, 13, 24, 0.9);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.62);
+  text-shadow: 0 6px 22px rgba(0, 0, 0, 0.85);
 }
 
 .countdown-title {

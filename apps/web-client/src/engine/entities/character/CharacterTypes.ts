@@ -13,4 +13,5 @@ export interface CharacterSyncPayload {
   isJumpingUp: boolean;
   sprinting: boolean;
   visible: boolean;
+  groundNormal?: { x: number; y: number; z: number };
 }

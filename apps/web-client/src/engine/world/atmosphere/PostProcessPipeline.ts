@@ -5,6 +5,7 @@ import {
   dot,
   float,
   length,
+  max,
   mix,
   pass,
   screenUV,
@@ -43,7 +44,8 @@ export class PostProcessPipeline {
     const baseRgb = combined.rgb;
     const luma = dot(baseRgb, vec3(0.2126, 0.7152, 0.0722));
     const satRgb = mix(vec3(luma, luma, luma), baseRgb, this.uSaturation);
-    const contrastRgb = satRgb.sub(0.5).mul(this.uContrast).add(0.5);
+    // 线性 HDR 空间以 18% 中灰为对比度支点并防负值裁剪，彻底避免暗部被拉黑死成纯黑块
+    const contrastRgb = max(satRgb.sub(0.18).mul(this.uContrast).add(0.18), vec3(0.0));
     const tintedRgb = contrastRgb.mul(this.uTint).add(this.uShadowTint);
 
     const distFromCenter = length(screenUV.sub(vec2(0.5, 0.5)));
@@ -70,32 +72,32 @@ export class PostProcessPipeline {
   public applyPhotoFilter(filterId: PhotoFilterId): void {
     switch (filterId) {
       case 'cyber':
-        this.uSaturation.value = 1.28;
-        this.uContrast.value = 1.14;
-        this.uTint.value.set(0.94, 1.02, 1.14);
-        this.uShadowTint.value.set(0.02, 0.0, 0.045);
-        this.uVignette.value = 0.34;
+        this.uSaturation.value = 1.32;
+        this.uContrast.value = 1.12;
+        this.uTint.value.set(0.85, 1.08, 1.28);
+        this.uShadowTint.value.set(0.008, 0.024, 0.052);
+        this.uVignette.value = 0.3;
         break;
       case 'film':
         this.uSaturation.value = 0.92;
-        this.uContrast.value = 1.08;
+        this.uContrast.value = 1.06;
         this.uTint.value.set(1.05, 1.01, 0.94);
-        this.uShadowTint.value.set(0.0, 0.022, 0.024);
-        this.uVignette.value = 0.28;
+        this.uShadowTint.value.set(0.004, 0.014, 0.016);
+        this.uVignette.value = 0.24;
         break;
       case 'noir':
         this.uSaturation.value = 0.04;
-        this.uContrast.value = 1.28;
-        this.uTint.value.set(1.02, 1.01, 0.98);
-        this.uShadowTint.value.set(0.0, 0.0, 0.0);
-        this.uVignette.value = 0.42;
+        this.uContrast.value = 1.04;
+        this.uTint.value.set(1.04, 1.03, 1.0);
+        this.uShadowTint.value.set(0.016, 0.016, 0.019);
+        this.uVignette.value = 0.28;
         break;
       case 'golden':
-        this.uSaturation.value = 1.18;
-        this.uContrast.value = 1.07;
-        this.uTint.value.set(1.12, 0.99, 0.84);
-        this.uShadowTint.value.set(0.028, 0.012, 0.0);
-        this.uVignette.value = 0.26;
+        this.uSaturation.value = 1.24;
+        this.uContrast.value = 1.08;
+        this.uTint.value.set(1.28, 1.02, 0.72);
+        this.uShadowTint.value.set(0.026, 0.012, 0.002);
+        this.uVignette.value = 0.3;
         break;
       case 'natural':
       default:

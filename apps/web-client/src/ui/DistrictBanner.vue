@@ -48,19 +48,24 @@ onBeforeUnmount(() => {
 <style scoped>
 .district-cinema-title {
   pointer-events: none;
-  display: flex;
+  display: inline-flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 2px 0;
-  text-shadow: 0 2px 16px rgba(2, 6, 23, 0.85);
+  gap: 3px;
+  padding: 8px 14px 9px;
+  border-radius: 8px;
+  background: rgba(9, 14, 24, 0.54);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(248, 250, 252, 0.13);
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.42);
+  text-shadow: 0 1px 10px rgba(2, 6, 23, 0.85);
 }
 
 .kicker {
   font-family: var(--cq-font-mono);
   font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.22em;
-  color: rgba(245, 158, 11, 0.9);
+  letter-spacing: 0.2em;
+  color: #fbbf24;
 }
 
 .title-text {

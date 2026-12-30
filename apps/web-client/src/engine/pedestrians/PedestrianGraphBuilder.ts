@@ -14,11 +14,18 @@ import {
 import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
 import type { StreetPropObstacle } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
 
-/** 路边视觉地面精确采样回调（基于 Vis_Terrain_Yuzhong BVH 射线） */
+/** 路边视觉地面精确采样回调（联合地形、沥青路面、跨江桥面与石阶梯坎 BVH 射线） */
 export type VisualGroundSampler = (
   worldX: number,
   worldZ: number,
-) => { y: number; normalY: number } | null;
+  refY?: number,
+) => {
+  y: number;
+  normalX?: number;
+  normalY: number;
+  normalZ?: number;
+  isRoadAsphalt?: boolean;
+} | null;
 
 /** 单条可供 NPC 行人巡游的三维步行样条路径（覆盖路缘外侧人行道、商圈广场、石阶梯坎与跨江大桥步道） */
 export interface PedestrianPath {
@@ -141,8 +148,8 @@ export class PedestrianObstacleGuard {
     this.waterY = pack.waterY;
     this.indexBuildings(pack.buildings);
     this.indexCarriageways(pack.roads);
-    // 解放碑英雄地标八角大理石基座（半径 11.4m + 台阶）未录入 OSM 常规建筑轮廓，显式加入防穿模区
-    this.addPointObstacle(-352.67, 77.8, 376.78, 12.6);
+    // 解放碑英雄地标八角大理石基座与白色石栏杆外缘（半径 14.0m）显式加入禁入区，杜绝行人穿进护栏内部
+    this.addPointObstacle(-352.67, 77.8, 376.78, 14.0);
 
     if (obstacles) {
       for (const c of obstacles.copingSegments) {
@@ -188,10 +195,10 @@ export class PedestrianObstacleGuard {
           }
         }
         for (const lamp of obstacles.furnitureLayout.lamps) {
-          this.addPointObstacle(lamp.x, lamp.y, lamp.z, 0.56);
+          this.addPointObstacle(lamp.x, lamp.y, lamp.z, 0.62);
         }
         for (const tree of obstacles.furnitureLayout.trees) {
-          this.addPointObstacle(tree.x, tree.y, tree.z, 0.96);
+          this.addPointObstacle(tree.x, tree.y, tree.z, 1.38);
         }
       }
       for (const pole of obstacles.signalPoles) {
@@ -264,19 +271,43 @@ export class PedestrianObstacleGuard {
     return false;
   }
 
-  /** 判断候选三维点是否落入任意一条机动车道柏油路面（含全部车道与路缘石宽度），严禁行人走上马路 */
-  public isInsideAnyRoadAsphalt(x: number, y: number, z: number): boolean {
+  /**
+   * 判断候选三维点是否落入任意一条机动车道柏油路面：
+   * - 运行时默认走 O(1) 空间栅格（halfW + 1.48m）零射线开销；
+   * - 离线构图期启用 5 点视觉地面射线探针，拦截路口斜接外扩角等一切视觉沥青面
+   */
+  public isInsideAnyRoadAsphalt(
+    x: number,
+    y: number,
+    z: number,
+    includeGroundProbe = false,
+  ): boolean {
     const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
     const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
     const list = this.fullRoadBuckets.get(`${cx}_${cz}`);
-    if (!list) {
-      return false;
+    if (list) {
+      for (const seg of list) {
+        const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+        if (distSq < seg.innerHalfW * seg.innerHalfW) {
+          const cy = seg.ay + (seg.by - seg.ay) * t;
+          if (Math.abs(y - cy) < 2.6) {
+            return true;
+          }
+        }
+      }
     }
-    for (const seg of list) {
-      const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
-      if (distSq < seg.innerHalfW * seg.innerHalfW) {
-        const cy = seg.ay + (seg.by - seg.ay) * t;
-        if (Math.abs(y - cy) < 2.6) {
+    if (includeGroundProbe && this.groundSampler) {
+      const probeR = 0.85;
+      const probes: ReadonlyArray<[number, number]> = [
+        [0, 0],
+        [probeR, 0],
+        [-probeR, 0],
+        [0, probeR],
+        [0, -probeR],
+      ];
+      for (let i = 0; i < probes.length; i += 1) {
+        const hit = this.groundSampler(x + probes[i][0], z + probes[i][1]);
+        if (hit && hit.isRoadAsphalt && Math.abs(hit.y - y) < 2.2) {
           return true;
         }
       }
@@ -306,7 +337,8 @@ export class PedestrianObstacleGuard {
         const hit = this.groundSampler(x, z);
         if (
           !hit ||
-          hit.normalY < 0.74 ||
+          hit.isRoadAsphalt ||
+          hit.normalY < 0.88 ||
           hit.y <= this.waterY + 1.5 ||
           Math.abs(hit.y - y) > 0.78
         ) {
@@ -335,7 +367,7 @@ export class PedestrianObstacleGuard {
       if (this.isStaticBlocked(px, py, pz)) {
         return false;
       }
-      if (forbidAnyAsphalt && this.isInsideAnyRoadAsphalt(px, py, pz)) {
+      if (forbidAnyAsphalt && this.isInsideAnyRoadAsphalt(px, py, pz, true)) {
         return false;
       }
       if (checkCarLanes && this.isInsideOtherCarLane(selfRoadId, px, py, pz)) {
@@ -414,7 +446,7 @@ export class PedestrianObstacleGuard {
       }
       const trueHalfW = getRoadHalfWidth(rd);
       const innerHalfW = Math.max(1.5, trueHalfW - 1.15);
-      const fullAsphaltHalfW = trueHalfW + 0.42;
+      const fullAsphaltHalfW = trueHalfW + 1.48;
       for (let i = 0; i < rd.pts.length - 1; i += 1) {
         const a = rd.pts[i];
         const b = rd.pts[i + 1];
@@ -513,7 +545,8 @@ function outerSidewalkOffsetMeters(road: RadarRoadSegment): number {
   if (road.tier === 3) {
     return 0;
   }
-  return getRoadHalfWidth(road) + 1.65;
+  const halfW = getRoadHalfWidth(road);
+  return halfW <= 3.1 ? halfW + 3.15 : halfW + 2.75;
 }
 
 function isNearHotspot(x: number, z: number, viewpoints: LandmarkViewpoint[]): boolean {
@@ -572,13 +605,10 @@ export function buildPedestrianWalkGraph(
   };
 
   for (const road of pack.roads) {
-    if (road.pts.length < 2 || road.name.includes('隧道')) {
+    if (road.pts.length < 2 || road.name.includes('隧道') || road.bridge) {
       continue;
     }
-    const isQiansimenBridge = road.bridge && road.name.includes('千厮门');
-    if (road.bridge && !isQiansimenBridge) {
-      continue;
-    }
+    const isQiansimenBridge = false;
 
     const clipped = road.pts.filter(
       (p) => Math.abs(p[0]) <= WORLD_LIMIT && Math.abs(p[2]) <= WORLD_LIMIT,
@@ -604,8 +634,45 @@ export function buildPedestrianWalkGraph(
         outZ: number;
       }> = [];
       if (isElevated) {
-        for (let i = 0; i < offsetPts.length; i += 1) {
-          samplePts.push({ pt: offsetPts[i], outX: 0, outZ: 0 });
+        for (let i = 0; i < offsetPts.length - 1; i += 1) {
+          const a = offsetPts[i];
+          const b = offsetPts[i + 1];
+          const segLen = Math.hypot(b[0] - a[0], b[2] - a[2]);
+          const subSteps = isStairs ? Math.max(1, Math.ceil(segLen / 2.6)) : 1;
+          const halfStep = (road.width ?? 3.2) * 0.5;
+          const stairRx = segLen > 0.25 ? -(b[2] - a[2]) / segLen : 0;
+          const stairRz = segLen > 0.25 ? (b[0] - a[0]) / segLen : 1;
+          const probeOffsets = [
+            0,
+            -halfStep * 0.55,
+            halfStep * 0.55,
+            -(halfStep + 0.35),
+            halfStep + 0.35,
+          ];
+          for (let s = 0; s <= subSteps; s += 1) {
+            if (i > 0 && s === 0) {
+              continue;
+            }
+            const f = s / subSteps;
+            const px = a[0] + (b[0] - a[0]) * f;
+            const py = a[1] + (b[1] - a[1]) * f;
+            const pz = a[2] + (b[2] - a[2]) * f;
+            let raisedY = py;
+            if (isStairs) {
+              for (let k = 0; k < probeOffsets.length; k += 1) {
+                const lat = probeOffsets[k];
+                const gx = px + stairRx * lat;
+                const gz = pz + stairRz * lat;
+                const gHit = visualGroundSampler ? visualGroundSampler(gx, gz) : null;
+                const gy = gHit ? gHit.y : sampleTerrainY(gx, gz);
+                if (Math.abs(gy - py) <= 2.8 && gy > raisedY) {
+                  raisedY = gy;
+                }
+              }
+              raisedY += 0.36;
+            }
+            samplePts.push({ pt: [px, raisedY, pz], outX: 0, outZ: 0 });
+          }
         }
       } else {
         for (let i = 0; i < offsetPts.length - 1; i += 1) {
@@ -638,7 +705,7 @@ export function buildPedestrianWalkGraph(
       }
 
       let currentRun: THREE.Vector3[] = [];
-      const lateralProbes = isElevated ? [0] : [0, 1.05, 1.9, -0.45];
+      const lateralProbes = isElevated ? [0] : [0, 1.15, 2.2, 3.2];
 
       for (let i = 0; i < samplePts.length; i += 1) {
         const { pt, outX, outZ } = samplePts[i];
@@ -658,13 +725,19 @@ export function buildPedestrianWalkGraph(
               continue;
             }
           } else {
-            // 路边人行道严格采样真实视觉地面高程，自动剔除陡坎临崖侧与垂直堡坎墙面
+            // 路边人行道严格采样真实视觉地面高程，自动剔除沥青车行道、李子坝未硬化草坡护岸与陡坎墙面
+            const inLizibaGrassBank =
+              wx >= -435 && wx <= -292 && wz >= -180 && wz <= -132;
+            if (inLizibaGrassBank) {
+              continue;
+            }
             const groundHit = visualGroundSampler ? visualGroundSampler(wx, wz) : null;
-            if (visualGroundSampler && !groundHit) {
+            if (visualGroundSampler && (!groundHit || groundHit.isRoadAsphalt)) {
               continue;
             }
             const terrY = groundHit ? groundHit.y : sampleTerrainY(wx, wz);
-            const slopeOk = groundHit ? groundHit.normalY >= 0.74 : true;
+            // 收紧非石阶人行道允许坡度至 20.7°（normalY >= 0.935），彻底杜绝行人在陡绿草坡上横穿行走
+            const slopeOk = groundHit ? groundHit.normalY >= 0.935 : true;
             const relY = terrY - pt[1];
             if (!slopeOk || terrY <= pack.waterY + 1.6 || relY < -1.25 || relY > 1.25) {
               continue;
@@ -675,7 +748,7 @@ export function buildPedestrianWalkGraph(
           if (obstacleGuard.isStaticBlocked(wx, wy, wz)) {
             continue;
           }
-          if (!isElevated && obstacleGuard.isInsideAnyRoadAsphalt(wx, wy, wz)) {
+          if (!isElevated && obstacleGuard.isInsideAnyRoadAsphalt(wx, wy, wz, true)) {
             continue;
           }
           if (isQiansimenBridge && obstacleGuard.isInsideOtherCarLane(road.id, wx, wy, wz)) {
@@ -745,7 +818,7 @@ export function buildPedestrianWalkGraph(
         let groundValid = true;
         if (visualGroundSampler) {
           const hit = visualGroundSampler(pt.x, pt.z);
-          if (!hit || hit.normalY < 0.74 || hit.y <= pack.waterY + 1.6) {
+          if (!hit || hit.isRoadAsphalt || hit.normalY < 0.86 || hit.y <= pack.waterY + 1.6) {
             groundValid = false;
           } else {
             pt.y = hit.y;
@@ -759,7 +832,7 @@ export function buildPedestrianWalkGraph(
         const blocked =
           !groundValid ||
           obstacleGuard.isStaticBlocked(pt.x, pt.y, pt.z) ||
-          obstacleGuard.isInsideAnyRoadAsphalt(pt.x, pt.y, pt.z);
+          obstacleGuard.isInsideAnyRoadAsphalt(pt.x, pt.y, pt.z, true);
         if (!blocked) {
           const prev = run.length > 0 ? run[run.length - 1] : null;
           const stepOk =
@@ -792,12 +865,20 @@ export function buildPedestrianWalkGraph(
 
   const jfbVp = viewpoints.find((v) => v.id === 'jiefangbei');
   if (jfbVp) {
+    // 解放碑内圈大理石广场（严格内缩避开 r=14m 碑座护栏与南侧路缘边线）及南/东侧外围宽幅步行带
     pushValidatedManualLoop([
-      new THREE.Vector3(jfbVp.x - 16, jfbVp.y - 0.84, jfbVp.z - 8),
-      new THREE.Vector3(jfbVp.x + 14, jfbVp.y - 0.84, jfbVp.z - 12),
-      new THREE.Vector3(jfbVp.x + 22, jfbVp.y - 0.84, jfbVp.z - 38),
-      new THREE.Vector3(jfbVp.x - 12, jfbVp.y - 0.84, jfbVp.z - 36),
-      new THREE.Vector3(jfbVp.x - 16, jfbVp.y - 0.84, jfbVp.z - 8),
+      new THREE.Vector3(-367, jfbVp.y - 0.8, 385),
+      new THREE.Vector3(-368, jfbVp.y - 0.8, 369),
+      new THREE.Vector3(-340, jfbVp.y - 0.8, 365),
+      new THREE.Vector3(-336, jfbVp.y - 0.8, 383),
+      new THREE.Vector3(-354, jfbVp.y - 0.8, 389),
+      new THREE.Vector3(-367, jfbVp.y - 0.8, 385),
+    ]);
+    pushValidatedManualLoop([
+      new THREE.Vector3(-348, jfbVp.y - 0.8, 412),
+      new THREE.Vector3(-326, jfbVp.y - 0.8, 404),
+      new THREE.Vector3(-318, jfbVp.y - 0.8, 382),
+      new THREE.Vector3(-322, jfbVp.y - 0.8, 360),
     ]);
   }
 
@@ -810,6 +891,96 @@ export function buildPedestrianWalkGraph(
       new THREE.Vector3(hydVp.x + 38, hydVp.y - 0.84, hydVp.z - 22),
     ]);
   }
+
+  // 江北嘴来福士亲水观景露台（与 JBZ_Shore_Base 露台平面 y=9.28 精准对齐，内缩栏杆 3.2m 防穿栏）
+  const pushElevatedScenicLoop = (pts: THREE.Vector3[]): void => {
+    const cum: number[] = [0];
+    let acc = 0;
+    for (let i = 1; i < pts.length; i += 1) {
+      acc += pts[i].distanceTo(pts[i - 1]);
+      cum.push(acc);
+    }
+    if (acc < 10) return;
+    paths.push({
+      id: paths.length,
+      points: pts,
+      cumLengths: cum,
+      totalLength: acc,
+      isHotspot: true,
+      isStairs: false,
+      isElevatedWalkway: true,
+      nextPaths: [],
+    });
+    const rev = [...pts].reverse();
+    const revCum: number[] = [0];
+    let revAcc = 0;
+    for (let i = 1; i < rev.length; i += 1) {
+      revAcc += rev[i].distanceTo(rev[i - 1]);
+      revCum.push(revAcc);
+    }
+    paths.push({
+      id: paths.length,
+      points: rev,
+      cumLengths: revCum,
+      totalLength: revAcc,
+      isHotspot: true,
+      isStairs: false,
+      isElevatedWalkway: true,
+      nextPaths: [],
+    });
+  };
+
+  const rDeckYaw = (24 * Math.PI) / 180;
+  const rCs = Math.cos(rDeckYaw);
+  const rSn = Math.sin(rDeckYaw);
+  const toRafflesWorld = (lx: number, lz: number): THREE.Vector3 =>
+    new THREE.Vector3(62.0 + lx * rCs - lz * rSn, 11.52, -856.0 + lx * rSn + lz * rCs);
+  pushElevatedScenicLoop([
+    toRafflesWorld(-16.5, 5.2),
+    toRafflesWorld(0.0, 5.4),
+    toRafflesWorld(16.5, 5.2),
+    toRafflesWorld(16.5, -3.5),
+    toRafflesWorld(0.0, -4.0),
+    toRafflesWorld(-16.5, -3.5),
+    toRafflesWorld(-16.5, 5.2),
+  ]);
+  // 增补来福士平台前景与中景纵深漫步环线（避让 lz=-1.6 观景长椅），让游客自然分布在平台前后景
+  pushElevatedScenicLoop([
+    toRafflesWorld(-14.5, 1.4),
+    toRafflesWorld(0.0, 1.8),
+    toRafflesWorld(14.5, 1.4),
+    toRafflesWorld(14.5, -5.4),
+    toRafflesWorld(0.0, -5.8),
+    toRafflesWorld(-14.5, -5.4),
+    toRafflesWorld(-14.5, 1.4),
+  ]);
+
+  // 长江索道新华路北站观景露台与站前宽幅广场游客漫步环线（覆盖悬挑主露台、左侧延展临崖带与站房入站广场）
+  const cYaw = Math.atan2(380, 230);
+  const cCs = Math.cos(cYaw);
+  const cSn = Math.sin(cYaw);
+  const toCableWorld = (lx: number, lz: number): THREE.Vector3 =>
+    new THREE.Vector3(457.2 + lx * cCs + lz * cSn, 56.57, 398.6 - lx * cSn + lz * cCs);
+  // 长江索道新华路北站悬挑主露台与左侧 (+X) 延伸平台严格贴合混凝土顶面 y=56.57（彻底根除采样到台下地形导致的半沉穿模）
+  pushElevatedScenicLoop([
+    toCableWorld(-5.4, -1.5),
+    toCableWorld(5.4, -1.5),
+    toCableWorld(22.2, -1.5),
+    toCableWorld(22.2, -3.7),
+    toCableWorld(5.4, -3.7),
+    toCableWorld(-5.4, -3.7),
+    toCableWorld(-5.4, -1.5),
+  ]);
+  // 索道北站站前宽幅实心广场漫步环线（保持在悬挑台后方 lz <= -6.8 实心硬化地砖区，让游客自然分布在广场中轴与左翼）
+  pushValidatedManualLoop([
+    toCableWorld(-4.0, -7.2),
+    toCableWorld(4.5, -7.2),
+    toCableWorld(13.5, -7.2),
+    toCableWorld(14.5, -11.8),
+    toCableWorld(5.5, -12.8),
+    toCableWorld(-4.5, -11.8),
+    toCableWorld(-4.0, -7.2),
+  ]);
 
   // 仅当相邻街口端点间距 <= 5.5m 且过渡连线不穿越压顶/护栏/建筑时建立续行连通
   const startBuckets = new Map<string, number[]>();

@@ -19,8 +19,17 @@ interface DeformableMeshRecord {
   geometry: THREE.BufferGeometry;
   basePositions: Float32Array;
   workingPositions: Float32Array;
+  baseNormals: Float32Array;
+  workingNormals: Float32Array;
   localToRootMatrix: THREE.Matrix4;
   rootToLocalMatrix: THREE.Matrix4;
+}
+
+interface UnpackedGeometrySnapshot {
+  basePositions: Float32Array;
+  workingPositions: Float32Array;
+  baseNormals: Float32Array;
+  workingNormals: Float32Array;
 }
 
 interface SparkSlot {
@@ -58,6 +67,7 @@ export class VehicleDamageSystem {
   private hoodSmokeLocal = new THREE.Vector3(0, 0.42, 1.52);
 
   private deformableMeshes: DeformableMeshRecord[] = [];
+  private readonly unpackedSnapshots = new WeakMap<THREE.BufferGeometry, UnpackedGeometrySnapshot>();
   private readonly sparkMesh: THREE.InstancedMesh;
   private readonly smokeMesh: THREE.InstancedMesh;
   private readonly smokeMat: THREE.MeshBasicMaterial;
@@ -173,29 +183,80 @@ export class VehicleDamageSystem {
           return;
         }
 
-        // 若为 Meshopt Int16 量化属性，须先反量化展开为独立可写 Float32Array 避免原地写入溢出
-        const base = new Float32Array(posAttr.count * 3);
-        const working = new Float32Array(posAttr.count * 3);
-        const v = new THREE.Vector3();
-        for (let i = 0; i < posAttr.count; i += 1) {
-          v.fromBufferAttribute(posAttr, i);
-          base[i * 3] = v.x;
-          base[i * 3 + 1] = v.y;
-          base[i * 3 + 2] = v.z;
-          working[i * 3] = v.x;
-          working[i * 3 + 1] = v.y;
-          working[i * 3 + 2] = v.z;
+        // 首次绑定时将 Meshopt 量化 Int16 顶点与 Int8 法线一次性反量化展开为 Float32Array，
+        // 避免 computeVertexNormals() 将归一化 Int8 法线写零导致车身渲染纯黑，且热切换缓存载具时不重复替换 GPU 缓冲
+        let snapshot = this.unpackedSnapshots.get(geom);
+        if (!snapshot) {
+          const basePositions = new Float32Array(posAttr.count * 3);
+          const workingPositions = new Float32Array(posAttr.count * 3);
+          const v = new THREE.Vector3();
+          for (let i = 0; i < posAttr.count; i += 1) {
+            v.fromBufferAttribute(posAttr, i);
+            basePositions[i * 3] = v.x;
+            basePositions[i * 3 + 1] = v.y;
+            basePositions[i * 3 + 2] = v.z;
+            workingPositions[i * 3] = v.x;
+            workingPositions[i * 3 + 1] = v.y;
+            workingPositions[i * 3 + 2] = v.z;
+          }
+          const floatPosAttr = new THREE.BufferAttribute(workingPositions, 3);
+          floatPosAttr.setUsage(THREE.DynamicDrawUsage);
+          geom.setAttribute('position', floatPosAttr);
+
+          const baseNormals = new Float32Array(posAttr.count * 3);
+          const workingNormals = new Float32Array(posAttr.count * 3);
+          const existingNorm = geom.getAttribute('normal');
+          if (existingNorm && existingNorm.count === posAttr.count) {
+            for (let i = 0; i < posAttr.count; i += 1) {
+              v.fromBufferAttribute(existingNorm, i);
+              if (v.lengthSq() > 1e-6) {
+                v.normalize();
+              } else {
+                v.set(0, 1, 0);
+              }
+              baseNormals[i * 3] = v.x;
+              baseNormals[i * 3 + 1] = v.y;
+              baseNormals[i * 3 + 2] = v.z;
+              workingNormals[i * 3] = v.x;
+              workingNormals[i * 3 + 1] = v.y;
+              workingNormals[i * 3 + 2] = v.z;
+            }
+            const floatNormAttr = new THREE.BufferAttribute(workingNormals, 3);
+            floatNormAttr.setUsage(THREE.DynamicDrawUsage);
+            geom.setAttribute('normal', floatNormAttr);
+          } else {
+            const floatNormAttr = new THREE.BufferAttribute(workingNormals, 3);
+            floatNormAttr.setUsage(THREE.DynamicDrawUsage);
+            geom.setAttribute('normal', floatNormAttr);
+            geom.computeVertexNormals();
+            baseNormals.set(workingNormals);
+          }
+
+          snapshot = {
+            basePositions,
+            workingPositions,
+            baseNormals,
+            workingNormals,
+          };
+          this.unpackedSnapshots.set(geom, snapshot);
+        } else {
+          snapshot.workingPositions.set(snapshot.basePositions);
+          snapshot.workingNormals.set(snapshot.baseNormals);
+          geom.getAttribute('position').needsUpdate = true;
+          const normAttr = geom.getAttribute('normal');
+          if (normAttr) {
+            normAttr.needsUpdate = true;
+          }
         }
-        const floatAttr = new THREE.BufferAttribute(working, 3);
-        floatAttr.setUsage(THREE.DynamicDrawUsage);
-        geom.setAttribute('position', floatAttr);
 
         const localToRoot = new THREE.Matrix4().multiplyMatrices(invRoot, node.matrixWorld);
         const rootToLocal = new THREE.Matrix4().copy(localToRoot).invert();
         this.deformableMeshes.push({
           geometry: geom,
-          basePositions: base,
-          workingPositions: working,
+          basePositions: snapshot.basePositions,
+          workingPositions: snapshot.workingPositions,
+          baseNormals: snapshot.baseNormals,
+          workingNormals: snapshot.workingNormals,
           localToRootMatrix: localToRoot,
           rootToLocalMatrix: rootToLocal,
         });
@@ -223,14 +284,17 @@ export class VehicleDamageSystem {
     this.emitSparks(event.worldPoint, scaledIntensity);
   }
 
-  /** 按 [K] 键或换车时一键满血修复车身，所有钣金顶点瞬间无损还原至出厂平滑曲面 */
+  /** 按 [K] 键或换车时一键满血修复车身，所有钣金顶点与原厂平滑法线瞬间无损还原 */
   public repair(): void {
     this.resetDamageState();
     for (const rec of this.deformableMeshes) {
       rec.workingPositions.set(rec.basePositions);
-      const posAttr = rec.geometry.getAttribute('position');
-      posAttr.needsUpdate = true;
-      rec.geometry.computeVertexNormals();
+      rec.workingNormals.set(rec.baseNormals);
+      rec.geometry.getAttribute('position').needsUpdate = true;
+      const normAttr = rec.geometry.getAttribute('normal');
+      if (normAttr) {
+        normAttr.needsUpdate = true;
+      }
     }
   }
 
@@ -311,12 +375,13 @@ export class VehicleDamageSystem {
       this.sparkMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // 耐久低于 58% 时从引擎盖持续升腾故障白烟/黑烟
-    if (this.integrity < 58) {
-      const severity = THREE.MathUtils.clamp((58 - this.integrity) / 58, 0, 1);
-      const emitRate = 4 + severity * 14;
+    // 耐久低于 72% 时从前机盖散热格栅升腾水箱蒸汽，低于 42% 逐步转为深灰故障黑烟
+    if (this.integrity < 72) {
+      const severity = THREE.MathUtils.clamp((72 - this.integrity) / 72, 0, 1);
+      const emitRate = 6 + severity * 14;
       this.smokeEmitAccum += safeDt * emitRate;
-      this.smokeColorTmp.lerpColors(this.smokeColorLight, this.smokeColorDark, severity);
+      const darkMix = THREE.MathUtils.smoothstep(severity, 0.35, 0.9);
+      this.smokeColorTmp.lerpColors(this.smokeColorLight, this.smokeColorDark, darkMix);
       this.smokeMat.color.copy(this.smokeColorTmp);
 
       while (this.smokeEmitAccum >= 1) {
@@ -479,7 +544,7 @@ export class VehicleDamageSystem {
     slot.startScale = 0.35 + severity * 0.45;
     this.tempVec
       .copy(this.hoodSmokeLocal)
-      .add(new THREE.Vector3((Math.random() - 0.5) * 0.45, 0, (Math.random() - 0.5) * 0.35))
+      .add(new THREE.Vector3((Math.random() - 0.5) * 0.34, 0.14, (Math.random() - 0.5) * 0.28))
       .applyQuaternion(vehicleQuat)
       .add(vehiclePos);
     slot.pos.copy(this.tempVec);

@@ -69,10 +69,10 @@ export class BoardingController {
     cameraDriveBlend: 0,
   };
 
-  private static readonly APPROACH_SEC = 0.28;
-  private static readonly SEAT_SEC = 0.34;
-  private static readonly EXIT_OPEN_SEC = 0.24;
-  private static readonly EXIT_CLOSE_SEC = 0.34;
+  private static readonly APPROACH_SEC = 0.44;
+  private static readonly SEAT_SEC = 0.56;
+  private static readonly EXIT_OPEN_SEC = 0.30;
+  private static readonly EXIT_CLOSE_SEC = 0.42;
 
   public isBlockingInput(): boolean {
     return (
@@ -209,12 +209,14 @@ export class BoardingController {
       const ease = t * t * (3 - 2 * t);
       out.phase = 'entering_seat';
       out.overrideCharacter = true;
-      out.charPos.lerpVectors(this.worldEntryPos, this.worldSeatPos, Math.min(1, ease * 1.45));
+      const seatT = THREE.MathUtils.clamp(t / 0.72, 0, 1);
+      const seatEase = seatT * seatT * (3 - 2 * seatT);
+      out.charPos.lerpVectors(this.worldEntryPos, this.worldSeatPos, seatEase);
       out.charYaw = vehYaw;
-      out.charSpeedKmh = t < 0.55 ? 6.0 : 0;
-      out.charVisible = t < 0.52;
-      // 角色落座过半后立刻平稳带回闭合车门并在锁舌闭合节点触发厚重关门闷响
-      const doorOpen = t < 0.34 ? 1 : 0;
+      out.charSpeedKmh = t < 0.65 ? 6.0 : 0;
+      // 保持主角在整个开门入座窗口内全程可见，直至车门开始收合后才切换为座舱隐身态，杜绝空门无人的割裂帧
+      out.charVisible = t < 0.76;
+      const doorOpen = t < 0.68 ? 1 : 0;
       out.doorLeftTarget = this.side === 'L' ? doorOpen : 0;
       out.doorRightTarget = this.side === 'R' ? doorOpen : 0;
       if (!this.closeSfxPlayed && t >= 0.72) {

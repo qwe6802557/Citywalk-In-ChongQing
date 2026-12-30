@@ -51,8 +51,9 @@ export class StreetFurnitureBuilder {
     sampleTerrainY: (worldX: number, worldZ: number) => number,
     initialPreset: LightingPreset,
     foliage: SculptedFoliageGeometries,
+    signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
   ): StreetFurnitureLayout {
-    const layout = computeStreetFurnitureLayout(pack, viewpoints, sampleTerrainY);
+    const layout = computeStreetFurnitureLayout(pack, viewpoints, sampleTerrainY, signalPoles);
     this.buildLamps(layout.lamps);
     this.buildGuardrailChains(layout.bridgeRailChains, true);
     this.buildGuardrailChains(layout.cliffRailChains, false);
@@ -151,7 +152,7 @@ export class StreetFurnitureBuilder {
       metalness: 0.72,
     });
     const poleInst = new THREE.InstancedMesh(poleGeom, poleMat, lamps.length);
-    poleInst.castShadow = false;
+    poleInst.castShadow = true;
     poleInst.receiveShadow = true;
     poleInst.frustumCulled = false;
 
@@ -264,8 +265,12 @@ export class StreetFurnitureBuilder {
           cursor += postSpacing;
         }
         distAcc = (distAcc + horiz) % postSpacing;
-        if (i === pts.length - 2 && distAcc > 0.7) {
-          postPositions.push({ x: b[0], y: b[1], z: b[2], yaw });
+        if (i === pts.length - 2) {
+          const prev = postPositions[postPositions.length - 1];
+          const endDist = prev ? Math.hypot(b[0] - prev.x, b[2] - prev.z) : Infinity;
+          if (endDist > 0.25) {
+            postPositions.push({ x: b[0], y: b[1], z: b[2], yaw });
+          }
         }
       }
     }
@@ -278,7 +283,7 @@ export class StreetFurnitureBuilder {
     });
     const postInst = new THREE.InstancedMesh(postGeom, postMat, Math.max(1, postPositions.length));
     postInst.receiveShadow = true;
-    postInst.castShadow = false;
+    postInst.castShadow = true;
     postInst.frustumCulled = false;
 
     const dummy = new THREE.Object3D();

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   abs,
+  cameraPosition,
   clamp,
   cos,
   float,
@@ -9,7 +10,9 @@ import {
   length,
   mix,
   normalMap,
+  normalize,
   positionWorld,
+  pow,
   sin,
   smoothstep,
   texture,
@@ -43,6 +46,7 @@ export function createWetAsphaltRoadMaterial(
   const uTime = uniform(0);
   const uWetness = uniform(0);
   const uRainIntensity = uniform(0);
+  const uDusk = uniform(initialPreset === 'dusk' ? 1 : 0);
 
   const worldXZ = positionWorld.xz;
   const roadUv = worldXZ.mul(1 / 7.5);
@@ -58,8 +62,9 @@ export function createWetAsphaltRoadMaterial(
   const puddleField = pWaveA.mul(0.48).add(pWaveB.mul(0.34)).add(pWaveC.mul(0.18));
   const puddleMask = smoothstep(0.12, 0.56, puddleField).mul(uWetness);
 
-  // 湿润多孔沥青色值加深，积水区进一步压暗以凸显灯火与天光镜面反射
-  const dampFactor = mix(float(1.0), float(0.52), uWetness);
+  // 日间干燥沥青呈现真实风化浅灰质感以清晰承接人影与桥塔影；湿润多孔沥青与积水区压暗凸显灯火镜面反射
+  const dryDayLift = mix(float(1.32), float(1.0), uDusk);
+  const dampFactor = mix(dryDayLift, float(0.52), uWetness);
   const puddleDarken = mix(dampFactor, float(0.36), puddleMask);
   const wetColorNode = baseAlbedo.mul(puddleDarken);
 
@@ -88,6 +93,19 @@ export function createWetAsphaltRoadMaterial(
     baseNormalSample.b,
   );
 
+  // 暮色雨夜积水映射城市暖琥珀路灯与赛博青霓虹掠射反光，让湿滑沥青拥有真实水膜质感
+  const viewDir = normalize(cameraPosition.sub(positionWorld));
+  const roadFresnel = pow(clamp(float(1.0).sub(abs(viewDir.y)), 0.0, 1.0), 2.1);
+  const neonMix = sin(worldXZ.x.mul(0.055).sub(worldXZ.y.mul(0.048))).mul(0.5).add(0.5);
+  const cityPuddleCol = mix(vec3(0.96, 0.50, 0.14), vec3(0.24, 0.62, 0.94), neonMix.mul(0.45));
+  const rippleHighlight = float(1.0).add(abs(rippleWave).mul(0.65));
+  const puddleSheen = cityPuddleCol
+    .mul(puddleMask)
+    .mul(roadFresnel.mul(0.76).add(0.24))
+    .mul(rippleHighlight)
+    .mul(0.24)
+    .mul(uDusk);
+
   const material = new MeshStandardNodeMaterial({
     color: '#ffffff',
     metalness: 0.08,
@@ -98,6 +116,7 @@ export function createWetAsphaltRoadMaterial(
   material.colorNode = wetColorNode;
   material.roughnessNode = finalRough;
   material.normalNode = normalMap(perturbedNormalTex, vec2(dryNormalStrength));
+  material.emissiveNode = puddleSheen;
 
   let currentPreset: LightingPreset = initialPreset;
   let currentWetness = 0;
@@ -107,6 +126,7 @@ export function createWetAsphaltRoadMaterial(
     const wetEnv = currentPreset === 'dusk' ? 2.75 : 2.05;
     material.envMapIntensity = THREE.MathUtils.lerp(dryEnv, wetEnv, currentWetness);
     material.metalness = THREE.MathUtils.lerp(0.06, 0.24, currentWetness);
+    uDusk.value = currentPreset === 'dusk' ? 1 : 0;
   };
 
   syncEnvIntensity();

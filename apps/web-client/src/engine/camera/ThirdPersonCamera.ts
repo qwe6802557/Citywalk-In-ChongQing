@@ -15,12 +15,13 @@ export class ThirdPersonCamera {
   private smoothedDriveBlend = 0;
   private impactShakeTrauma = 0;
   private shakeClock = 0;
+  private snapPending = false;
 
   /** 相机与遮挡墙面保持的最小安全净距，防止近裁剪面穿墙看到吊脚楼或桥体内部 */
   private static readonly WALL_CLEARANCE_METERS = 0.42;
 
   constructor(aspect: number) {
-    this.camera = new THREE.PerspectiveCamera(60, aspect, 0.25, 3600);
+    this.camera = new THREE.PerspectiveCamera(60, aspect, 0.45, 3600);
     this.camera.position.set(0, 80, 14);
     this.raycaster.firstHitOnly = true;
   }
@@ -33,6 +34,11 @@ export class ThirdPersonCamera {
   /** 注入载具撞击瞬间的高频阻尼镜头微震（0.15 轻擦 .. 1.0 重撞） */
   public addImpactShake(intensity: number): void {
     this.impactShakeTrauma = Math.min(1, this.impactShakeTrauma + intensity * 0.85);
+  }
+
+  /** 标记下一次相机更新直接瞬移到位，避免地标跳转与赛道发车时镜头横穿半城倒飞 */
+  public snapNextUpdate(): void {
+    this.snapPending = true;
   }
 
   /** 每帧平滑更新弹簧臂目标位置、BVH 碰撞收缩与高速动态视场角（轨道模式自动切入车头无遮挡全景观景） */
@@ -130,11 +136,16 @@ export class ThirdPersonCamera {
       .copy(this.pivotTarget)
       .addScaledVector(this.rayDirection, effectiveDistance);
 
-    const posLerp = 1 - Math.exp(-16 * dt);
-    const lookLerp = 1 - Math.exp(-22 * dt);
-
-    this.camera.position.lerp(this.desiredPosition, posLerp);
-    this.currentLookAt.lerp(this.pivotTarget, lookLerp);
+    if (this.snapPending) {
+      this.snapPending = false;
+      this.camera.position.copy(this.desiredPosition);
+      this.currentLookAt.copy(this.pivotTarget);
+    } else {
+      const posLerp = 1 - Math.exp(-16 * dt);
+      const lookLerp = 1 - Math.exp(-22 * dt);
+      this.camera.position.lerp(this.desiredPosition, posLerp);
+      this.currentLookAt.lerp(this.pivotTarget, lookLerp);
+    }
 
     if (this.impactShakeTrauma > 0.005) {
       this.shakeClock += dt * 42;

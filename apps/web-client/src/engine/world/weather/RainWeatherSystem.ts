@@ -55,8 +55,8 @@ export class RainWeatherSystem {
   private static readonly WIND_Z = 1.6;
 
   constructor(scene: THREE.Scene) {
-    // 交叉双面细长雨丝几何体，确保任意相机偏航角下均有清晰反光雨线
-    const dropGeo = new THREE.PlaneGeometry(0.017, 1.32);
+    // 纤细双面斜掠雨丝，配合 4.6m 镜头近场净空彻底杜绝角落粗雨线穿帮
+    const dropGeo = new THREE.PlaneGeometry(0.0075, 1.05);
     this.rainMat = new THREE.MeshBasicMaterial({
       color: '#cbdcf2',
       transparent: true,
@@ -155,7 +155,7 @@ export class RainWeatherSystem {
     isTransit = false,
   ): void {
     const targetRain = this.preset === 'rain' ? 1 : 0;
-    const rainRate = targetRain > this.rainIntensity ? 1.35 : 1.15;
+    const rainRate = targetRain > this.rainIntensity ? 2.8 : 3.4;
     this.rainIntensity = THREE.MathUtils.lerp(
       this.rainIntensity,
       targetRain,
@@ -165,9 +165,9 @@ export class RainWeatherSystem {
       this.rainIntensity = targetRain;
     }
 
-    // 地面浸润速度快于蒸发干燥速度，还原重庆雨后路面持续反光的真实体验
+    // 地面浸润响应快于干燥速度，切换雨天短时间内即可呈现明显积水倒影与湿滑质感
     const targetWet = this.preset === 'rain' ? 1 : 0;
-    const wetRate = targetWet > this.wetness ? 0.55 : 0.22;
+    const wetRate = targetWet > this.wetness ? 1.85 : 0.35;
     this.wetness = THREE.MathUtils.lerp(
       this.wetness,
       targetWet,
@@ -185,7 +185,7 @@ export class RainWeatherSystem {
       return;
     }
 
-    this.rainMat.opacity = 0.24 * this.rainIntensity;
+    this.rainMat.opacity = 0.2 * this.rainIntensity;
     this.splashMat.opacity = 0.19 * this.rainIntensity;
 
     const halfXZ = RainWeatherSystem.VOLUME_XZ * 0.5;
@@ -202,11 +202,19 @@ export class RainWeatherSystem {
       if (d.oy < 0) {
         d.oy += volY;
       }
-      // 相对相机环形取模，任意高速位移下保持相机四周雨幕均匀密实
-      let wx = d.ox - cameraPos.x;
-      wx = ((((wx + halfXZ) % volXZ) + volXZ) % volXZ) - halfXZ + cameraPos.x;
-      let wz = d.oz - cameraPos.z;
-      wz = ((((wz + halfXZ) % volXZ) + volXZ) % volXZ) - halfXZ + cameraPos.z;
+      // 相对相机环形取模，并强制保持 4.6m 镜头近场净空，彻底消除贴镜粗雨线穿帮
+      let relX = d.ox - cameraPos.x;
+      relX = ((((relX + halfXZ) % volXZ) + volXZ) % volXZ) - halfXZ;
+      let relZ = d.oz - cameraPos.z;
+      relZ = ((((relZ + halfXZ) % volXZ) + volXZ) % volXZ) - halfXZ;
+      const distXZ = Math.hypot(relX, relZ);
+      if (distXZ < 4.6) {
+        const push = 5.8 / Math.max(0.15, distXZ);
+        relX *= push;
+        relZ *= push;
+      }
+      const wx = cameraPos.x + relX;
+      const wz = cameraPos.z + relZ;
       const wy = baseY + d.oy;
 
       this.dummyPos.set(wx, wy, wz);
