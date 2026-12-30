@@ -10,6 +10,7 @@ import {
   type SignalAxisGroup,
   type SignalIntersection,
   type SignalPolePlacement,
+  type SignalVisualGroundSample,
   type TrafficLaneDescriptor,
 } from '@/engine/traffic/signals/IntersectionDetector';
 import { buildTrafficSignalGeometries } from '@/engine/traffic/signals/TrafficSignalGeometries';
@@ -76,6 +77,7 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
     waterY: number,
     initialPreset: LightingPreset,
     buildings: readonly RadarBuildingFootprint[] = [],
+    sampleVisualGround: ((worldX: number, worldZ: number, refY?: number) => SignalVisualGroundSample | null) | null = null,
   ): void {
     this.intersections = detectSignalIntersections(
       roads,
@@ -83,6 +85,7 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
       sampleTerrainY,
       waterY,
       buildings,
+      sampleVisualGround,
     );
     this.laneStopLines = bindLanesToIntersections(lanes, this.intersections);
     this.poles = [];

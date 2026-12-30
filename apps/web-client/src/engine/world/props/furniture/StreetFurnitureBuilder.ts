@@ -11,6 +11,7 @@ import {
 } from '@/engine/world/props/furniture/StreetFurnitureGeometries';
 import {
   computeStreetFurnitureLayout,
+  type FurnitureVisualGroundSample,
   type GuardrailChain,
   type HillsideShrubPlacement,
   type HuangjueTreePlacement,
@@ -52,12 +53,21 @@ export class StreetFurnitureBuilder {
     initialPreset: LightingPreset,
     foliage: SculptedFoliageGeometries,
     signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
+    sampleVisualGround: ((worldX: number, worldZ: number) => FurnitureVisualGroundSample | null) | null = null,
   ): StreetFurnitureLayout {
-    const layout = computeStreetFurnitureLayout(pack, viewpoints, sampleTerrainY, signalPoles);
+    const layout = computeStreetFurnitureLayout(
+      pack,
+      viewpoints,
+      sampleTerrainY,
+      signalPoles,
+      sampleVisualGround,
+    );
+    this.root.name = 'Street_Furniture';
     this.buildLamps(layout.lamps);
     this.buildGuardrailChains(layout.bridgeRailChains, true);
     this.buildGuardrailChains(layout.cliffRailChains, false);
     this.buildTreesAndShrubs(layout.trees, layout.shrubs, foliage);
+    this.buildStaticShadowProxy(layout.lamps, layout.trees);
     this.setupDynamicLampLightPool();
 
     scene.add(this.root);
@@ -152,7 +162,7 @@ export class StreetFurnitureBuilder {
       metalness: 0.72,
     });
     const poleInst = new THREE.InstancedMesh(poleGeom, poleMat, lamps.length);
-    poleInst.castShadow = true;
+    poleInst.castShadow = false;
     poleInst.receiveShadow = true;
     poleInst.frustumCulled = false;
 
@@ -339,7 +349,7 @@ export class StreetFurnitureBuilder {
         metalness: 0.02,
       });
       const trunkInst = new THREE.InstancedMesh(foliage.trunkGeo, trunkMat, trees.length);
-      trunkInst.castShadow = true;
+      trunkInst.castShadow = false;
       trunkInst.receiveShadow = true;
       trunkInst.frustumCulled = false;
 
@@ -353,7 +363,7 @@ export class StreetFurnitureBuilder {
         envMapIntensity: 0.72,
       });
       const canopyInst = new THREE.InstancedMesh(foliage.canopyGeo, canopyMat, trees.length);
-      canopyInst.castShadow = true;
+      canopyInst.castShadow = false;
       canopyInst.receiveShadow = true;
       canopyInst.frustumCulled = false;
 
@@ -430,6 +440,127 @@ export class StreetFurnitureBuilder {
       this.root.add(shrubInst);
       this.disposables.push(foliage.shrubGeo, shrubMat);
     }
+  }
+
+  /**
+   * 绕过 Three.js WebGPU 下 InstancedMesh 不写入方向光阴影贴图的限制，
+   * 将全城 530 棵黄桷树树冠/树干与 370 盏路灯杆臂烘焙为单次 Draw Call 的轻量静态仅阴影 THREE.Mesh
+   */
+  private buildStaticShadowProxy(
+    lamps: StreetLampPlacement[],
+    trees: HuangjueTreePlacement[],
+  ): void {
+    if (lamps.length === 0 && trees.length === 0) {
+      return;
+    }
+
+    const trunkTpl = new THREE.CylinderGeometry(0.32, 0.48, 4.4, 6, 1);
+    trunkTpl.translate(0, 2.2, 0);
+    const lowCanopyTpl = new THREE.CylinderGeometry(2.85, 3.65, 2.2, 8, 1);
+    lowCanopyTpl.translate(0, 5.15, 0);
+    const topCanopyTpl = new THREE.CylinderGeometry(1.35, 2.8, 1.55, 8, 1);
+    topCanopyTpl.translate(0, 6.85, 0);
+
+    const poleShaftTpl = new THREE.CylinderGeometry(0.095, 0.12, 6.65, 5, 1);
+    poleShaftTpl.translate(0, 3.325, 0);
+    const poleArmTpl = new THREE.BoxGeometry(0.14, 0.14, 1.82);
+    poleArmTpl.translate(0, 6.66, 0.88);
+
+    const treeTpls = [trunkTpl, lowCanopyTpl, topCanopyTpl];
+    const lampTpls = [poleShaftTpl, poleArmTpl];
+
+    let totalVerts = 0;
+    let totalIndices = 0;
+    for (const g of treeTpls) {
+      totalVerts += g.getAttribute('position').count * trees.length;
+      totalIndices += (g.index ? g.index.count : g.getAttribute('position').count) * trees.length;
+    }
+    for (const g of lampTpls) {
+      totalVerts += g.getAttribute('position').count * lamps.length;
+      totalIndices += (g.index ? g.index.count : g.getAttribute('position').count) * lamps.length;
+    }
+
+    const positions = new Float32Array(totalVerts * 3);
+    const indices = new Uint32Array(totalIndices);
+    let vCursor = 0;
+    let iCursor = 0;
+
+    const appendTemplate = (
+      tpl: THREE.BufferGeometry,
+      px: number,
+      py: number,
+      pz: number,
+      cosY: number,
+      sinY: number,
+      sx: number,
+      sy: number,
+      sz: number,
+    ): void => {
+      const srcPos = tpl.getAttribute('position');
+      const baseV = vCursor;
+      for (let i = 0; i < srcPos.count; i += 1) {
+        const lx = srcPos.getX(i) * sx;
+        const ly = srcPos.getY(i) * sy;
+        const lz = srcPos.getZ(i) * sz;
+        positions[vCursor * 3] = px + lx * cosY + lz * sinY;
+        positions[vCursor * 3 + 1] = py + ly;
+        positions[vCursor * 3 + 2] = pz - lx * sinY + lz * cosY;
+        vCursor += 1;
+      }
+      if (tpl.index) {
+        const idx = tpl.index;
+        for (let i = 0; i < idx.count; i += 1) {
+          indices[iCursor] = baseV + idx.getX(i);
+          iCursor += 1;
+        }
+      } else {
+        for (let i = 0; i < srcPos.count; i += 1) {
+          indices[iCursor] = baseV + i;
+          iCursor += 1;
+        }
+      }
+    };
+
+    for (let t = 0; t < trees.length; t += 1) {
+      const tr = trees[t];
+      const c = Math.cos(tr.yaw);
+      const s = Math.sin(tr.yaw);
+      for (let k = 0; k < treeTpls.length; k += 1) {
+        appendTemplate(treeTpls[k], tr.x, tr.y, tr.z, c, s, tr.scaleXZ, tr.scaleY, tr.scaleXZ);
+      }
+    }
+    for (let l = 0; l < lamps.length; l += 1) {
+      const lp = lamps[l];
+      const c = Math.cos(lp.yaw);
+      const s = Math.sin(lp.yaw);
+      for (let k = 0; k < lampTpls.length; k += 1) {
+        appendTemplate(lampTpls[k], lp.x, lp.y, lp.z, c, s, 1, 1, 1);
+      }
+    }
+
+    for (const g of [...treeTpls, ...lampTpls]) {
+      g.dispose();
+    }
+
+    const proxyGeo = new THREE.BufferGeometry();
+    proxyGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    proxyGeo.setIndex(new THREE.BufferAttribute(indices, 1));
+    proxyGeo.computeVertexNormals();
+    proxyGeo.computeBoundingSphere();
+
+    const proxyMat = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: false,
+      shadowSide: THREE.DoubleSide,
+    });
+    const proxyMesh = new THREE.Mesh(proxyGeo, proxyMat);
+    proxyMesh.name = 'Street_Furniture_ShadowProxy';
+    proxyMesh.castShadow = true;
+    proxyMesh.receiveShadow = false;
+    proxyMesh.frustumCulled = false;
+
+    this.root.add(proxyMesh);
+    this.disposables.push(proxyGeo, proxyMat);
   }
 
   private setupDynamicLampLightPool(): void {

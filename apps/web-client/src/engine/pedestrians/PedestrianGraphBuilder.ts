@@ -12,7 +12,13 @@ import {
   type CopingSegment,
 } from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
-import type { StreetPropObstacle } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
+import {
+  extractMonorailPierCoords,
+  sampleGroundHuggedStepY,
+  type StepDeckChain,
+  type StepHandrailChain,
+  type StreetPropObstacle,
+} from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
 
 /** 路边视觉地面精确采样回调（联合地形、沥青路面、跨江桥面与石阶梯坎 BVH 射线） */
 export type VisualGroundSampler = (
@@ -46,6 +52,8 @@ export interface PedestrianStaticObstacles {
   furnitureLayout: StreetFurnitureLayout | null;
   signalPoles: readonly SignalPolePlacement[];
   streetPropObstacles?: readonly StreetPropObstacle[];
+  stepDeckChains?: readonly StepDeckChain[];
+  stepHandrailChains?: readonly StepHandrailChain[];
 }
 
 interface IndexedBuildingBox {
@@ -134,7 +142,9 @@ export class PedestrianObstacleGuard {
   private readonly laneBuckets = new Map<string, IndexedCarLane[]>();
   private readonly fullRoadBuckets = new Map<string, IndexedCarLane[]>();
   private readonly barrierBuckets = new Map<string, IndexedLinearBarrier[]>();
+  private readonly stepDeckBuckets = new Map<string, IndexedLinearBarrier[]>();
   private readonly pointBuckets = new Map<string, IndexedPointObstacle[]>();
+  private readonly monorailPiers: Array<{ x: number; z: number }>;
   private readonly groundSampler: VisualGroundSampler | null;
   private readonly waterY: number;
   private static readonly CELL = 28;
@@ -146,6 +156,7 @@ export class PedestrianObstacleGuard {
   ) {
     this.groundSampler = groundSampler;
     this.waterY = pack.waterY;
+    this.monorailPiers = extractMonorailPierCoords(pack);
     this.indexBuildings(pack.buildings);
     this.indexCarriageways(pack.roads);
     // 解放碑英雄地标八角大理石基座与白色石栏杆外缘（半径 14.0m）显式加入禁入区，杜绝行人穿进护栏内部
@@ -209,13 +220,78 @@ export class PedestrianObstacleGuard {
           this.addPointObstacle(prop.x, prop.y, prop.z, prop.radius);
         }
       }
+      if (obstacles.stepHandrailChains) {
+        for (const chain of obstacles.stepHandrailChains) {
+          for (let i = 0; i < chain.points.length - 1; i += 1) {
+            const a = chain.points[i];
+            const b = chain.points[i + 1];
+            this.addLinearBarrier({
+              ax: a[0],
+              ay: a[1],
+              az: a[2],
+              bx: b[0],
+              by: b[1],
+              bz: b[2],
+              clearance: 0.42,
+            });
+          }
+        }
+      }
+      if (obstacles.stepDeckChains) {
+        for (const chain of obstacles.stepDeckChains) {
+          for (let i = 0; i < chain.points.length - 1; i += 1) {
+            const a = chain.points[i];
+            const b = chain.points[i + 1];
+            this.addStepDeckZone({
+              ax: a[0],
+              ay: a[1],
+              az: a[2],
+              bx: b[0],
+              by: b[1],
+              bz: b[2],
+              clearance: chain.halfWidth + 0.62,
+            });
+          }
+        }
+      }
     }
+  }
+
+  /** 判断非梯坎普通人行道点位是否侵入实心石阶梯坎主体或扶手边界，避免平地人行道横穿梯坎台面造成腰部埋入 */
+  public isInsideStepDeck(x: number, y: number, z: number): boolean {
+    const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
+    const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
+    const list = this.stepDeckBuckets.get(`${cx}_${cz}`);
+    if (!list) {
+      return false;
+    }
+    for (const seg of list) {
+      const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+      if (distSq < seg.clearance * seg.clearance) {
+        const sy = seg.ay + (seg.by - seg.ay) * t;
+        if (Math.abs(y - sy) < 2.35) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /** 判断候选三维点是否侵入建筑（含人体肩宽缓冲）、路缘压顶条石、护栏、灯杆或树干 */
   public isStaticBlocked(x: number, y: number, z: number): boolean {
     if (this.isInsideBuildingWithMargin(x, z)) {
       return true;
+    }
+    if (y < 36.0) {
+      const pierRSq = 2.25 * 2.25;
+      for (let i = 0; i < this.monorailPiers.length; i += 1) {
+        const p = this.monorailPiers[i];
+        const dx = x - p.x;
+        const dz = z - p.z;
+        if (dx * dx + dz * dz < pierRSq) {
+          return true;
+        }
+      }
     }
     const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
     const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
@@ -297,13 +373,18 @@ export class PedestrianObstacleGuard {
       }
     }
     if (includeGroundProbe && this.groundSampler) {
-      const probeR = 0.85;
+      const probeR = 1.85;
+      const diagR = probeR * 0.707;
       const probes: ReadonlyArray<[number, number]> = [
         [0, 0],
         [probeR, 0],
         [-probeR, 0],
         [0, probeR],
         [0, -probeR],
+        [diagR, diagR],
+        [-diagR, diagR],
+        [diagR, -diagR],
+        [-diagR, -diagR],
       ];
       for (let i = 0; i < probes.length; i += 1) {
         const hit = this.groundSampler(x + probes[i][0], z + probes[i][1]);
@@ -330,7 +411,7 @@ export class PedestrianObstacleGuard {
       return true;
     }
     if (!isElevatedWalkway) {
-      if (this.isInsideAnyRoadAsphalt(x, y, z)) {
+      if (this.isInsideAnyRoadAsphalt(x, y, z) || this.isInsideStepDeck(x, y, z)) {
         return true;
       }
       if (this.groundSampler) {
@@ -345,17 +426,23 @@ export class PedestrianObstacleGuard {
           return true;
         }
       }
+    } else if (this.groundSampler) {
+      const hit = this.groundSampler(x, z, y);
+      if (hit && hit.isRoadAsphalt && Math.abs(hit.y - y) < 2.4) {
+        return true;
+      }
     }
     return false;
   }
 
-  /** 校验整条线段是否沿程（每 1.0m 采样）均避开压顶、护栏、灯杆、建筑与柏油机动车道 */
+  /** 校验整条线段是否沿程（每 1.0m 采样）均避开压顶、护栏、灯杆、建筑、轻轨桥墩与柏油机动车道 */
   public isSegmentClear(
     a: THREE.Vector3,
     b: THREE.Vector3,
     selfRoadId: number,
     checkCarLanes: boolean,
     forbidAnyAsphalt = false,
+    forbidStepDeck = forbidAnyAsphalt,
   ): boolean {
     const len = a.distanceTo(b);
     const steps = Math.max(1, Math.ceil(len / 1.0));
@@ -368,6 +455,9 @@ export class PedestrianObstacleGuard {
         return false;
       }
       if (forbidAnyAsphalt && this.isInsideAnyRoadAsphalt(px, py, pz, true)) {
+        return false;
+      }
+      if (forbidStepDeck && this.isInsideStepDeck(px, py, pz)) {
         return false;
       }
       if (checkCarLanes && this.isInsideOtherCarLane(selfRoadId, px, py, pz)) {
@@ -516,6 +606,25 @@ export class PedestrianObstacleGuard {
     }
   }
 
+  private addStepDeckZone(seg: IndexedLinearBarrier): void {
+    const pad = seg.clearance + 0.5;
+    const minCx = Math.floor((Math.min(seg.ax, seg.bx) - pad) / PedestrianObstacleGuard.CELL);
+    const maxCx = Math.floor((Math.max(seg.ax, seg.bx) + pad) / PedestrianObstacleGuard.CELL);
+    const minCz = Math.floor((Math.min(seg.az, seg.bz) - pad) / PedestrianObstacleGuard.CELL);
+    const maxCz = Math.floor((Math.max(seg.az, seg.bz) + pad) / PedestrianObstacleGuard.CELL);
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const key = `${cx}_${cz}`;
+        let list = this.stepDeckBuckets.get(key);
+        if (!list) {
+          list = [];
+          this.stepDeckBuckets.set(key, list);
+        }
+        list.push(seg);
+      }
+    }
+  }
+
   private addPointObstacle(x: number, y: number, z: number, radius: number): void {
     const item: IndexedPointObstacle = { x, y, z, radiusSq: radius * radius };
     const minCx = Math.floor((x - radius) / PedestrianObstacleGuard.CELL);
@@ -546,7 +655,7 @@ function outerSidewalkOffsetMeters(road: RadarRoadSegment): number {
     return 0;
   }
   const halfW = getRoadHalfWidth(road);
-  return halfW <= 3.1 ? halfW + 3.15 : halfW + 2.75;
+  return halfW <= 3.1 ? halfW + 3.15 : halfW + 3.05;
 }
 
 function isNearHotspot(x: number, z: number, viewpoints: LandmarkViewpoint[]): boolean {
@@ -632,6 +741,7 @@ export function buildPedestrianWalkGraph(
         pt: [number, number, number];
         outX: number;
         outZ: number;
+        detached?: boolean;
       }> = [];
       if (isElevated) {
         for (let i = 0; i < offsetPts.length - 1; i += 1) {
@@ -640,15 +750,9 @@ export function buildPedestrianWalkGraph(
           const segLen = Math.hypot(b[0] - a[0], b[2] - a[2]);
           const subSteps = isStairs ? Math.max(1, Math.ceil(segLen / 2.6)) : 1;
           const halfStep = (road.width ?? 3.2) * 0.5;
+          const segGrade = segLen > 0.25 ? Math.abs(b[1] - a[1]) / segLen : 0;
           const stairRx = segLen > 0.25 ? -(b[2] - a[2]) / segLen : 0;
           const stairRz = segLen > 0.25 ? (b[0] - a[0]) / segLen : 1;
-          const probeOffsets = [
-            0,
-            -halfStep * 0.55,
-            halfStep * 0.55,
-            -(halfStep + 0.35),
-            halfStep + 0.35,
-          ];
           for (let s = 0; s <= subSteps; s += 1) {
             if (i > 0 && s === 0) {
               continue;
@@ -658,20 +762,35 @@ export function buildPedestrianWalkGraph(
             const py = a[1] + (b[1] - a[1]) * f;
             const pz = a[2] + (b[2] - a[2]) * f;
             let raisedY = py;
+            let isDetached = false;
             if (isStairs) {
-              for (let k = 0; k < probeOffsets.length; k += 1) {
-                const lat = probeOffsets[k];
-                const gx = px + stairRx * lat;
-                const gz = pz + stairRz * lat;
-                const gHit = visualGroundSampler ? visualGroundSampler(gx, gz) : null;
-                const gy = gHit ? gHit.y : sampleTerrainY(gx, gz);
-                if (Math.abs(gy - py) <= 2.8 && gy > raisedY) {
-                  raisedY = gy;
+              const gHit = visualGroundSampler ? visualGroundSampler(px, pz, py) : null;
+              if (gHit && Math.abs(gHit.y - py) <= 4.5) {
+                if (gHit.isRoadAsphalt) {
+                  isDetached = true;
+                } else {
+                  raisedY = gHit.y;
+                }
+              } else {
+                const hugged = sampleGroundHuggedStepY(
+                  px,
+                  py,
+                  pz,
+                  stairRx,
+                  stairRz,
+                  halfStep,
+                  segGrade,
+                  sampleTerrainY,
+                  visualGroundSampler,
+                );
+                if (hugged.detached) {
+                  isDetached = true;
+                } else {
+                  raisedY = hugged.y;
                 }
               }
-              raisedY += 0.36;
             }
-            samplePts.push({ pt: [px, raisedY, pz], outX: 0, outZ: 0 });
+            samplePts.push({ pt: [px, raisedY, pz], outX: 0, outZ: 0, detached: isDetached });
           }
         }
       } else {
@@ -708,58 +827,77 @@ export function buildPedestrianWalkGraph(
       const lateralProbes = isElevated ? [0] : [0, 1.15, 2.2, 3.2];
 
       for (let i = 0; i < samplePts.length; i += 1) {
-        const { pt, outX, outZ } = samplePts[i];
+        const { pt, outX, outZ, detached } = samplePts[i];
         let bestWx = pt[0];
         let bestWy = pt[1];
         let bestWz = pt[2];
         let valid = false;
 
-        for (let pi = 0; pi < lateralProbes.length; pi += 1) {
-          const shift = lateralProbes[pi];
-          const wx = pt[0] + outX * shift;
-          const wz = pt[2] + outZ * shift;
-          let wy = pt[1];
+        if (!detached) {
+          for (let pi = 0; pi < lateralProbes.length; pi += 1) {
+            const shift = lateralProbes[pi];
+            const wx = pt[0] + outX * shift;
+            const wz = pt[2] + outZ * shift;
+            let wy = pt[1];
 
-          if (isElevated) {
-            if (wy <= pack.waterY + 1.6) {
-              continue;
+            if (isElevated) {
+              if (wy <= pack.waterY + 1.6) {
+                continue;
+              }
+              const onStepDeck = obstacleGuard.isInsideStepDeck(wx, wy, wz);
+              const inLizibaGrassBank =
+                wx >= -445 && wx <= -290 && wz >= -182 && wz <= -100;
+              if (inLizibaGrassBank && !onStepDeck) {
+                continue;
+              }
+              const gHit = visualGroundSampler ? visualGroundSampler(wx, wz, wy) : null;
+              if (gHit && gHit.isRoadAsphalt && Math.abs(gHit.y - wy) < 2.6) {
+                continue;
+              }
+              // 海拔 < 46.5m 地形为非硬化绿草坡/崖壁，若未铺设真实青石梯坎则禁止行人直接横穿裸草坡
+              if (!onStepDeck && gHit && (gHit.normalY < 0.92 || gHit.y < 46.5)) {
+                continue;
+              }
+              if (obstacleGuard.isInsideAnyRoadAsphalt(wx, wy, wz, true)) {
+                continue;
+              }
+            } else {
+              // 路边人行道严格采样真实视觉地面高程，自动剔除沥青车行道、李子坝未硬化草坡护岸与陡坎墙面
+              const inLizibaGrassBank =
+                wx >= -445 && wx <= -290 && wz >= -182 && wz <= -100;
+              if (inLizibaGrassBank) {
+                continue;
+              }
+              const groundHit = visualGroundSampler ? visualGroundSampler(wx, wz) : null;
+              if (visualGroundSampler && (!groundHit || groundHit.isRoadAsphalt)) {
+                continue;
+              }
+              const terrY = groundHit ? groundHit.y : sampleTerrainY(wx, wz);
+              // 收紧非石阶人行道允许坡度至 20.7°（normalY >= 0.935），彻底杜绝行人在陡绿草坡上横穿行走
+              const slopeOk = groundHit ? groundHit.normalY >= 0.935 : true;
+              const relY = terrY - pt[1];
+              if (!slopeOk || terrY <= pack.waterY + 1.6 || relY < -1.25 || relY > 1.25) {
+                continue;
+              }
+              wy = terrY;
             }
-          } else {
-            // 路边人行道严格采样真实视觉地面高程，自动剔除沥青车行道、李子坝未硬化草坡护岸与陡坎墙面
-            const inLizibaGrassBank =
-              wx >= -435 && wx <= -292 && wz >= -180 && wz <= -132;
-            if (inLizibaGrassBank) {
-              continue;
-            }
-            const groundHit = visualGroundSampler ? visualGroundSampler(wx, wz) : null;
-            if (visualGroundSampler && (!groundHit || groundHit.isRoadAsphalt)) {
-              continue;
-            }
-            const terrY = groundHit ? groundHit.y : sampleTerrainY(wx, wz);
-            // 收紧非石阶人行道允许坡度至 20.7°（normalY >= 0.935），彻底杜绝行人在陡绿草坡上横穿行走
-            const slopeOk = groundHit ? groundHit.normalY >= 0.935 : true;
-            const relY = terrY - pt[1];
-            if (!slopeOk || terrY <= pack.waterY + 1.6 || relY < -1.25 || relY > 1.25) {
-              continue;
-            }
-            wy = terrY;
-          }
 
-          if (obstacleGuard.isStaticBlocked(wx, wy, wz)) {
-            continue;
-          }
-          if (!isElevated && obstacleGuard.isInsideAnyRoadAsphalt(wx, wy, wz, true)) {
-            continue;
-          }
-          if (isQiansimenBridge && obstacleGuard.isInsideOtherCarLane(road.id, wx, wy, wz)) {
-            continue;
-          }
+            if (obstacleGuard.isStaticBlocked(wx, wy, wz)) {
+              continue;
+            }
+            if (!isElevated && (obstacleGuard.isInsideAnyRoadAsphalt(wx, wy, wz, true) || obstacleGuard.isInsideStepDeck(wx, wy, wz))) {
+              continue;
+            }
+            if (isQiansimenBridge && obstacleGuard.isInsideOtherCarLane(road.id, wx, wy, wz)) {
+              continue;
+            }
 
-          bestWx = wx;
-          bestWy = wy;
-          bestWz = wz;
-          valid = true;
-          break;
+            bestWx = wx;
+            bestWy = wy;
+            bestWz = wz;
+            valid = true;
+            break;
+          }
         }
 
         const candidate = new THREE.Vector3(bestWx, bestWy, bestWz);
@@ -773,6 +911,7 @@ export function buildPedestrianWalkGraph(
               candidate,
               road.id,
               isQiansimenBridge,
+              true,
               !isElevated,
             )
           ) {
@@ -832,7 +971,8 @@ export function buildPedestrianWalkGraph(
         const blocked =
           !groundValid ||
           obstacleGuard.isStaticBlocked(pt.x, pt.y, pt.z) ||
-          obstacleGuard.isInsideAnyRoadAsphalt(pt.x, pt.y, pt.z, true);
+          obstacleGuard.isInsideAnyRoadAsphalt(pt.x, pt.y, pt.z, true) ||
+          obstacleGuard.isInsideStepDeck(pt.x, pt.y, pt.z);
         if (!blocked) {
           const prev = run.length > 0 ? run[run.length - 1] : null;
           const stepOk =
@@ -877,8 +1017,8 @@ export function buildPedestrianWalkGraph(
     pushValidatedManualLoop([
       new THREE.Vector3(-348, jfbVp.y - 0.8, 412),
       new THREE.Vector3(-326, jfbVp.y - 0.8, 404),
-      new THREE.Vector3(-318, jfbVp.y - 0.8, 382),
-      new THREE.Vector3(-322, jfbVp.y - 0.8, 360),
+      new THREE.Vector3(-315.5, jfbVp.y - 0.8, 380),
+      new THREE.Vector3(-319.5, jfbVp.y - 0.8, 358),
     ]);
   }
 

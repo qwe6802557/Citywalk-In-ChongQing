@@ -37,16 +37,22 @@ export class TrafficBatchRenderer {
   private readonly zeroScale = new THREE.Vector3(0, 0, 0);
   private readonly shadowScale = new THREE.Vector3();
   private readonly xAxis = new THREE.Vector3(1, 0, 0);
+  private readonly yFlipQuat = new THREE.Quaternion().setFromAxisAngle(
+    new THREE.Vector3(0, 1, 0),
+    Math.PI,
+  );
   private readonly wheelSpinQuat = new THREE.Quaternion();
+  private readonly rightWheelSpinQuat = new THREE.Quaternion();
   private readonly wheelWorldQuat = new THREE.Quaternion();
+  private readonly rightWheelWorldQuat = new THREE.Quaternion();
   private readonly colorBrakeOn = new THREE.Color('#ff2a2a');
   private readonly colorBrakeDim = new THREE.Color('#7f1d1d');
 
   private static readonly WHEEL_OFFSETS: ReadonlyArray<[number, number, number]> = [
-    [-0.84, 0.36, 1.34],
-    [0.84, 0.36, 1.34],
-    [-0.84, 0.36, -1.29],
-    [0.84, 0.36, -1.29],
+    [-0.875, 0.36, 1.34],
+    [0.875, 0.36, 1.34],
+    [-0.875, 0.36, -1.29],
+    [0.875, 0.36, -1.29],
   ];
   private static readonly BUS_WHEEL_OFFSETS: ReadonlyArray<[number, number, number]> = [
     [-1.08, 0.5, 2.85],
@@ -86,14 +92,17 @@ export class TrafficBatchRenderer {
     this.cabinMesh.castShadow = true;
     this.cabinMesh.frustumCulled = false;
 
-    // 重庆「黄色法拉利」出租车车顶营运绿/青发光顶灯（精准贴合流线车顶 1.08m 高度）
-    const signGeo = new THREE.BoxGeometry(0.46, 0.13, 0.22);
-    signGeo.translate(0, 1.14, 0.04);
+    // 重庆「黄色法拉利」出租车车顶带深色外壳与「重庆出租 · TAXI」灯箱贴图的营运顶灯（1 次 Draw Call）
+    const signGeo = this.buildTaxiRoofSignGeometry();
+    const signTex = this.createTaxiSignTexture();
     const signMat = new THREE.MeshStandardMaterial({
-      color: '#34d399',
-      emissive: '#10b981',
-      emissiveIntensity: 1.75,
-      roughness: 0.25,
+      color: '#ffffff',
+      map: signTex,
+      emissive: '#ffffff',
+      emissiveMap: signTex,
+      emissiveIntensity: 1.55,
+      roughness: 0.28,
+      metalness: 0.14,
     });
     this.taxiSignMat = signMat;
     this.taxiSignMesh = new THREE.InstancedMesh(signGeo, signMat, vehicleCount);
@@ -121,11 +130,14 @@ export class TrafficBatchRenderer {
     this.tailLightMesh = new THREE.InstancedMesh(tailGeo, tailMat, vehicleCount);
     this.tailLightMesh.frustumCulled = false;
 
-    const wheelGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Wheel');
+    const rawWheelGeo = this.extractBakedGeometry(gltf.scene, 'AI_Car_Wheel');
+    const wheelGeo = this.appendWheelBrakeBacking(rawWheelGeo);
+    rawWheelGeo.dispose();
     const wheelMat = new THREE.MeshStandardMaterial({
-      color: '#1e222a',
-      roughness: 0.58,
-      metalness: 0.35,
+      color: '#202630',
+      roughness: 0.52,
+      metalness: 0.42,
+      side: THREE.DoubleSide,
     });
     this.wheelMesh = new THREE.InstancedMesh(wheelGeo, wheelMat, vehicleCount * 4);
     this.wheelMesh.frustumCulled = false;
@@ -192,7 +204,7 @@ export class TrafficBatchRenderer {
     ];
     this.managedMeshes.push(...meshes);
     this.disposables.push(
-      hullGeo, hullMat, cabinGeo, cabinMat, signGeo, signMat,
+      hullGeo, hullMat, cabinGeo, cabinMat, signGeo, signTex, signMat,
       headGeo, headMat, tailGeo, tailMat, wheelGeo, wheelMat,
       busHullGeo, busHullMat, busGlassGeo, busStripeGeo, this.busStripeMat,
       busHeadGeo, busTailGeo, busWheelGeo, shadowGeo, shadowMat,
@@ -236,7 +248,7 @@ export class TrafficBatchRenderer {
       this.tailLightMat.emissiveIntensity = isDusk ? 1.85 : 0.45;
     }
     if (this.taxiSignMat) {
-      this.taxiSignMat.emissiveIntensity = isDusk ? 1.75 : 0.24;
+      this.taxiSignMat.emissiveIntensity = isDusk ? 1.55 : 0.22;
     }
     if (this.busStripeMat) {
       this.busStripeMat.emissiveIntensity = isDusk ? 1.65 : 0.32;
@@ -251,6 +263,11 @@ export class TrafficBatchRenderer {
       this.dummyMatrix.compose(ag.position, ag.quaternion, this.dummyScale);
       this.wheelSpinQuat.setFromAxisAngle(this.xAxis, ag.wheelAngle);
       this.wheelWorldQuat.multiplyQuaternions(ag.quaternion, this.wheelSpinQuat);
+      // 单侧导出的车轮模板轮辐朝 +X（左侧外露），右侧车轮（wx < 0）需绕 Y 轴镜像 180° 并反转滚角，消除右侧轮腔背面剔除透底
+      this.rightWheelSpinQuat.setFromAxisAngle(this.xAxis, -ag.wheelAngle);
+      this.rightWheelWorldQuat
+        .multiplyQuaternions(ag.quaternion, this.yFlipQuat)
+        .multiply(this.rightWheelSpinQuat);
 
       if (ag.kind === 'bus') {
         this.busHullMesh.setMatrixAt(idx, this.dummyMatrix);
@@ -265,7 +282,11 @@ export class TrafficBatchRenderer {
         for (let w = 0; w < 4; w += 1) {
           const [wx, wy, wz] = TrafficBatchRenderer.BUS_WHEEL_OFFSETS[w];
           this.dummyPos.set(wx, wy, wz).applyQuaternion(ag.quaternion).add(ag.position);
-          this.dummyMatrix.compose(this.dummyPos, this.wheelWorldQuat, this.dummyScale);
+          this.dummyMatrix.compose(
+            this.dummyPos,
+            wx < 0 ? this.rightWheelWorldQuat : this.wheelWorldQuat,
+            this.dummyScale,
+          );
           this.busWheelMesh.setMatrixAt(idx * 4 + w, this.dummyMatrix);
         }
         this.dummyPos.set(0, 0.04, 0).applyQuaternion(ag.quaternion).add(ag.position);
@@ -296,7 +317,11 @@ export class TrafficBatchRenderer {
       for (let w = 0; w < 4; w += 1) {
         const [wx, wy, wz] = TrafficBatchRenderer.WHEEL_OFFSETS[w];
         this.dummyPos.set(wx, wy, wz).applyQuaternion(ag.quaternion).add(ag.position);
-        this.dummyMatrix.compose(this.dummyPos, this.wheelWorldQuat, this.dummyScale);
+        this.dummyMatrix.compose(
+          this.dummyPos,
+          wx < 0 ? this.rightWheelWorldQuat : this.wheelWorldQuat,
+          this.dummyScale,
+        );
         this.wheelMesh.setMatrixAt(idx * 4 + w, this.dummyMatrix);
       }
     }
@@ -325,6 +350,126 @@ export class TrafficBatchRenderer {
     this.headLightMat = null;
     this.tailLightMat = null;
     this.busStripeMat = null;
+  }
+
+  /** 为单侧轮辐镂空的车轮网格内侧合批补入实心哑光刹车盘背板，双侧均彻底阻断黄色内翼子板透色 */
+  private appendWheelBrakeBacking(wheelGeo: THREE.BufferGeometry): THREE.BufferGeometry {
+    const disc = new THREE.CylinderGeometry(0.275, 0.275, 0.09, 18);
+    disc.rotateZ(Math.PI * 0.5);
+    disc.translate(-0.04, 0, 0);
+
+    const wPos = wheelGeo.getAttribute('position');
+    const wNorm = wheelGeo.getAttribute('normal');
+    const dPos = disc.getAttribute('position');
+    const dNorm = disc.getAttribute('normal');
+
+    const totalVerts = wPos.count + dPos.count;
+    const positions = new Float32Array(totalVerts * 3);
+    const normals = new Float32Array(totalVerts * 3);
+    for (let i = 0; i < wPos.count; i += 1) {
+      positions[i * 3] = wPos.getX(i);
+      positions[i * 3 + 1] = wPos.getY(i);
+      positions[i * 3 + 2] = wPos.getZ(i);
+      normals[i * 3] = wNorm.getX(i);
+      normals[i * 3 + 1] = wNorm.getY(i);
+      normals[i * 3 + 2] = wNorm.getZ(i);
+    }
+    const base = wPos.count;
+    for (let i = 0; i < dPos.count; i += 1) {
+      const o = (base + i) * 3;
+      positions[o] = dPos.getX(i);
+      positions[o + 1] = dPos.getY(i);
+      positions[o + 2] = dPos.getZ(i);
+      normals[o] = dNorm.getX(i);
+      normals[o + 1] = dNorm.getY(i);
+      normals[o + 2] = dNorm.getZ(i);
+    }
+
+    const indices: number[] = [];
+    if (wheelGeo.index) {
+      for (let i = 0; i < wheelGeo.index.count; i += 1) {
+        indices.push(wheelGeo.index.getX(i));
+      }
+    } else {
+      for (let i = 0; i < wPos.count; i += 1) {
+        indices.push(i);
+      }
+    }
+    if (disc.index) {
+      for (let i = 0; i < disc.index.count; i += 1) {
+        indices.push(base + disc.index.getX(i));
+      }
+    } else {
+      for (let i = 0; i < dPos.count; i += 1) {
+        indices.push(base + i);
+      }
+    }
+    disc.dispose();
+
+    const merged = new THREE.BufferGeometry();
+    merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    merged.setIndex(indices);
+    merged.computeBoundingBox();
+    merged.computeBoundingSphere();
+    return merged;
+  }
+
+  /** 构建带前后双面发光窗与深炭灰侧/顶外壳 UV 映射的出租车顶灯几何体 */
+  private buildTaxiRoofSignGeometry(): THREE.BufferGeometry {
+    const geo = new THREE.BoxGeometry(0.54, 0.145, 0.21);
+    geo.translate(0, 1.14, 0.04);
+    const uv = geo.getAttribute('uv');
+    // BoxGeometry 6 个面顺序为 +X(0..3), -X(4..7), +Y(8..11), -Y(12..15), +Z(16..19), -Z(20..23)
+    // 纹理上半区 [v: 0.5..1.0] 为发光字面，下半区 [v: 0.0..0.46] 为深炭灰金属外壳
+    for (let v = 0; v < 16; v += 1) {
+      uv.setXY(v, 0.25, 0.2);
+    }
+    const faceUvs: ReadonlyArray<[number, number]> = [
+      [0.02, 0.98],
+      [0.98, 0.98],
+      [0.02, 0.52],
+      [0.98, 0.52],
+    ];
+    for (let i = 0; i < 4; i += 1) {
+      uv.setXY(16 + i, faceUvs[i][0], faceUvs[i][1]);
+      uv.setXY(20 + i, faceUvs[i][0], faceUvs[i][1]);
+    }
+    uv.needsUpdate = true;
+    return geo;
+  }
+
+  /** 生成重庆「重庆出租 · TAXI」营运灯箱与深色金属外壳双区合图 */
+  private createTaxiSignTexture(): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      // 下半区：深炭灰金属外壳
+      ctx.fillStyle = '#18202c';
+      ctx.fillRect(0, 64, 256, 64);
+
+      // 上半区：重庆标志性青绿营运灯箱 + 深色外框与清晰文字
+      ctx.fillStyle = '#14202b';
+      ctx.fillRect(0, 0, 256, 64);
+      const grad = ctx.createLinearGradient(0, 6, 0, 58);
+      grad.addColorStop(0, '#5eead4');
+      grad.addColorStop(1, '#10b981');
+      ctx.fillStyle = grad;
+      ctx.fillRect(8, 6, 240, 52);
+
+      ctx.fillStyle = '#062c22';
+      ctx.font = 'bold 26px "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('重庆出租  TAXI', 128, 33);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    tex.needsUpdate = true;
+    return tex;
   }
 
   private extractBakedGeometry(root: THREE.Object3D, nodeName: string): THREE.BufferGeometry {

@@ -56,12 +56,12 @@ export class PedestrianRouteScheduler {
   ): void {
     const pathCaps = this.paths.map((p) =>
       p.isHotspot
-        ? Math.max(2, Math.floor(p.totalLength / 7.5))
-        : Math.max(1, Math.floor(p.totalLength / 21)),
+        ? Math.max(2, Math.floor(p.totalLength / 14))
+        : Math.max(1, Math.floor(p.totalLength / 28)),
     );
     const assignedPerPath = new Int32Array(this.paths.length);
     const pathWeight = (p: PedestrianPath): number =>
-      p.totalLength * (p.isHotspot ? (p.isElevatedWalkway ? 6.2 : 4.4) : 1.0);
+      p.totalLength * (p.isHotspot ? (p.isElevatedWalkway ? 3.4 : 2.3) : 1.0);
     const totalWeight = this.paths.reduce((acc, p) => acc + pathWeight(p), 0);
 
     const pickSpreadPath = (seed: number, preferHotspot = false): number => {
@@ -173,12 +173,12 @@ export class PedestrianRouteScheduler {
       const pos = new THREE.Vector3();
       const fwd = new THREE.Vector3();
 
-      for (let retry = 0; retry < 14; retry += 1) {
+      for (let retry = 0; retry < 20; retry += 1) {
         if (retry > 0) {
-          chosenPathId = pickSpreadPath(i + 1 + retry * 37, wantPair && retry < 8);
+          chosenPathId = pickSpreadPath(i + 1 + retry * 37, wantPair && retry < 10);
         }
         const path = this.paths[chosenPathId];
-        const minDist = path.isHotspot ? 2.4 : 5.4;
+        const minDist = path.isHotspot ? 3.8 : 6.8;
         const minDistSq = minDist * minDist;
         const slotIndex = assignedPerPath[chosenPathId];
         const cap = Math.max(1, pathCaps[chosenPathId]);
@@ -191,14 +191,24 @@ export class PedestrianRouteScheduler {
         this.samplePose(path, chosenS, pos, fwd);
 
         let tooClose = false;
+        let localCount = 0;
+        const localCap = path.isHotspot ? 1 : 1;
         for (let k = 0; k < outAgents.length; k += 1) {
           const other = outAgents[k];
           if (Math.abs(other.position.y - pos.y) < 2.4) {
             const dx = other.position.x - pos.x;
             const dz = other.position.z - pos.z;
-            if (dx * dx + dz * dz < minDistSq) {
+            const d2 = dx * dx + dz * dz;
+            if (d2 < minDistSq) {
               tooClose = true;
               break;
+            }
+            if (d2 < 4.8 * 4.8) {
+              localCount += 1;
+              if (localCount >= localCap) {
+                tooClose = true;
+                break;
+              }
             }
           }
         }
@@ -208,41 +218,43 @@ export class PedestrianRouteScheduler {
       }
 
       const path = this.paths[chosenPathId];
-      if (wantPair && path.totalLength >= 16) {
+      if (wantPair && path.totalLength >= 18) {
         const rightX = -fwd.z;
         const rightZ = fwd.x;
-        const pairLat = 0.42;
+        const pairLat = 0.46;
         const candAx = pos.x - rightX * pairLat;
         const candAz = pos.z - rightZ * pairLat;
-        const latA =
-          !guard || !guard.isDetourBlocked(candAx, pos.y, candAz, path.isElevatedWalkway)
-            ? -pairLat
-            : 0;
-        const posA = pos.clone();
-        posA.x += rightX * latA;
-        posA.z += rightZ * latA;
+        const aClear = !guard || !guard.isDetourBlocked(candAx, pos.y, candAz, path.isElevatedWalkway);
         const posB = new THREE.Vector3();
         const fwdB = new THREE.Vector3();
-        const sB = THREE.MathUtils.clamp(chosenS - 0.28, 0.2, Math.max(0.4, path.totalLength - 0.2));
+        const sB = THREE.MathUtils.clamp(chosenS - 0.3, 0.25, Math.max(0.5, path.totalLength - 0.25));
         this.samplePose(path, sB, posB, fwdB);
         const candBx = posB.x + rightX * pairLat;
         const candBz = posB.z + rightZ * pairLat;
-        const latB =
-          !guard || !guard.isDetourBlocked(candBx, posB.y, candBz, path.isElevatedWalkway)
-            ? pairLat
-            : 0;
-        posB.x += rightX * latB;
-        posB.z += rightZ * latB;
-
-        const pairSpeed = 1.06 + ((i * 13) % 5) * 0.045;
-        const agA = makeAgent(i, chosenPathId, chosenS, posA, fwd, latA, i + 1, -1, pairSpeed);
-        const agB = makeAgent(i + 1, chosenPathId, sB, posB, fwdB, latB, i, 1, pairSpeed);
-        agB.pauseTimerSec = agA.pauseTimerSec;
-        agB.idleStyle = agA.idleStyle;
-        outAgents.push(agA, agB);
-        assignedPerPath[chosenPathId] += 2;
-        this.pathOccupancy[chosenPathId] += 2;
-        i += 2;
+        const bClear = !guard || !guard.isDetourBlocked(candBx, posB.y, candBz, path.isElevatedWalkway);
+        // 仅当左右双侧均满足安全横向净空（间距 >= 0.92m）时编组并肩同行，否则退回单人杜绝出生贴身重影
+        if (aClear && bClear) {
+          const posA = pos.clone();
+          posA.x = candAx;
+          posA.z = candAz;
+          posB.x = candBx;
+          posB.z = candBz;
+          const pairSpeed = 1.06 + ((i * 13) % 5) * 0.045;
+          const agA = makeAgent(i, chosenPathId, chosenS, posA, fwd, -pairLat, i + 1, -1, pairSpeed);
+          const agB = makeAgent(i + 1, chosenPathId, sB, posB, fwdB, pairLat, i, 1, pairSpeed);
+          agB.pauseTimerSec = agA.pauseTimerSec;
+          agB.idleStyle = agA.idleStyle;
+          outAgents.push(agA, agB);
+          assignedPerPath[chosenPathId] += 2;
+          this.pathOccupancy[chosenPathId] += 2;
+          i += 2;
+        } else {
+          const ag = makeAgent(i, chosenPathId, chosenS, pos, fwd, 0, -1, 0);
+          outAgents.push(ag);
+          assignedPerPath[chosenPathId] += 1;
+          this.pathOccupancy[chosenPathId] += 1;
+          i += 1;
+        }
       } else {
         const ag = makeAgent(i, chosenPathId, chosenS, pos, fwd, 0, -1, 0);
         outAgents.push(ag);
@@ -253,7 +265,32 @@ export class PedestrianRouteScheduler {
     }
   }
 
-  /** 行人到达当前路段末端时按双向走廊最低密度路由至下一段或原地平滑折返 */
+  /** 统计候选落点给定水平半径内同楼层已有行人数，防止跨路径汇聚形成路口扎堆 */
+  public countLocalNeighbors(
+    agents: readonly PedestrianAgent[],
+    excludeId: number,
+    x: number,
+    y: number,
+    z: number,
+    radius: number,
+  ): number {
+    const r2 = radius * radius;
+    let count = 0;
+    for (let k = 0; k < agents.length; k += 1) {
+      const other = agents[k];
+      if (other.id === excludeId || Math.abs(other.position.y - y) > 2.2) {
+        continue;
+      }
+      const dx = other.position.x - x;
+      const dz = other.position.z - z;
+      if (dx * dx + dz * dz < r2) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** 行人到达当前路段末端时按双向走廊限容与局部密度门控分流至下一段或安全折返 */
   public advanceToNextPath(
     ag: PedestrianAgent,
     agents: PedestrianAgent[],
@@ -262,49 +299,63 @@ export class PedestrianRouteScheduler {
     const prevPath = this.paths[ag.pathId];
     if (
       prevPath.isHotspot &&
-      Math.random() < 0.16 &&
-      !this.hasNearbyPausedAgent(agents, ag.position, 10.0)
+      Math.random() < 0.14 &&
+      !this.hasNearbyPausedAgent(agents, ag.position, 11.0)
     ) {
-      ag.pauseTimerSec = 3.0 + Math.random() * 3.0;
+      ag.pauseTimerSec = 3.0 + Math.random() * 2.8;
       ag.idleStyle = 'phone';
     }
 
-    if (prevPath.nextPaths.length > 0) {
-      const candPos = new THREE.Vector3();
-      const candFwd = new THREE.Vector3();
-      const isSpotClear = (x: number, y: number, z: number): boolean => {
-        const minR2 = 1.05 * 1.05;
-        for (let k = 0; k < agents.length; k += 1) {
-          const other = agents[k];
-          if (other.id === ag.id || Math.abs(other.position.y - y) > 2.2) {
-            continue;
-          }
-          const dx = other.position.x - x;
-          const dz = other.position.z - z;
-          if (dx * dx + dz * dz < minR2) {
+    const candPos = new THREE.Vector3();
+    const candFwd = new THREE.Vector3();
+    const isSpotClear = (x: number, y: number, z: number, minGap: number, maxCluster: number): boolean => {
+      const minR2 = minGap * minGap;
+      let clusterCount = 0;
+      for (let k = 0; k < agents.length; k += 1) {
+        const other = agents[k];
+        if (other.id === ag.id || Math.abs(other.position.y - y) > 2.2) {
+          continue;
+        }
+        const dx = other.position.x - x;
+        const dz = other.position.z - z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < minR2) {
+          return false;
+        }
+        if (d2 < 4.5 * 4.5) {
+          clusterCount += 1;
+          if (clusterCount >= maxCluster) {
             return false;
           }
         }
-        return true;
-      };
+      }
+      return true;
+    };
 
+    if (prevPath.nextPaths.length > 0) {
       const ranked = [...prevPath.nextPaths]
         .map((candId) => {
           const p = this.paths[candId];
-          const density =
-            (this.getCorridorOccupancy(candId) + Math.random() * 0.6) / Math.max(12, p.totalLength);
-          return { candId, density };
+          const occ = this.getCorridorOccupancy(candId);
+          const cap = this.getCorridorCapacity(candId);
+          const overCapPenalty = occ >= cap ? 2.5 : 0;
+          const density = (occ + Math.random() * 0.5) / Math.max(14, p.totalLength) + overCapPenalty;
+          return { candId, density, occ, cap };
         })
         .sort((a, b) => a.density - b.density);
 
-      for (const { candId } of ranked) {
+      for (const { candId, occ, cap } of ranked) {
+        if (occ >= cap + 1) {
+          continue;
+        }
         const nextPath = this.paths[candId];
-        for (const entryS of [0.4, 1.55, 2.7]) {
-          if (entryS >= nextPath.totalLength - 0.5) {
+        const clusterLimit = nextPath.isHotspot ? 2 : 2;
+        for (const entryS of [0.55, 2.25, 3.9]) {
+          if (entryS >= nextPath.totalLength - 0.6) {
             continue;
           }
           this.samplePose(nextPath, entryS, candPos, candFwd);
-          if (isSpotClear(candPos.x, candPos.y, candPos.z)) {
+          if (isSpotClear(candPos.x, candPos.y, candPos.z, 2.35, clusterLimit)) {
             this.setAgentPath(ag, candId, entryS);
             ag.lateralOffset = 0;
             return;
@@ -313,34 +364,47 @@ export class PedestrianRouteScheduler {
       }
     }
 
-    // 处于视野中远距且在过饱和断头短桩处折返时直接回流至周边低密度人行道，杜绝断头扎堆
-    if (
-      ag.position.distanceToSquared(focusPos) > 34 * 34 &&
-      this.getCorridorOccupancy(ag.pathId) > this.getCorridorCapacity(ag.pathId)
-    ) {
-      this.relocateNearFocus(ag, agents, focusPos);
-      return;
+    // 中远距断头或周边走廊已饱和时直接回流至空旷低密度人行道，从源头杜绝路口/断头扎堆
+    if (ag.position.distanceToSquared(focusPos) > 26 * 26) {
+      if (this.relocateNearFocus(ag, agents, focusPos)) {
+        return;
+      }
     }
 
     const revCand = ag.pathId % 2 === 0 ? ag.pathId + 1 : ag.pathId - 1;
     if (revCand >= 0 && revCand < this.paths.length) {
-      this.setAgentPath(ag, revCand, 0.35);
-      // 反向折返时保持同一物理世界侧位置（局部 lateralOffset 取反），避免单帧跳回中线撞脸
-      ag.lateralOffset = -ag.lateralOffset;
+      const revPath = this.paths[revCand];
+      for (const entryS of [0.45, 1.85, 3.25]) {
+        if (entryS >= revPath.totalLength - 0.5) {
+          continue;
+        }
+        this.samplePose(revPath, entryS, candPos, candFwd);
+        if (isSpotClear(candPos.x, candPos.y, candPos.z, 2.0, 2)) {
+          this.setAgentPath(ag, revCand, entryS);
+          // 反向折返时保持同一物理世界侧位置（局部 lateralOffset 取反），避免单帧跳回中线撞脸
+          ag.lateralOffset = -ag.lateralOffset;
+          return;
+        }
+      }
+      // 折返口临时拥堵时原地短暂等候腾出净空，禁止硬叠到 s=0.35
+      ag.s = Math.max(0.25, prevPath.totalLength - 0.35);
+      ag.speedMs = 0;
+      ag.pauseTimerSec = 0.75;
+      ag.idleStyle = 'wait';
     } else {
       ag.s = 0.35;
     }
   }
 
-  /** 将远离焦点的行人优先回流至周边 16~152m 未满载热点广场/人行道 */
+  /** 将远离焦点或陷入过密区的行人优先回流至周边 24~220m 未满载人行道 */
   public relocateNearFocus(
     ag: PedestrianAgent,
     agents: PedestrianAgent[],
     focusPos: THREE.Vector3,
   ): boolean {
-    const minR2 = 16 * 16;
-    const maxR2 = 152 * 152;
-    const coarseMaxR2 = 210 * 210;
+    const minR2 = 24 * 24;
+    const maxR2 = 220 * 220;
+    const coarseMaxR2 = 280 * 280;
     const startOffset = (ag.id * 17 + Math.floor(ag.gaitPhase * 10)) % this.paths.length;
 
     let bestPathId = -1;
@@ -371,20 +435,30 @@ export class PedestrianRouteScheduler {
         continue;
       }
 
-      const clearDist = p.isHotspot ? 2.6 : 6.2;
+      const clearDist = p.isHotspot ? 4.4 : 7.2;
       const clearDistSq = clearDist * clearDist;
+      const localCap = p.isHotspot ? 2 : 1;
+      let localCount = 0;
       let crowded = false;
       for (let j = 0; j < agents.length; j += 1) {
-        if (j === ag.id) {
+        if (agents[j].id === ag.id) {
           continue;
         }
         const other = agents[j];
         if (Math.abs(other.position.y - candPos.y) < 2.5) {
           const dx = other.position.x - candPos.x;
           const dz = other.position.z - candPos.z;
-          if (dx * dx + dz * dz < clearDistSq) {
+          const od2 = dx * dx + dz * dz;
+          if (od2 < clearDistSq) {
             crowded = true;
             break;
+          }
+          if (od2 < 6.0 * 6.0) {
+            localCount += 1;
+            if (localCount >= localCap) {
+              crowded = true;
+              break;
+            }
           }
         }
       }
@@ -394,9 +468,9 @@ export class PedestrianRouteScheduler {
 
       const density =
         this.getCorridorOccupancy(candId) /
-        Math.max(10, p.isHotspot ? p.totalLength * 2.5 : p.totalLength);
-      const deadEndPenalty = p.nextPaths.length === 0 && !p.isElevatedWalkway ? 0.04 : 0;
-      const hotspotBonus = p.isHotspot ? -0.08 : 0;
+        Math.max(12, p.isHotspot ? p.totalLength * 1.8 : p.totalLength);
+      const deadEndPenalty = p.nextPaths.length === 0 && !p.isElevatedWalkway ? 0.05 : 0;
+      const hotspotBonus = p.isHotspot ? -0.04 : 0;
       const score = density + deadEndPenalty + hotspotBonus;
       if (score < bestScore) {
         bestScore = score;
@@ -415,6 +489,46 @@ export class PedestrianRouteScheduler {
       ag.pauseTargetYaw = null;
       this.samplePose(this.paths[bestPathId], bestS, ag.position, ag.forward);
       ag.yaw = Math.atan2(ag.forward.x, ag.forward.z);
+      return true;
+    }
+    return false;
+  }
+
+  /** 当焦点周边人行道局部饱和时，全城扫描视距外完全空旷的低密度走廊承接疏散行人，确保零长效扎堆 */
+  public relocateAnywhereQuiet(
+    ag: PedestrianAgent,
+    agents: PedestrianAgent[],
+    focusPos: THREE.Vector3,
+  ): boolean {
+    const minFocusR2 = 22 * 22;
+    const startOffset = (ag.id * 31 + Math.floor(ag.gaitPhase * 17)) % this.paths.length;
+    const candPos = new THREE.Vector3();
+    const candFwd = new THREE.Vector3();
+
+    for (let step = 0; step < this.paths.length; step += 1) {
+      const candId = (startOffset + step) % this.paths.length;
+      const p = this.paths[candId];
+      if (this.getCorridorOccupancy(candId) >= this.getCorridorCapacity(candId)) {
+        continue;
+      }
+      const s = p.totalLength * (0.2 + ((ag.id * 0.29 + step * 0.13) % 0.6));
+      this.samplePose(p, s, candPos, candFwd);
+      if (candPos.distanceToSquared(focusPos) < minFocusR2) {
+        continue;
+      }
+      if (this.countLocalNeighbors(agents, ag.id, candPos.x, candPos.y, candPos.z, 6.5) > 0) {
+        continue;
+      }
+      this.setAgentPath(ag, candId, s);
+      ag.lateralOffset = 0;
+      ag.detourSide = 0;
+      ag.detourHoldSec = 0;
+      ag.stuckTimerSec = 0;
+      ag.pauseTimerSec = 0;
+      ag.pauseTargetYaw = null;
+      ag.position.copy(candPos);
+      ag.forward.copy(candFwd);
+      ag.yaw = Math.atan2(candFwd.x, candFwd.z);
       return true;
     }
     return false;
@@ -484,7 +598,7 @@ export class PedestrianRouteScheduler {
   private getCorridorCapacity(pathId: number): number {
     const p = this.paths[pathId];
     return p.isHotspot
-      ? Math.max(2, Math.floor(p.totalLength / 7.5))
-      : Math.max(1, Math.floor(p.totalLength / 21));
+      ? Math.max(2, Math.floor(p.totalLength / 14))
+      : Math.max(1, Math.floor(p.totalLength / 28));
   }
 }

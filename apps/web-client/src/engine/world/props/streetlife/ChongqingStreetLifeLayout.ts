@@ -61,6 +61,72 @@ export interface ChongqingStreetLifeLayout {
 export interface VisualGroundSample {
   y: number;
   normalY: number;
+  isRoadAsphalt?: boolean;
+}
+
+/** 提取轻轨 2 号线（穿楼段外部）独柱高架桥墩的世界空间水平坐标，与 Blender 雕刻器 1:1 对齐 */
+export function extractMonorailPierCoords(pack: RadarPackData): Array<{ x: number; z: number }> {
+  const piers: Array<{ x: number; z: number }> = [];
+  const lines = pack.transitLines;
+  if (!lines) {
+    return piers;
+  }
+  const l2 = lines.find((line) => line.id === 'line2_pierce');
+  if (!l2 || l2.pts.length < 3) {
+    return piers;
+  }
+  // 站厅大楼中心 (-328.0, -136.5)，半宽 27m + 4.5m 外扩区无独立桥墩，与 liziba_monorail_sculptor.py 严格一致
+  const stationX = -328.0;
+  const stationZ = -136.5;
+  const ang = (1.12 * Math.PI) / 180;
+  const ux = Math.cos(ang);
+  const uz = -Math.sin(ang);
+  for (let i = 2; i < l2.pts.length - 1; i += 2) {
+    const pt = l2.pts[i];
+    const relU = (pt[0] - stationX) * ux + (pt[2] - stationZ) * uz;
+    if (Math.abs(relU) > 31.5) {
+      piers.push({ x: pt[0], z: pt[2] });
+    }
+  }
+  return piers;
+}
+
+/** 单点梯坎高程贴合计算（唯一真源：供梯坎建模与行人阶梯路径共用，杜绝 OSM 高差漂移导致的平台悬空） */
+export function sampleGroundHuggedStepY(
+  px: number,
+  py: number,
+  pz: number,
+  rx: number,
+  rz: number,
+  halfStep: number,
+  localGrade: number,
+  sampleTerrainY: (worldX: number, worldZ: number) => number,
+  sampleVisualGround: ((worldX: number, worldZ: number) => VisualGroundSample | null) | null,
+): { y: number; normalY: number; detached: boolean } {
+  const centerHit = sampleVisualGround ? sampleVisualGround(px, pz) : null;
+  const centerY = centerHit ? centerHit.y : sampleTerrainY(px, pz);
+  const centerNormalY = centerHit ? centerHit.normalY : 1.0;
+
+  if (Math.abs(centerY - py) > 4.5) {
+    return { y: centerY, normalY: centerNormalY, detached: true };
+  }
+  // 采用横断面 5 点地形包络抬升并按横坡限幅，兼顾陡峭绿草山坡越草（如李子坝梯坎）与平缓地形防过度悬空
+  let bestY = centerY;
+  const maxUphillCap = bestY + (centerNormalY < 0.94 || localGrade >= 0.1 ? 0.68 : 0.28);
+  const probeOffsets = [-halfStep * 0.65, halfStep * 0.65, -(halfStep + 0.22), halfStep + 0.22];
+  for (let k = 0; k < probeOffsets.length; k += 1) {
+    const lat = probeOffsets[k];
+    const gx = px + rx * lat;
+    const gz = pz + rz * lat;
+    const hit = sampleVisualGround ? sampleVisualGround(gx, gz) : null;
+    const gy = hit ? hit.y : sampleTerrainY(gx, gz);
+    if (Math.abs(gy - centerY) <= 1.8 && gy > bestY) {
+      bestY = Math.min(gy, maxUphillCap);
+    }
+  }
+
+  const lift = centerNormalY < 0.94 || localGrade >= 0.1 ? 0.24 : 0.1;
+  return { y: bestY + lift, normalY: centerNormalY, detached: false };
 }
 
 interface IndexedRoadSeg {
@@ -131,7 +197,9 @@ class StreetLifeCollisionGuard {
   private readonly roadBuckets = new Map<string, IndexedRoadSeg[]>();
   private readonly bldgBuckets = new Map<string, IndexedBldg[]>();
   private readonly copingBuckets = new Map<string, CopingSegment[]>();
+  private readonly stairBuckets = new Map<string, Array<{ ax: number; ay: number; az: number; bx: number; by: number; bz: number; hw: number }>>();
   private readonly placedBuckets = new Map<string, Array<{ x: number; y: number; z: number; r: number }>>();
+  private readonly monorailPiers: Array<{ x: number; z: number }>;
   private readonly viewpoints: LandmarkViewpoint[];
   private readonly waterY: number;
 
@@ -140,9 +208,11 @@ class StreetLifeCollisionGuard {
     viewpoints: LandmarkViewpoint[],
     furniture: StreetFurnitureLayout,
     copingSegments: CopingSegment[],
+    signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
   ) {
     this.viewpoints = viewpoints;
     this.waterY = pack.waterY;
+    this.monorailPiers = extractMonorailPierCoords(pack);
 
     for (const road of pack.roads) {
       if (road.pts.length < 2) {
@@ -204,11 +274,99 @@ class StreetLifeCollisionGuard {
     }
 
     for (const lamp of furniture.lamps) {
-      this.recordObstacle(lamp.x, lamp.y, lamp.z, 1.35);
+      this.recordObstacle(lamp.x, lamp.y, lamp.z, 1.85);
     }
     for (const tree of furniture.trees) {
-      this.recordObstacle(tree.x, tree.y, tree.z, 2.25);
+      this.recordObstacle(tree.x, tree.y, tree.z, 2.85);
     }
+    for (const pole of signalPoles) {
+      this.recordObstacle(pole.x, pole.y, pole.z, 2.65);
+    }
+    for (const chain of [...furniture.bridgeRailChains, ...furniture.cliffRailChains]) {
+      for (let i = 0; i < chain.points.length - 1; i += 1) {
+        const a = chain.points[i];
+        const b = chain.points[i + 1];
+        this.recordStairOrRailZone(a[0], a[1], a[2], b[0], b[1], b[2], 0.45);
+      }
+    }
+  }
+
+  public recordStairOrRailZone(
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    hw: number,
+  ): void {
+    const item = { ax, ay, az, bx, by, bz, hw };
+    const pad = hw + 3.0;
+    const minCx = Math.floor((Math.min(ax, bx) - pad) / GRID_CELL);
+    const maxCx = Math.floor((Math.max(ax, bx) + pad) / GRID_CELL);
+    const minCz = Math.floor((Math.min(az, bz) - pad) / GRID_CELL);
+    const maxCz = Math.floor((Math.max(az, bz) + pad) / GRID_CELL);
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const key = `${cx},${cz}`;
+        let list = this.stairBuckets.get(key);
+        if (!list) {
+          list = [];
+          this.stairBuckets.set(key, list);
+        }
+        list.push(item);
+      }
+    }
+  }
+
+  public isNearStairOrRail(x: number, y: number, z: number, margin: number): boolean {
+    const cx = Math.floor(x / GRID_CELL);
+    const cz = Math.floor(z / GRID_CELL);
+    const list = this.stairBuckets.get(`${cx},${cz}`);
+    if (!list) {
+      return false;
+    }
+    for (const s of list) {
+      const { distSq, t } = distSqToSegXZ(x, z, s.ax, s.az, s.bx, s.bz);
+      const lim = s.hw + margin;
+      if (distSq < lim * lim) {
+        const sy = s.ay + (s.by - s.ay) * t;
+        if (Math.abs(sy - y) < 3.5) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public isNearMonorailPier(x: number, z: number, margin: number): boolean {
+    const rSq = margin * margin;
+    for (let i = 0; i < this.monorailPiers.length; i += 1) {
+      const p = this.monorailPiers[i];
+      const dx = x - p.x;
+      const dz = z - p.z;
+      if (dx * dx + dz * dz < rSq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public isSegmentNearMonorailPier(
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+    margin: number,
+  ): boolean {
+    const rSq = margin * margin;
+    for (let i = 0; i < this.monorailPiers.length; i += 1) {
+      const p = this.monorailPiers[i];
+      if (distSqToSegXZ(p.x, p.z, ax, az, bx, bz).distSq < rSq) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public isOutOfWorld(x: number, z: number): boolean {
@@ -427,8 +585,15 @@ export function computeChongqingStreetLifeLayout(
   copingSegments: CopingSegment[],
   sampleTerrainY: (worldX: number, worldZ: number) => number,
   sampleVisualGround: (worldX: number, worldZ: number) => VisualGroundSample | null,
+  signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
 ): ChongqingStreetLifeLayout {
-  const guard = new StreetLifeCollisionGuard(pack, viewpoints, furniture, copingSegments);
+  const guard = new StreetLifeCollisionGuard(
+    pack,
+    viewpoints,
+    furniture,
+    copingSegments,
+    signalPoles,
+  );
   const layout: ChongqingStreetLifeLayout = {
     stepDeckChains: [],
     stepHandrailChains: [],
@@ -441,29 +606,17 @@ export function computeChongqingStreetLifeLayout(
     pedestrianObstacles: [],
   };
 
-  // 全城 120 条山城石阶梯坎（tier === 3）按横断面 5 点地形包络抬升修建实心条石踏步台面与双侧扶手，彻底越过陡坡凸起草面
-  const sampleRaisedStepY = (
-    px: number,
-    py: number,
-    pz: number,
-    rx: number,
-    rz: number,
-    halfStep: number,
-  ): number => {
-    let bestY = py;
-    const probeOffsets = [0, -halfStep * 0.55, halfStep * 0.55, -(halfStep + 0.35), halfStep + 0.35];
-    for (let k = 0; k < probeOffsets.length; k += 1) {
-      const lat = probeOffsets[k];
-      const gx = px + rx * lat;
-      const gz = pz + rz * lat;
-      const hit = sampleVisualGround(gx, gz);
-      const gy = hit ? hit.y : sampleTerrainY(gx, gz);
-      if (Math.abs(gy - py) <= 2.8 && gy > bestY) {
-        bestY = gy;
-      }
-    }
-    return bestY + 0.36;
-  };
+  // 先预筛全部真实攀升型山坡梯坎，剔除平地广场伪梯坎与侧倾绿草坡上的近水平碎步悬空混凝土块
+  interface EvaluatedStair {
+    road: RadarPackData['roads'][number];
+    halfStep: number;
+    railOffset: number;
+    raisedCenter: Array<[number, number, number]>;
+    detachedFlags: boolean[];
+    totalHoriz: number;
+    isGenuineHillside: boolean;
+  }
+  const evaluatedStairs: EvaluatedStair[] = [];
 
   for (const road of pack.roads) {
     if (road.tier !== 3 || road.pts.length < 2) {
@@ -472,8 +625,14 @@ export function computeChongqingStreetLifeLayout(
     const halfStep = (road.width ?? 3.2) * 0.5;
     const railOffset = Math.max(1.25, halfStep - 0.12);
 
-    // 按 <= 2.6m 细分梯坎中心折线并逐点贴合实际地形上缘，根除陡坡绿草吞没台阶与扶手悬空
     const raisedCenter: Array<[number, number, number]> = [];
+    const detachedFlags: boolean[] = [];
+    let minSampleY = Infinity;
+    let maxSampleY = -Infinity;
+    let maxGrade = 0;
+    let totalHoriz = 0;
+    let validCount = 0;
+
     for (let i = 0; i < road.pts.length - 1; i += 1) {
       const a = road.pts[i];
       const b = road.pts[i + 1];
@@ -483,6 +642,11 @@ export function computeChongqingStreetLifeLayout(
       const horiz = Math.hypot(dx, dz);
       if (horiz < 0.25) {
         continue;
+      }
+      totalHoriz += horiz;
+      const segGrade = Math.abs(dy) / horiz;
+      if (segGrade > maxGrade) {
+        maxGrade = segGrade;
       }
       const rx = -dz / horiz;
       const rz = dx / horiz;
@@ -495,21 +659,120 @@ export function computeChongqingStreetLifeLayout(
         const px = a[0] + dx * t;
         const py = a[1] + dy * t;
         const pz = a[2] + dz * t;
-        raisedCenter.push([px, sampleRaisedStepY(px, py, pz, rx, rz, halfStep), pz]);
+        const sampled = sampleGroundHuggedStepY(
+          px,
+          py,
+          pz,
+          rx,
+          rz,
+          halfStep,
+          segGrade,
+          sampleTerrainY,
+          sampleVisualGround,
+        );
+        if (!sampled.detached) {
+          if (sampled.y < minSampleY) minSampleY = sampled.y;
+          if (sampled.y > maxSampleY) maxSampleY = sampled.y;
+          validCount += 1;
+        }
+        raisedCenter.push([px, sampled.y, pz]);
+        detachedFlags.push(sampled.detached);
       }
     }
-    if (raisedCenter.length < 2) {
+    if (raisedCenter.length < 2 || validCount < 2) {
       continue;
     }
+    const totalRise = maxSampleY - minSampleY;
+    const overallGrade = totalHoriz > 0.5 ? totalRise / totalHoriz : 0;
+    // 真实梯坎必须具备显著垂直爬升与陡坡梯度，彻底剔除侧倾绿草坡上的近水平死胡同悬空混凝土横台
+    const isGenuineHillside =
+      (totalRise >= 2.6 && overallGrade >= 0.16) ||
+      (totalRise >= 4.2 && overallGrade >= 0.12);
+    evaluatedStairs.push({
+      road,
+      halfStep,
+      railOffset,
+      raisedCenter,
+      detachedFlags,
+      totalHoriz,
+      isGenuineHillside,
+    });
+  }
 
+  // 收集真实山坡梯坎的端点与折点，仅保留与其紧邻衔接且长度适中的短折返过渡平台段
+  const hillsideAnchors: Array<[number, number, number]> = [];
+  for (const st of evaluatedStairs) {
+    if (!st.isGenuineHillside) continue;
+    for (let i = 0; i < st.raisedCenter.length; i += 1) {
+      if (!st.detachedFlags[i]) {
+        hillsideAnchors.push(st.raisedCenter[i]);
+      }
+    }
+  }
+  const connectsToHillside = (st: EvaluatedStair): boolean => {
+    if (st.totalHoriz > 14.0) {
+      return false;
+    }
+    const endA = st.raisedCenter[0];
+    const endB = st.raisedCenter[st.raisedCenter.length - 1];
+    let hitA = false;
+    let hitB = false;
+    for (let k = 0; k < hillsideAnchors.length; k += 1) {
+      const anc = hillsideAnchors[k];
+      if (!hitA && Math.hypot(endA[0] - anc[0], endA[2] - anc[2]) <= 4.5 && Math.abs(endA[1] - anc[1]) <= 1.8) {
+        hitA = true;
+      }
+      if (!hitB && Math.hypot(endB[0] - anc[0], endB[2] - anc[2]) <= 4.5 && Math.abs(endB[1] - anc[1]) <= 1.8) {
+        hitB = true;
+      }
+      if (hitA && hitB) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const st of evaluatedStairs) {
+    if (!st.isGenuineHillside && !connectsToHillside(st)) {
+      continue;
+    }
+    const { road, halfStep, railOffset, raisedCenter, detachedFlags } = st;
+    const pierClearance = halfStep + 1.85;
+
+    const survivingRuns: Array<Array<[number, number, number]>> = [];
     let deckChain: Array<[number, number, number]> = [];
     const flushDeckChain = (): void => {
       if (deckChain.length >= 2) {
-        layout.stepDeckChains.push({ points: deckChain, halfWidth: halfStep });
+        let runLen = 0;
+        let runMinY = Infinity;
+        let runMaxY = -Infinity;
+        for (let k = 0; k < deckChain.length; k += 1) {
+          const p = deckChain[k];
+          if (p[1] < runMinY) runMinY = p[1];
+          if (p[1] > runMaxY) runMaxY = p[1];
+          if (k > 0) {
+            runLen += Math.hypot(p[0] - deckChain[k - 1][0], p[2] - deckChain[k - 1][2]);
+          }
+        }
+        const runRise = runMaxY - runMinY;
+        const keepRun = runLen >= 6.5 && runRise >= 1.65;
+        if (keepRun) {
+          survivingRuns.push(deckChain);
+          layout.stepDeckChains.push({ points: deckChain, halfWidth: halfStep });
+          for (let k = 0; k < deckChain.length - 1; k += 1) {
+            const p0 = deckChain[k];
+            const p1 = deckChain[k + 1];
+            guard.recordStairOrRailZone(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], halfStep + 0.35);
+          }
+        }
       }
       deckChain = [];
     };
     for (let i = 0; i < raisedCenter.length - 1; i += 1) {
+      if (detachedFlags[i] || detachedFlags[i + 1]) {
+        flushDeckChain();
+        continue;
+      }
       const a = raisedCenter[i];
       const b = raisedCenter[i + 1];
       if (guard.isOutOfWorld(a[0], a[2]) || guard.isOutOfWorld(b[0], b[2])) {
@@ -519,9 +782,14 @@ export function computeChongqingStreetLifeLayout(
       const mx = (a[0] + b[0]) * 0.5;
       const my = (a[1] + b[1]) * 0.5;
       const mz = (a[2] + b[2]) * 0.5;
+      const midHit = sampleVisualGround(mx, mz);
+      const onVisualAsphalt = Boolean(midHit && midHit.isRoadAsphalt && Math.abs(midHit.y - my) < 2.6);
       if (
-        guard.isInsideRoadway(mx, my, mz, 0.25, road.id, 4.2, true) ||
-        guard.isInsideBuilding(mx, mz, 0.28)
+        onVisualAsphalt ||
+        guard.isOverWater(my, 1.2) ||
+        guard.isSegmentNearMonorailPier(a[0], a[2], b[0], b[2], pierClearance) ||
+        guard.isInsideRoadway(mx, my, mz, 0.35, road.id, 4.2, true) ||
+        guard.isInsideBuilding(mx, mz, 0.35)
       ) {
         flushDeckChain();
         continue;
@@ -534,47 +802,19 @@ export function computeChongqingStreetLifeLayout(
     }
     flushDeckChain();
 
-    for (const side of [-1, 1] as const) {
-      const miterPts = computeMiterOffsets(raisedCenter, side, railOffset);
-      let currentChain: Array<[number, number, number]> = [];
-
-      const flushStepChain = (): void => {
-        if (currentChain.length >= 2) {
-          layout.stepHandrailChains.push({ points: currentChain });
+    // 扶手链严格从已通过桥墩与孤段裁剪的实心踏步链同步派生，彻底杜绝无踏步悬浮栏杆或扶手穿桥墩
+    for (const run of survivingRuns) {
+      for (const side of [-1, 1] as const) {
+        const miterPts = computeMiterOffsets(run, side, railOffset);
+        const railPts: Array<[number, number, number]> = [];
+        for (let i = 0; i < miterPts.length; i += 1) {
+          const p = miterPts[i];
+          railPts.push([p[0], p[1] + 0.04, p[2]]);
         }
-        currentChain = [];
-      };
-
-      for (let i = 0; i < miterPts.length - 1; i += 1) {
-        const a = miterPts[i];
-        const b = miterPts[i + 1];
-        if (guard.isOutOfWorld(a[0], a[2]) || guard.isOutOfWorld(b[0], b[2])) {
-          flushStepChain();
-          continue;
-        }
-        const segLen = Math.hypot(b[0] - a[0], b[2] - a[2]);
-        if (segLen < 0.4) {
-          continue;
-        }
-        const mx = (a[0] + b[0]) * 0.5;
-        const my = (a[1] + b[1]) * 0.5;
-        const mz = (a[2] + b[2]) * 0.5;
-        if (
-          guard.isInsideRoadway(mx, my, mz, 0.25, road.id, 4.2, true) ||
-          guard.isInsideBuilding(mx, mz, 0.28)
-        ) {
-          flushStepChain();
-          continue;
-        }
-        const aPt: [number, number, number] = [a[0], a[1] + 0.04, a[2]];
-        const bPt: [number, number, number] = [b[0], b[1] + 0.04, b[2]];
-        if (currentChain.length === 0) {
-          currentChain.push(aPt, bPt);
-        } else {
-          currentChain.push(bPt);
+        if (railPts.length >= 2) {
+          layout.stepHandrailChains.push({ points: railPts });
         }
       }
-      flushStepChain();
     }
   }
 
@@ -692,7 +932,7 @@ export function computeChongqingStreetLifeLayout(
       return null;
     }
     const ground = sampleVisualGround(x, z);
-    if (!ground || ground.normalY < minNormalY || guard.isOverWater(ground.y, 2.2)) {
+    if (!ground || ground.isRoadAsphalt || ground.normalY < minNormalY || guard.isOverWater(ground.y, 2.2)) {
       return null;
     }
     if (refRoadY !== null && Math.abs(ground.y - refRoadY) > 1.55) {
@@ -700,26 +940,43 @@ export function computeChongqingStreetLifeLayout(
     }
     if (
       guard.isNearViewpoint(x, z, 7.6) ||
+      guard.isNearMonorailPier(x, z, footprintR + 1.85) ||
       guard.isInsideRoadway(x, ground.y, z, footprintR + 0.58) ||
       guard.isInsideBuilding(x, z, footprintR + 0.68) ||
       guard.isNearCoping(x, ground.y, z, footprintR * 0.45 + 0.16) ||
+      guard.isNearStairOrRail(x, ground.y, z, footprintR + 0.65) ||
       guard.isBlockedByExistingProp(x, ground.y, z, footprintR + 0.58)
     ) {
       return null;
     }
 
-    if (checkCorners) {
-      const probeOffsets: Array<[number, number]> = [
-        [footprintR * 0.78, 0],
-        [-footprintR * 0.78, 0],
-        [0, footprintR * 0.78],
-        [0, -footprintR * 0.78],
-      ];
-      for (const [ox, oz] of probeOffsets) {
-        const cg = sampleVisualGround(x + ox, z + oz);
-        if (!cg || cg.normalY < minNormalY - 0.05 || Math.abs(cg.y - ground.y) > 0.34) {
-          return null;
-        }
+    // 对宽体道具（伞桌/报刊亭/候车亭）执行八向视觉沥青与平整度复核，杜绝在路口窄三角导流岛边缘压入柏油车道
+    const edgeR = footprintR + 0.42;
+    const edgeDiag = edgeR * 0.707;
+    const asphaltProbeOffsets: Array<[number, number]> = checkCorners
+      ? [
+          [edgeR, 0],
+          [-edgeR, 0],
+          [0, edgeR],
+          [0, -edgeR],
+          [edgeDiag, edgeDiag],
+          [-edgeDiag, edgeDiag],
+          [edgeDiag, -edgeDiag],
+          [-edgeDiag, -edgeDiag],
+        ]
+      : [
+          [edgeR, 0],
+          [-edgeR, 0],
+          [0, edgeR],
+          [0, -edgeR],
+        ];
+    for (const [ox, oz] of asphaltProbeOffsets) {
+      const cg = sampleVisualGround(x + ox, z + oz);
+      if (!cg || (cg.isRoadAsphalt && Math.abs(cg.y - ground.y) < 2.6)) {
+        return null;
+      }
+      if (checkCorners && (cg.normalY < minNormalY - 0.05 || Math.abs(cg.y - ground.y) > 0.34)) {
+        return null;
       }
     }
     return ground.y;
@@ -785,7 +1042,6 @@ export function computeChongqingStreetLifeLayout(
     { x: 54.0, z: -45.5, yaw: 2.35, kind: 'hotpot' },
     { x: 47.0, z: -41.5, yaw: 2.15, kind: 'hotpot' },
     { x: 51.0, z: -53.5, yaw: -0.72, kind: 'kiosk' },
-    { x: 70.5, z: -31.5, yaw: -0.7, kind: 'hotpot' },
     // 解放碑步行街前广场左侧开阔平缓花岗岩区（退离广场外侧混凝土地台台阶，彻底杜绝桌凳腿穿入台阶）
     { x: -347.2, z: 396.2, yaw: 0.75, kind: 'hotpot' },
     { x: -342.4, z: 403.5, yaw: 0.55, kind: 'hotpot' },

@@ -63,6 +63,18 @@ function pushQuad(
   vLen: number,
   rgb: [number, number, number],
 ): void {
+  // 按期望外法向自动校验绕序，从数学上杜绝任意程序化踏步、裙边或栏杆背面剔除
+  const ux = p1[0] - p0[0];
+  const uy = p1[1] - p0[1];
+  const uz = p1[2] - p0[2];
+  const vx = p3[0] - p0[0];
+  const vy = p3[1] - p0[1];
+  const vz = p3[2] - p0[2];
+  const fnx = uy * vz - uz * vy;
+  const fny = uz * vx - ux * vz;
+  const fnz = ux * vy - uy * vx;
+  const flip = fnx * nx + fny * ny + fnz * nz < 0;
+
   const base = buf.positions.length / 3;
   buf.positions.push(
     p0[0], p0[1], p0[2],
@@ -75,7 +87,11 @@ function pushQuad(
     buf.colors.push(rgb[0], rgb[1], rgb[2]);
   }
   buf.uvs.push(0, 0, uLen, 0, uLen, vLen, 0, vLen);
-  buf.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  if (flip) {
+    buf.indices.push(base, base + 2, base + 1, base, base + 3, base + 2);
+  } else {
+    buf.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
 }
 
 /** 沿任意三维斜坡两点 (a -> b) 生成棱柱栏杆/灯带条，严格支持山城陡坡梯坎与坡道无缝贴合 */
@@ -153,11 +169,16 @@ function appendVerticalPost(
 export class ChongqingStreetLifeBuilder {
   private readonly root = new THREE.Group();
   private readonly disposables: Array<{ dispose: () => void }> = [];
+  private stepDeckMesh: THREE.Mesh | null = null;
   private stepGlowMat: THREE.MeshStandardMaterial | null = null;
   private binjiangGlowMat: THREE.MeshStandardMaterial | null = null;
   private busShelterGlowMat: THREE.MeshStandardMaterial | null = null;
   private hotpotGlowMat: THREE.MeshStandardMaterial | null = null;
   private kioskGlowMat: THREE.MeshStandardMaterial | null = null;
+
+  public getStepDeckMesh(): THREE.Mesh | null {
+    return this.stepDeckMesh;
+  }
 
   public build(
     scene: THREE.Scene,
@@ -169,6 +190,7 @@ export class ChongqingStreetLifeBuilder {
     sampleVisualGround: (worldX: number, worldZ: number) => VisualGroundSample | null,
     props: StreetLifePropGeometries,
     initialPreset: LightingPreset,
+    signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
   ): ChongqingStreetLifeLayout {
     const layout = computeChongqingStreetLifeLayout(
       pack,
@@ -177,8 +199,10 @@ export class ChongqingStreetLifeBuilder {
       copingSegments,
       sampleTerrainY,
       sampleVisualGround,
+      signalPoles,
     );
     this.root.name = 'Chongqing_Street_Life';
+    this.stepDeckMesh = null;
 
     this.buildStepDecks(layout.stepDeckChains);
     this.buildStepHandrails(layout.stepHandrailChains);
@@ -217,6 +241,7 @@ export class ChongqingStreetLifeBuilder {
       item.dispose();
     }
     this.disposables.length = 0;
+    this.stepDeckMesh = null;
     this.stepGlowMat = null;
     this.binjiangGlowMat = null;
     this.busShelterGlowMat = null;
@@ -292,7 +317,7 @@ export class ChongqingStreetLifeBuilder {
     const stoneDarkRgb: [number, number, number] = [0.54, 0.57, 0.61];
     const curbRgb: [number, number, number] = [0.46, 0.49, 0.53];
     const skirtRgb: [number, number, number] = [0.36, 0.39, 0.43];
-    const skirtDepth = 2.45;
+    const skirtDepth = 3.45;
     const curbW = 0.2;
     const curbH = 0.08;
 
@@ -322,12 +347,8 @@ export class ChongqingStreetLifeBuilder {
       const hw = chain.halfWidth;
       let stepCounter = 0;
 
-      // 在梯坎起终点及急弯折返拐角补全实心石阶休息平台与深扎坡体裙边，彻底封堵折返转角草坡三角缺口
-      for (let i = 0; i < pts.length; i += 1) {
-        if (i === 0 || i === pts.length - 1) {
-          appendLandingPad(pts[i][0], pts[i][1], pts[i][2], hw + 0.12);
-          continue;
-        }
+      // 仅在急弯折返拐角补全实心石阶休息平台；起终点改为与踏步同宽的定向封端裙墙，消除凸出于人行道的巨型方桌
+      for (let i = 1; i < pts.length - 1; i += 1) {
         const prev = pts[i - 1];
         const curr = pts[i];
         const next = pts[i + 1];
@@ -338,7 +359,30 @@ export class ChongqingStreetLifeBuilder {
         const l0 = Math.hypot(dx0, dz0);
         const l1 = Math.hypot(dx1, dz1);
         if (l0 > 0.2 && l1 > 0.2 && (dx0 * dx1 + dz0 * dz1) / (l0 * l1) < 0.85) {
-          appendLandingPad(curr[0], curr[1], curr[2], hw + 0.18);
+          appendLandingPad(curr[0], curr[1], curr[2], hw + 0.08);
+        }
+      }
+
+      // 起终点与踏步同宽的定向垂直封口立面，令台阶首尾实心入土不留空洞
+      if (pts.length >= 2) {
+        const capEnds: Array<[[number, number, number], [number, number, number]]> = [
+          [pts[0], pts[1]],
+          [pts[pts.length - 1], pts[pts.length - 2]],
+        ];
+        for (const [endPt, adjPt] of capEnds) {
+          const edx = adjPt[0] - endPt[0];
+          const edz = adjPt[2] - endPt[2];
+          const eh = Math.hypot(edx, edz);
+          if (eh < 0.1) continue;
+          const fnx = -edx / eh;
+          const fnz = -edz / eh;
+          const erx = -edz / eh;
+          const erz = edx / eh;
+          const topL: [number, number, number] = [endPt[0] - erx * hw, endPt[1], endPt[2] - erz * hw];
+          const topR: [number, number, number] = [endPt[0] + erx * hw, endPt[1], endPt[2] + erz * hw];
+          const botR: [number, number, number] = [topR[0], endPt[1] - skirtDepth, topR[2]];
+          const botL: [number, number, number] = [topL[0], endPt[1] - skirtDepth, topL[2]];
+          pushQuad(buf, topL, topR, botR, botL, fnx, 0, fnz, hw * 2, skirtDepth, skirtRgb);
         }
       }
 
@@ -403,6 +447,7 @@ export class ChongqingStreetLifeBuilder {
 
     if (buf.indices.length > 0) {
       const geo = finalizeColoredGeometry(buf);
+      geo.computeBoundsTree();
       const mat = new THREE.MeshStandardMaterial({
         color: '#ffffff',
         vertexColors: true,
@@ -410,9 +455,11 @@ export class ChongqingStreetLifeBuilder {
         metalness: 0.04,
       });
       const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = 'Vis_StepDecks_Yuzhong';
       mesh.frustumCulled = false;
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      this.stepDeckMesh = mesh;
       this.root.add(mesh);
       this.disposables.push(geo, mat);
     }
@@ -670,7 +717,7 @@ export class ChongqingStreetLifeBuilder {
         roughness: 0.42,
         metalness: 0.56,
       }),
-      true,
+      false,
     );
     const busGlowMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
@@ -682,7 +729,7 @@ export class ChongqingStreetLifeBuilder {
     this.busShelterGlowMat = busGlowMat;
     addBatch(props.busShelterGlowGeo, layout.busShelters, busGlowMat, false);
 
-    // 山城红伞露天火锅/茶摊桌椅 + 伞下暖黄串灯（双面阴影投射确保单薄八角伞面在日光下投出饱满伞影）
+    // 山城红伞露天火锅/茶摊桌椅 + 伞下暖黄串灯
     addBatch(
       props.hotpotTableGeo,
       layout.hotpotTables,
@@ -691,9 +738,8 @@ export class ChongqingStreetLifeBuilder {
         vertexColors: true,
         roughness: 0.72,
         metalness: 0.14,
-        shadowSide: THREE.DoubleSide,
       }),
-      true,
+      false,
     );
     const hotpotGlowMat = new THREE.MeshStandardMaterial({
       color: '#ffe5a3',
@@ -738,7 +784,7 @@ export class ChongqingStreetLifeBuilder {
         roughness: 0.58,
         metalness: 0.30,
       }),
-      true,
+      false,
     );
     const kioskWindowTex = this.buildKioskStorefrontTexture();
     const kioskGlowMat = new THREE.MeshStandardMaterial({
@@ -763,7 +809,7 @@ export class ChongqingStreetLifeBuilder {
         roughness: 0.46,
         metalness: 0.52,
       }),
-      true,
+      false,
     );
 
     // 花岗岩步行街石材防撞球
@@ -776,7 +822,116 @@ export class ChongqingStreetLifeBuilder {
         roughness: 0.54,
         metalness: 0.18,
       }),
-      true,
+      false,
     );
+
+    this.buildStreetPropShadowProxy(layout);
+  }
+
+  /** 将全城红伞火锅桌、便民报刊亭与公交候车亭烘焙为单次 Draw Call 仅阴影网格，修复 WebGPU InstancedMesh 缺影 */
+  private buildStreetPropShadowProxy(layout: ChongqingStreetLifeLayout): void {
+    const hotpots = layout.hotpotTables;
+    const kiosks = layout.kiosks;
+    const shelters = layout.busShelters;
+    if (hotpots.length === 0 && kiosks.length === 0 && shelters.length === 0) {
+      return;
+    }
+
+    const umbrellaTop = new THREE.ConeGeometry(1.48, 0.46, 8);
+    umbrellaTop.translate(0, 2.34, 0);
+    const umbrellaPole = new THREE.CylinderGeometry(0.055, 0.055, 2.2, 5);
+    umbrellaPole.translate(0, 1.1, 0);
+    const tableBox = new THREE.BoxGeometry(0.95, 0.72, 0.95);
+    tableBox.translate(0, 0.36, 0);
+
+    const kioskBox = new THREE.BoxGeometry(2.7, 2.55, 1.9);
+    kioskBox.translate(0, 1.28, 0);
+
+    const shelterRoof = new THREE.BoxGeometry(4.3, 0.18, 1.6);
+    shelterRoof.translate(0, 2.56, 0);
+    const shelterBack = new THREE.BoxGeometry(3.8, 2.45, 0.14);
+    shelterBack.translate(0, 1.25, -0.65);
+
+    const hotpotTpls = [umbrellaTop, umbrellaPole, tableBox];
+    const kioskTpls = [kioskBox];
+    const shelterTpls = [shelterRoof, shelterBack];
+
+    const countParts = (tpls: THREE.BufferGeometry[], n: number): [number, number] => {
+      let vc = 0;
+      let ic = 0;
+      for (const g of tpls) {
+        vc += g.getAttribute('position').count * n;
+        ic += (g.index ? g.index.count : g.getAttribute('position').count) * n;
+      }
+      return [vc, ic];
+    };
+    const [hv, hi] = countParts(hotpotTpls, hotpots.length);
+    const [kv, ki] = countParts(kioskTpls, kiosks.length);
+    const [sv, si] = countParts(shelterTpls, shelters.length);
+
+    const positions = new Float32Array((hv + kv + sv) * 3);
+    const indices = new Uint32Array(hi + ki + si);
+    let vCursor = 0;
+    let iCursor = 0;
+
+    const bakeList = (tpls: THREE.BufferGeometry[], list: StreetPropPlacement[]): void => {
+      for (let idx = 0; idx < list.length; idx += 1) {
+        const p = list[idx];
+        const c = Math.cos(p.yaw);
+        const s = Math.sin(p.yaw);
+        const sc = p.scale;
+        for (let k = 0; k < tpls.length; k += 1) {
+          const tpl = tpls[k];
+          const srcPos = tpl.getAttribute('position');
+          const baseV = vCursor;
+          for (let v = 0; v < srcPos.count; v += 1) {
+            const lx = srcPos.getX(v) * sc;
+            const ly = srcPos.getY(v) * sc;
+            const lz = srcPos.getZ(v) * sc;
+            positions[vCursor * 3] = p.x + lx * c + lz * s;
+            positions[vCursor * 3 + 1] = p.y + ly;
+            positions[vCursor * 3 + 2] = p.z - lx * s + lz * c;
+            vCursor += 1;
+          }
+          if (tpl.index) {
+            for (let ii = 0; ii < tpl.index.count; ii += 1) {
+              indices[iCursor] = baseV + tpl.index.getX(ii);
+              iCursor += 1;
+            }
+          } else {
+            for (let ii = 0; ii < srcPos.count; ii += 1) {
+              indices[iCursor] = baseV + ii;
+              iCursor += 1;
+            }
+          }
+        }
+      }
+    };
+
+    bakeList(hotpotTpls, hotpots);
+    bakeList(kioskTpls, kiosks);
+    bakeList(shelterTpls, shelters);
+    for (const g of [...hotpotTpls, ...kioskTpls, ...shelterTpls]) {
+      g.dispose();
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeVertexNormals();
+    geo.computeBoundingSphere();
+
+    const mat = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: false,
+      shadowSide: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = 'Street_Life_ShadowProxy';
+    mesh.castShadow = true;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = false;
+    this.root.add(mesh);
+    this.disposables.push(geo, mat);
   }
 }

@@ -22,17 +22,15 @@ export class PedestrianCrowdRenderer {
   private armRightMesh: THREE.InstancedMesh | null = null;
   private legLeftMesh: THREE.InstancedMesh | null = null;
   private legRightMesh: THREE.InstancedMesh | null = null;
-  private nearShadowTorsoMesh: THREE.InstancedMesh | null = null;
-  private nearShadowHeadMesh: THREE.InstancedMesh | null = null;
-  private nearShadowArmLeftMesh: THREE.InstancedMesh | null = null;
-  private nearShadowArmRightMesh: THREE.InstancedMesh | null = null;
-  private nearShadowLegLeftMesh: THREE.InstancedMesh | null = null;
-  private nearShadowLegRightMesh: THREE.InstancedMesh | null = null;
   private umbrellaMesh: THREE.InstancedMesh | null = null;
   private shadowMesh: THREE.InstancedMesh | null = null;
+  private farShadowMesh: THREE.Mesh | null = null;
+  private farShadowPosAttr: THREE.BufferAttribute | null = null;
   private readonly disposables: Array<{ dispose: () => void }> = [];
 
-  private static readonly NEAR_SHADOW_CAPACITY = 24;
+  private static readonly MAX_FAR_SHADOW_SLOTS = 72;
+  private static readonly VERTS_PER_SHADOW_SLOT = 24;
+  private static readonly FAR_SHADOW_RADIUS_SQ = 116 * 116;
 
   private readonly tempPartPos = new THREE.Vector3();
   private readonly tempScale = new THREE.Vector3();
@@ -89,38 +87,6 @@ export class PedestrianCrowdRenderer {
     this.shadowMesh = new THREE.InstancedMesh(shadowGeo, shadowMat, totalCount);
     this.shadowMesh.renderOrder = 2;
 
-    // 仅供近景骨骼 NPC 使用的六分体“仅阴影代理”合批网格（主通道零颜色零深度写入，阴影通道输出完整人体方向影）
-    const nearShadowMat = new THREE.MeshBasicMaterial({
-      colorWrite: false,
-      depthWrite: false,
-      shadowSide: THREE.DoubleSide,
-    });
-    const nearCap = PedestrianCrowdRenderer.NEAR_SHADOW_CAPACITY;
-    this.nearShadowTorsoMesh = new THREE.InstancedMesh(geos.torso, nearShadowMat, nearCap);
-    this.nearShadowHeadMesh = new THREE.InstancedMesh(geos.head, nearShadowMat, nearCap);
-    this.nearShadowArmLeftMesh = new THREE.InstancedMesh(geos.armLeft, nearShadowMat, nearCap);
-    this.nearShadowArmRightMesh = new THREE.InstancedMesh(geos.armRight, nearShadowMat, nearCap);
-    this.nearShadowLegLeftMesh = new THREE.InstancedMesh(geos.legLeft, nearShadowMat, nearCap);
-    this.nearShadowLegRightMesh = new THREE.InstancedMesh(geos.legRight, nearShadowMat, nearCap);
-
-    const nearShadowAll = [
-      this.nearShadowTorsoMesh,
-      this.nearShadowHeadMesh,
-      this.nearShadowArmLeftMesh,
-      this.nearShadowArmRightMesh,
-      this.nearShadowLegLeftMesh,
-      this.nearShadowLegRightMesh,
-    ];
-    for (const mesh of nearShadowAll) {
-      mesh.frustumCulled = false;
-      mesh.castShadow = true;
-      mesh.receiveShadow = false;
-      for (let k = 0; k < nearCap; k += 1) {
-        mesh.setMatrixAt(k, this.zeroMatrix);
-      }
-      mesh.instanceMatrix.needsUpdate = true;
-    }
-
     const all = [
       this.torsoMesh,
       this.headMesh,
@@ -136,15 +102,50 @@ export class PedestrianCrowdRenderer {
       mesh.castShadow = false;
       mesh.receiveShadow = false;
     }
-    // 开启远中景合批行人完整六分体阴影投射（含双臂），使阴影视锥内所有日光行人均有饱满清晰的人体方向影
-    this.torsoMesh.castShadow = true;
-    this.headMesh.castShadow = true;
-    this.armLeftMesh.castShadow = true;
-    this.armRightMesh.castShadow = true;
-    this.legLeftMesh.castShadow = true;
-    this.legRightMesh.castShadow = true;
 
-    scene.add(...all, ...nearShadowAll);
+    // WebGPU 下 InstancedMesh 不写入方向光阴影贴图，使用单次 Draw Call 动态普通 THREE.Mesh 为 116m 日影视锥内全部中远景行人投射步态同步方向影
+    const maxSlots = PedestrianCrowdRenderer.MAX_FAR_SHADOW_SLOTS;
+    const vertsPerSlot = PedestrianCrowdRenderer.VERTS_PER_SHADOW_SLOT;
+    const shadowPositions = new Float32Array(maxSlots * vertsPerSlot * 3);
+    const boxIdx: ReadonlyArray<number> = [
+      0, 1, 2, 0, 2, 3,
+      4, 6, 5, 4, 7, 6,
+      0, 4, 5, 0, 5, 1,
+      2, 6, 7, 2, 7, 3,
+      0, 3, 7, 0, 7, 4,
+      1, 5, 6, 1, 6, 2,
+    ];
+    const shadowIndices = new Uint16Array(maxSlots * 3 * boxIdx.length);
+    let idxPtr = 0;
+    for (let slot = 0; slot < maxSlots; slot += 1) {
+      const slotBase = slot * vertsPerSlot;
+      for (let b = 0; b < 3; b += 1) {
+        const bBase = slotBase + b * 8;
+        for (let k = 0; k < boxIdx.length; k += 1) {
+          shadowIndices[idxPtr] = bBase + boxIdx[k];
+          idxPtr += 1;
+        }
+      }
+    }
+    const farShadowGeo = new THREE.BufferGeometry();
+    const farShadowPosAttr = new THREE.BufferAttribute(shadowPositions, 3);
+    farShadowPosAttr.setUsage(THREE.DynamicDrawUsage);
+    farShadowGeo.setAttribute('position', farShadowPosAttr);
+    farShadowGeo.setIndex(new THREE.BufferAttribute(shadowIndices, 1));
+    const farShadowMat = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: false,
+      shadowSide: THREE.DoubleSide,
+    });
+    const farShadowMesh = new THREE.Mesh(farShadowGeo, farShadowMat);
+    farShadowMesh.name = 'Pedestrian_FarShadowProxy';
+    farShadowMesh.castShadow = true;
+    farShadowMesh.receiveShadow = false;
+    farShadowMesh.frustumCulled = false;
+    this.farShadowMesh = farShadowMesh;
+    this.farShadowPosAttr = farShadowPosAttr;
+
+    scene.add(...all, farShadowMesh);
     this.disposables.push(
       geos.torso,
       geos.head,
@@ -159,7 +160,8 @@ export class PedestrianCrowdRenderer {
       pantsMat,
       umbrellaMat,
       shadowMat,
-      nearShadowMat,
+      farShadowGeo,
+      farShadowMat,
     );
   }
 
@@ -201,11 +203,12 @@ export class PedestrianCrowdRenderer {
     }
   }
 
-  /** 刷新全体远景人体分体矩阵、雨天伞面展开姿态与全员贴地接触阴影 */
+  /** 刷新全体远景人体分体矩阵、雨天伞面展开姿态、全员贴地接触阴影与视锥内中远景步态方向影 */
   public updateMatrices(
     agents: PedestrianAgent[],
     nearSelectedSet: ReadonlySet<number>,
     umbrellaOpenFactor: number,
+    focusPos: THREE.Vector3,
   ): void {
     if (
       !this.torsoMesh ||
@@ -222,7 +225,10 @@ export class PedestrianCrowdRenderer {
     if (this.umbrellaMesh) {
       this.umbrellaMesh.visible = showUmbrellas;
     }
-    let nearShadowCursor = 0;
+    const farShadowArr = this.farShadowPosAttr
+      ? (this.farShadowPosAttr.array as Float32Array)
+      : null;
+    let farShadowSlot = 0;
 
     for (let i = 0; i < agents.length; i += 1) {
       const ag = agents[i];
@@ -285,31 +291,6 @@ export class PedestrianCrowdRenderer {
         this.armRightMesh.setMatrixAt(i, this.zeroMatrix);
         this.legLeftMesh.setMatrixAt(i, this.zeroMatrix);
         this.legRightMesh.setMatrixAt(i, this.zeroMatrix);
-
-        if (
-          nearShadowCursor < PedestrianCrowdRenderer.NEAR_SHADOW_CAPACITY &&
-          this.nearShadowTorsoMesh &&
-          this.nearShadowHeadMesh &&
-          this.nearShadowArmLeftMesh &&
-          this.nearShadowArmRightMesh &&
-          this.nearShadowLegLeftMesh &&
-          this.nearShadowLegRightMesh
-        ) {
-          const sIdx = nearShadowCursor;
-          nearShadowCursor += 1;
-          this.tempScale.set(h * shoulderW, h, h * (isFemale ? 0.95 : 1.0));
-          this.dummyMatrix.compose(this.tempPartPos, this.baseQuat, this.tempScale);
-          this.nearShadowTorsoMesh.setMatrixAt(sIdx, this.dummyMatrix);
-
-          this.tempScale.set(h * (isFemale ? 0.96 : 1.0), h, h * (isFemale ? 0.96 : 1.0));
-          this.dummyMatrix.compose(this.tempPartPos, this.baseQuat, this.tempScale);
-          this.nearShadowHeadMesh.setMatrixAt(sIdx, this.dummyMatrix);
-
-          this.composeLimb(ag, armX, armY, armZ, -swing * 0.72, h, limbThick, this.nearShadowArmLeftMesh, sIdx);
-          this.composeLimb(ag, -armX, armY, armZ, swing * 0.72, h, limbThick, this.nearShadowArmRightMesh, sIdx);
-          this.composeLimb(ag, hipX, hipY, hipZ, swing, h, limbThick, this.nearShadowLegLeftMesh, sIdx);
-          this.composeLimb(ag, -hipX, hipY, hipZ, -swing, h, limbThick, this.nearShadowLegRightMesh, sIdx);
-        }
         continue;
       }
 
@@ -325,30 +306,39 @@ export class PedestrianCrowdRenderer {
       this.composeLimb(ag, -armX, armY, armZ, swing * 0.72, h, limbThick, this.armRightMesh, i);
       this.composeLimb(ag, hipX, hipY, hipZ, swing, h, limbThick, this.legLeftMesh, i);
       this.composeLimb(ag, -hipX, hipY, hipZ, -swing, h, limbThick, this.legRightMesh, i);
+
+      if (farShadowArr && farShadowSlot < PedestrianCrowdRenderer.MAX_FAR_SHADOW_SLOTS) {
+        const fdx = ag.position.x - focusPos.x;
+        const fdz = ag.position.z - focusPos.z;
+        if (fdx * fdx + fdz * fdz <= PedestrianCrowdRenderer.FAR_SHADOW_RADIUS_SQ) {
+          this.writeFarShadowSlot(
+            farShadowArr,
+            farShadowSlot,
+            ag.position.x,
+            ag.position.y + bobY,
+            ag.position.z,
+            Math.cos(ag.yaw),
+            Math.sin(ag.yaw),
+            h,
+            shoulderW,
+            Math.sin(ag.gaitPhase) * 0.16 * moveRatio * h,
+          );
+          farShadowSlot += 1;
+        }
+      }
     }
 
-    if (
-      this.nearShadowTorsoMesh &&
-      this.nearShadowHeadMesh &&
-      this.nearShadowArmLeftMesh &&
-      this.nearShadowArmRightMesh &&
-      this.nearShadowLegLeftMesh &&
-      this.nearShadowLegRightMesh
-    ) {
-      for (let k = nearShadowCursor; k < PedestrianCrowdRenderer.NEAR_SHADOW_CAPACITY; k += 1) {
-        this.nearShadowTorsoMesh.setMatrixAt(k, this.zeroMatrix);
-        this.nearShadowHeadMesh.setMatrixAt(k, this.zeroMatrix);
-        this.nearShadowArmLeftMesh.setMatrixAt(k, this.zeroMatrix);
-        this.nearShadowArmRightMesh.setMatrixAt(k, this.zeroMatrix);
-        this.nearShadowLegLeftMesh.setMatrixAt(k, this.zeroMatrix);
-        this.nearShadowLegRightMesh.setMatrixAt(k, this.zeroMatrix);
+    if (farShadowArr && this.farShadowPosAttr) {
+      const strideFloats = PedestrianCrowdRenderer.VERTS_PER_SHADOW_SLOT * 3;
+      for (let s = farShadowSlot; s < PedestrianCrowdRenderer.MAX_FAR_SHADOW_SLOTS; s += 1) {
+        const base = s * strideFloats;
+        for (let k = 0; k < PedestrianCrowdRenderer.VERTS_PER_SHADOW_SLOT; k += 1) {
+          farShadowArr[base + k * 3] = 0;
+          farShadowArr[base + k * 3 + 1] = -9999;
+          farShadowArr[base + k * 3 + 2] = 0;
+        }
       }
-      this.nearShadowTorsoMesh.instanceMatrix.needsUpdate = true;
-      this.nearShadowHeadMesh.instanceMatrix.needsUpdate = true;
-      this.nearShadowArmLeftMesh.instanceMatrix.needsUpdate = true;
-      this.nearShadowArmRightMesh.instanceMatrix.needsUpdate = true;
-      this.nearShadowLegLeftMesh.instanceMatrix.needsUpdate = true;
-      this.nearShadowLegRightMesh.instanceMatrix.needsUpdate = true;
+      this.farShadowPosAttr.needsUpdate = true;
     }
 
     this.torsoMesh.instanceMatrix.needsUpdate = true;
@@ -366,10 +356,86 @@ export class PedestrianCrowdRenderer {
   }
 
   public dispose(): void {
+    this.farShadowMesh?.removeFromParent();
+    this.farShadowMesh = null;
+    this.farShadowPosAttr = null;
     for (const item of this.disposables) {
       item.dispose();
     }
     this.disposables.length = 0;
+  }
+
+  /** 将单个中远景行人的上身与双腿 3 盒体步态轮廓写入共享动态仅阴影缓冲区 */
+  private writeFarShadowSlot(
+    out: Float32Array,
+    slot: number,
+    px: number,
+    py: number,
+    pz: number,
+    cosY: number,
+    sinY: number,
+    h: number,
+    shoulderW: number,
+    legStrideZ: number,
+  ): void {
+    let cursor = slot * PedestrianCrowdRenderer.VERTS_PER_SHADOW_SLOT * 3;
+    const writeBox = (
+      x0: number,
+      x1: number,
+      y0: number,
+      y1: number,
+      z0Bot: number,
+      z1Bot: number,
+      z0Top: number,
+      z1Top: number,
+    ): void => {
+      const pts: ReadonlyArray<[number, number, number]> = [
+        [x0, y0, z0Bot],
+        [x1, y0, z0Bot],
+        [x1, y0, z1Bot],
+        [x0, y0, z1Bot],
+        [x0, y1, z0Top],
+        [x1, y1, z0Top],
+        [x1, y1, z1Top],
+        [x0, y1, z1Top],
+      ];
+      for (let i = 0; i < 8; i += 1) {
+        const lx = pts[i][0];
+        const ly = pts[i][1];
+        const lz = pts[i][2];
+        out[cursor] = px + lx * cosY + lz * sinY;
+        out[cursor + 1] = py + ly;
+        out[cursor + 2] = pz - lx * sinY + lz * cosY;
+        cursor += 3;
+      }
+    };
+
+    const halfW = 0.19 * h * shoulderW;
+    const halfD = 0.11 * h;
+    // 躯干与头部一体立柱
+    writeBox(-halfW, halfW, 0.82 * h, 1.68 * h, -halfD, halfD, -halfD * 0.85, halfD * 0.85);
+    // 左腿（随步态相位前后摆动）
+    writeBox(
+      -0.14 * h,
+      -0.02 * h,
+      0.02 * h,
+      0.86 * h,
+      -0.07 * h + legStrideZ,
+      0.07 * h + legStrideZ,
+      -0.07 * h,
+      0.07 * h,
+    );
+    // 右腿（与左腿反相摆动）
+    writeBox(
+      0.02 * h,
+      0.14 * h,
+      0.02 * h,
+      0.86 * h,
+      -0.07 * h - legStrideZ,
+      0.07 * h - legStrideZ,
+      -0.07 * h,
+      0.07 * h,
+    );
   }
 
   private composeLimb(

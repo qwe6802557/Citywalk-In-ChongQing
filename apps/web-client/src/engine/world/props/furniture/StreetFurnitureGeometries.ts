@@ -169,6 +169,9 @@ export function buildContinuousRailBeamGeometry(
     p1: [number, number, number],
     p2: [number, number, number],
     p3: [number, number, number],
+    prefNx: number,
+    prefNy: number,
+    prefNz: number,
   ): void => {
     const ux = p1[0] - p0[0];
     const uy = p1[1] - p0[1];
@@ -184,6 +187,13 @@ export function buildContinuousRailBeamGeometry(
     ny /= nl;
     nz /= nl;
 
+    const flip = nx * prefNx + ny * prefNy + nz * prefNz < 0;
+    if (flip) {
+      nx = -nx;
+      ny = -ny;
+      nz = -nz;
+    }
+
     const base = positions.length / 3;
     positions.push(
       p0[0], p0[1], p0[2],
@@ -192,7 +202,11 @@ export function buildContinuousRailBeamGeometry(
       p3[0], p3[1], p3[2],
     );
     normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz, nx, ny, nz);
-    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    if (flip) {
+      indices.push(base, base + 2, base + 1, base, base + 3, base + 2);
+    } else {
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
   };
 
   for (const chain of chains) {
@@ -262,10 +276,12 @@ export function buildContinuousRailBeamGeometry(
         const blBot: [number, number, number] = [b[0] - nbx * hw, b[1] + bar.yCenter - hh, b[2] - nbz * hw];
         const brBot: [number, number, number] = [b[0] + nbx * hw, b[1] + bar.yCenter - hh, b[2] + nbz * hw];
 
-        pushQuad(alTop, blTop, brTop, arTop);
-        pushQuad(arTop, brTop, brBot, arBot);
-        pushQuad(alBot, blBot, blTop, alTop);
-        pushQuad(arBot, brBot, blBot, alBot);
+        const sideNx = (nax + nbx) * 0.5;
+        const sideNz = (naz + nbz) * 0.5;
+        pushQuad(alTop, blTop, brTop, arTop, 0, 1, 0);
+        pushQuad(arTop, brTop, brBot, arBot, sideNx, 0, sideNz);
+        pushQuad(alBot, blBot, blTop, alTop, -sideNx, 0, -sideNz);
+        pushQuad(arBot, brBot, blBot, alBot, 0, -1, 0);
       }
     }
   }

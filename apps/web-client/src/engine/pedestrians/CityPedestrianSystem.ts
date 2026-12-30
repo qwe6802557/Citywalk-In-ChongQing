@@ -4,8 +4,11 @@ import type { RadarPackData } from '@/engine/minimap/RadarTypes';
 import { NearSkeletalNpcPool } from '@/engine/pedestrians/NearSkeletalNpcPool';
 import {
   enforceHardNonPenetration,
+  PED_COMPANION_CLEARANCE,
+  PED_HARD_CLEARANCE,
   PED_MAX_DETOUR_LAT_SPEED,
   PED_MAX_RETURN_LAT_SPEED,
+  probeLateralCorridor,
   solvePedestrianDetour,
 } from '@/engine/pedestrians/PedestrianAvoidanceSolver';
 import { PedestrianCrowdRenderer } from '@/engine/pedestrians/PedestrianCrowdRenderer';
@@ -25,7 +28,6 @@ import type {
   PedestrianUpdateParams,
   StreetPoiAnchor,
 } from '@/engine/pedestrians/PedestrianTypes';
-import type { TrafficSignalQuery } from '@/engine/traffic/signals/TrafficSignalSystem';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 
 /**
@@ -41,9 +43,10 @@ export class CityPedestrianSystem {
   private readonly agents: PedestrianAgent[] = [];
   private obstacleGuard: PedestrianObstacleGuard | null = null;
   private visualGroundSampler: VisualGroundSampler | null = null;
-  private signalQuery: TrafficSignalQuery | null = null;
   private poiAnchors: StreetPoiAnchor[] = [];
   private umbrellaOpenFactor = 0;
+  private clumpDispersalTick = 0;
+  private readonly sepCellMap = new Map<string, number[]>();
 
   private readonly nearCandidates: Array<{ id: number; distSq: number; score: number }> = [];
   private readonly nearSelectedSet = new Set<number>();
@@ -56,10 +59,10 @@ export class CityPedestrianSystem {
   private readonly prevPlayerPos = new THREE.Vector3();
   private playerPosInitialized = false;
 
-  private static readonly TOTAL_PEDESTRIANS = 240;
+  private static readonly TOTAL_PEDESTRIANS = 210;
   private static readonly NEAR_ENTER_RADIUS = 50;
   private static readonly NEAR_EXIT_RADIUS = 58;
-  private static readonly RECYCLE_MAX_RADIUS = 168;
+  private static readonly RECYCLE_MAX_RADIUS = 235;
 
   public async initialize(
     scene: THREE.Scene,
@@ -67,12 +70,10 @@ export class CityPedestrianSystem {
     viewpoints: LandmarkViewpoint[],
     sampleTerrainY: (worldX: number, worldZ: number) => number,
     assetLoader: AssetLoader,
-    signalQuery: TrafficSignalQuery | null,
     obstacles?: PedestrianStaticObstacles,
     visualGroundSampler?: VisualGroundSampler,
     streetPoiAnchors: readonly StreetPoiAnchor[] = [],
   ): Promise<void> {
-    this.signalQuery = signalQuery;
     this.visualGroundSampler = visualGroundSampler ?? null;
     this.poiAnchors = [
       // 核心地标观景朝向锚点（供游客驻足拍照/观赏时精准转身面向地标）
@@ -122,7 +123,12 @@ export class CityPedestrianSystem {
       }
     }
     this.crowdRenderer.applyAgentColors(this.agents);
-    this.crowdRenderer.updateMatrices(this.agents, this.nearSelectedSet, this.umbrellaOpenFactor);
+    this.crowdRenderer.updateMatrices(
+      this.agents,
+      this.nearSelectedSet,
+      this.umbrellaOpenFactor,
+      this.prevPlayerPos,
+    );
   }
 
   public update(params: PedestrianUpdateParams): void {
@@ -196,7 +202,6 @@ export class CityPedestrianSystem {
       this.scheduler.samplePose(prevPath, ag.s, this.tempPos, this.tempFwd);
 
       let desiredSpeed = ag.baseWalkSpeedMs * ag.speedDriftFactor;
-      let waitingForSignal = false;
       if (ag.yieldTurnCooldownSec > 0) {
         ag.yieldTurnCooldownSec = Math.max(0, ag.yieldTurnCooldownSec - safeDt);
       }
@@ -285,23 +290,8 @@ export class CityPedestrianSystem {
         }
       }
 
-      if (
-        desiredSpeed > 0 &&
-        this.signalQuery?.shouldPedestrianWait(
-          ag.position.x,
-          ag.position.y,
-          ag.position.z,
-          ag.forward.x,
-          ag.forward.z,
-        )
-      ) {
-        desiredSpeed = 0;
-        waitingForSignal = true;
-        ag.idleStyle = 'wait';
-      }
-
-      // 窄道对向僵持超时（> 2.2s）时仅对 NPC 之间临时收束侧身错身净距，严保主角安全净空不缩水
-      const npcClearanceScale = ag.stuckTimerSec > 2.2 ? 0.62 : 1.0;
+      // 保持全天候完整成人双肩安全净距，绝不因等待而收缩防穿模半径
+      const npcClearanceScale = 1.0;
 
       const avoid = solvePedestrianDetour({
         agent: ag,
@@ -404,6 +394,26 @@ export class CityPedestrianSystem {
       const activePath = this.scheduler.getPath(ag.pathId);
       this.scheduler.samplePose(activePath, ag.s, this.tempPos, this.tempFwd);
 
+      let activeMaxPosLat = avoid.maxPosLat;
+      let activeMaxNegLat = avoid.maxNegLat;
+      if (pathSwitched) {
+        const rightX = -this.tempFwd.z;
+        const rightZ = this.tempFwd.x;
+        const activeCorridor = probeLateralCorridor(
+          this.tempPos.x,
+          this.tempPos.y,
+          this.tempPos.z,
+          rightX,
+          rightZ,
+          activePath.isElevatedWalkway,
+          this.obstacleGuard,
+          activePath.isStairs ? 0.45 : 1.35,
+        );
+        activeMaxPosLat = activeCorridor.maxPosLat;
+        activeMaxNegLat = activeCorridor.maxNegLat;
+        ag.lateralOffset = THREE.MathUtils.clamp(ag.lateralOffset, activeMaxNegLat, activeMaxPosLat);
+      }
+
       const projected = enforceHardNonPenetration({
         agent: ag,
         agents: this.agents,
@@ -412,8 +422,8 @@ export class CityPedestrianSystem {
         basePos: this.tempPos,
         fwdX: this.tempFwd.x,
         fwdZ: this.tempFwd.z,
-        maxPosLat: avoid.maxPosLat,
-        maxNegLat: avoid.maxNegLat,
+        maxPosLat: activeMaxPosLat,
+        maxNegLat: activeMaxNegLat,
         playerPos,
         dt: safeDt,
         isElevatedWalkway: activePath.isElevatedWalkway,
@@ -436,12 +446,11 @@ export class CityPedestrianSystem {
         ag.idleStyle = 'wait';
       }
 
-      // 窄道 NPC 互相卡死自动解套：排除红灯/主角主动挡路后，超时 > 1.3s 由让行方顺滑调头退出瓶颈
+      // 窄道 NPC 互相卡死自动解套：排除主角主动挡路后，超时 > 1.3s 仅在反向落点完全空旷时顺滑调头退出瓶颈
       const npcJammed =
         (avoid.mustWait || projected.blockedForward) &&
         !avoid.blockedByPlayer &&
         !projected.blockedByPlayer &&
-        !waitingForSignal &&
         ag.pauseTimerSec <= 0;
       if (npcJammed) {
         ag.stuckTimerSec += safeDt;
@@ -458,14 +467,27 @@ export class CityPedestrianSystem {
               0.3,
               Math.max(0.4, revPath.totalLength - 0.3),
             );
-            this.scheduler.setAgentPath(ag, revCand, mirroredS);
-            ag.lateralOffset = -ag.lateralOffset;
-            ag.detourSide = 0;
-            ag.detourHoldSec = 0;
-            ag.yieldTurnCooldownSec = 4.5;
-            ag.stuckTimerSec = 0.4;
-            this.scheduler.samplePose(revPath, ag.s, this.tempPos, this.tempFwd);
-            pathSwitched = true;
+            this.scheduler.samplePose(revPath, mirroredS, this.tempPos, this.tempFwd);
+            const revClear =
+              this.scheduler.countLocalNeighbors(
+                this.agents,
+                ag.id,
+                this.tempPos.x,
+                this.tempPos.y,
+                this.tempPos.z,
+                1.65,
+              ) === 0;
+            if (revClear) {
+              this.scheduler.setAgentPath(ag, revCand, mirroredS);
+              ag.lateralOffset = -ag.lateralOffset;
+              ag.detourSide = 0;
+              ag.detourHoldSec = 0;
+              ag.yieldTurnCooldownSec = 4.5;
+              ag.stuckTimerSec = 0.4;
+              pathSwitched = true;
+            } else {
+              this.scheduler.samplePose(activePath, ag.s, this.tempPos, this.tempFwd);
+            }
           }
         }
       } else if (ag.speedMs > 0.48) {
@@ -485,25 +507,45 @@ export class CityPedestrianSystem {
       let finalZ = this.tempPos.z + curRightZ * ag.lateralOffset;
       let finalY = this.tempPos.y;
 
-      // 运行时二次禁入沥青路面校验，杜绝结伴横向错位、惊避或绕让把行人推入机动车道
+      // 运行时二次禁入沥青路面校验：仅回退越界分量，避免整段弹回中线撞入同走廊其他行人
       if (
         !activePath.isElevatedWalkway &&
         Math.abs(ag.lateralOffset) > 1e-3 &&
-        this.obstacleGuard?.isInsideAnyRoadAsphalt(finalX, finalY, finalZ)
+        (this.obstacleGuard?.isInsideAnyRoadAsphalt(finalX, finalY, finalZ) ||
+          this.obstacleGuard?.isInsideStepDeck(finalX, finalY, finalZ))
       ) {
-        ag.lateralOffset = 0;
-        finalX = this.tempPos.x;
-        finalZ = this.tempPos.z;
+        let safeLat = 0;
+        for (let step = 3; step >= 1; step -= 1) {
+          const candLat = ag.lateralOffset * (step / 4);
+          const cx = this.tempPos.x + curRightX * candLat;
+          const cz = this.tempPos.z + curRightZ * candLat;
+          if (
+            !this.obstacleGuard?.isInsideAnyRoadAsphalt(cx, finalY, cz) &&
+            !this.obstacleGuard?.isInsideStepDeck(cx, finalY, cz)
+          ) {
+            safeLat = candLat;
+            break;
+          }
+        }
+        ag.lateralOffset = safeLat;
+        finalX = this.tempPos.x + curRightX * safeLat;
+        finalZ = this.tempPos.z + curRightZ * safeLat;
       }
 
-      // 近中景路边行人及横向绕弧时实时贴合视觉路面/石阶/地形并采集三维坡度法线，彻底消除鞋底入地与坡道影子浮空
+      // 近中景路边与梯坎行人实时贴合视觉路面/石阶/地形并采集三维坡度法线，若横向偏移触及真实视觉沥青则立即回拉中轴
       const camDx = finalX - focusPos.x;
       const camDz = finalZ - focusPos.z;
       const needPreciseGround =
         camDx * camDx + camDz * camDz <= 115 * 115 || Math.abs(ag.lateralOffset) > 0.08;
-      if (!activePath.isElevatedWalkway && this.visualGroundSampler && needPreciseGround) {
-        const hit = this.visualGroundSampler(finalX, finalZ, this.tempPos.y);
-        if (hit && !hit.isRoadAsphalt && hit.normalY >= 0.7 && Math.abs(hit.y - this.tempPos.y) <= 1.45) {
+      if ((!activePath.isElevatedWalkway || activePath.isStairs) && this.visualGroundSampler && needPreciseGround) {
+        let hit = this.visualGroundSampler(finalX, finalZ, this.tempPos.y);
+        if (hit && hit.isRoadAsphalt && Math.abs(hit.y - this.tempPos.y) <= 2.4 && Math.abs(ag.lateralOffset) > 1e-3) {
+          ag.lateralOffset = 0;
+          finalX = this.tempPos.x;
+          finalZ = this.tempPos.z;
+          hit = this.visualGroundSampler(finalX, finalZ, this.tempPos.y);
+        }
+        if (hit && !hit.isRoadAsphalt && hit.normalY >= 0.7 && Math.abs(hit.y - this.tempPos.y) <= 1.65) {
           finalY = hit.y;
           ag.groundNormal
             .set(hit.normalX ?? 0, hit.normalY, hit.normalZ ?? 0)
@@ -536,7 +578,14 @@ export class CityPedestrianSystem {
       const yawRate = ag.speedMs > 0.42 && !projected.blockedForward ? 8.5 : 5.5;
       const yawDiff = Math.atan2(Math.sin(targetYaw - ag.yaw), Math.cos(targetYaw - ag.yaw));
       ag.yaw += yawDiff * (1 - Math.exp(-yawRate * safeDt));
+    }
 
+    // 帧末全员双轮空间栅格硬分离 + 局部过密疏散，消除顺序迭代残余重影与多路径汇聚扎堆
+    this.resolveGlobalPairwiseSeparation(focusPos);
+    this.disperseOvercrowdedClusters(focusPos);
+
+    for (let i = 0; i < this.agents.length; i += 1) {
+      const ag = this.agents[i];
       const updatedDistSq = ag.position.distanceToSquared(focusPos);
       const alreadyNear = this.skeletalPool.isAgentBound(ag.id);
       if (updatedDistSq <= (alreadyNear ? exitR2 : enterR2)) {
@@ -555,7 +604,185 @@ export class CityPedestrianSystem {
     }
 
     this.syncNearSkeletalSelection(safeDt);
-    this.crowdRenderer.updateMatrices(this.agents, this.nearSelectedSet, this.umbrellaOpenFactor);
+    this.crowdRenderer.updateMatrices(
+      this.agents,
+      this.nearSelectedSet,
+      this.umbrellaOpenFactor,
+      focusPos,
+    );
+  }
+
+  /** 按 3m 空间栅格执行双轮 O(N) 全体行人硬分离，沿各自合法路径切向/安全横向精准推开任意残余重叠 */
+  private resolveGlobalPairwiseSeparation(focusPos: THREE.Vector3): void {
+    const cellSize = 3.0;
+    const syncAgentWorldPos = (ag: PedestrianAgent): void => {
+      const p = this.scheduler.getPath(ag.pathId);
+      this.scheduler.samplePose(p, ag.s, this.tempPos, this.tempFwd);
+      const rx = -this.tempFwd.z;
+      const rz = this.tempFwd.x;
+      let fx = this.tempPos.x + rx * ag.lateralOffset;
+      let fz = this.tempPos.z + rz * ag.lateralOffset;
+      let fy = this.tempPos.y;
+      if (
+        !p.isElevatedWalkway &&
+        Math.abs(ag.lateralOffset) > 1e-3 &&
+        (this.obstacleGuard?.isStaticBlocked(fx, fy, fz) ||
+          this.obstacleGuard?.isInsideAnyRoadAsphalt(fx, fy, fz) ||
+          this.obstacleGuard?.isInsideStepDeck(fx, fy, fz))
+      ) {
+        ag.lateralOffset = 0;
+        fx = this.tempPos.x;
+        fz = this.tempPos.z;
+      }
+      if (p.isElevatedWalkway && Math.abs(ag.lateralOffset) > 1e-3 && this.obstacleGuard?.isStaticBlocked(fx, fy, fz)) {
+        ag.lateralOffset = 0;
+        fx = this.tempPos.x;
+        fz = this.tempPos.z;
+      }
+      const dx = fx - focusPos.x;
+      const dz = fz - focusPos.z;
+      if ((!p.isElevatedWalkway || p.isStairs) && this.visualGroundSampler && dx * dx + dz * dz <= 115 * 115) {
+        let hit = this.visualGroundSampler(fx, fz, fy);
+        if (hit && hit.isRoadAsphalt && Math.abs(hit.y - fy) <= 2.4 && Math.abs(ag.lateralOffset) > 1e-3) {
+          ag.lateralOffset = 0;
+          fx = this.tempPos.x;
+          fz = this.tempPos.z;
+          hit = this.visualGroundSampler(fx, fz, fy);
+        }
+        if (hit && !hit.isRoadAsphalt && hit.normalY >= 0.7 && Math.abs(hit.y - fy) <= 1.65) {
+          fy = hit.y;
+        }
+      }
+      ag.position.set(fx, fy, fz);
+      ag.forward.copy(this.tempFwd);
+    };
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      this.sepCellMap.clear();
+      for (let i = 0; i < this.agents.length; i += 1) {
+        const pos = this.agents[i].position;
+        const key = `${Math.floor(pos.x / cellSize)}_${Math.floor(pos.z / cellSize)}`;
+        let bucket = this.sepCellMap.get(key);
+        if (!bucket) {
+          bucket = [];
+          this.sepCellMap.set(key, bucket);
+        }
+        bucket.push(i);
+      }
+
+      let anyMoved = false;
+      for (let i = 0; i < this.agents.length; i += 1) {
+        const a = this.agents[i];
+        const cx = Math.floor(a.position.x / cellSize);
+        const cz = Math.floor(a.position.z / cellSize);
+
+        for (let ox = -1; ox <= 1; ox += 1) {
+          for (let oz = -1; oz <= 1; oz += 1) {
+            const list = this.sepCellMap.get(`${cx + ox}_${cz + oz}`);
+            if (!list) continue;
+            for (let k = 0; k < list.length; k += 1) {
+              const j = list[k];
+              if (j <= i) continue;
+              const b = this.agents[j];
+              if (Math.abs(a.position.y - b.position.y) > 2.2) continue;
+
+              const dx = b.position.x - a.position.x;
+              const dz = b.position.z - a.position.z;
+              const isComp = a.companionId === b.id;
+              const minReq = isComp ? PED_COMPANION_CLEARANCE : PED_HARD_CLEARANCE;
+              const distSq = dx * dx + dz * dz;
+              if (distSq >= minReq * minReq) continue;
+
+              const dist = Math.sqrt(distSq);
+              const deficit = minReq - dist + 0.03;
+              const nx = dist > 1e-4 ? dx / dist : a.id < b.id ? a.forward.x : -a.forward.x;
+              const nz = dist > 1e-4 ? dz / dist : a.id < b.id ? a.forward.z : -a.forward.z;
+
+              // 优先沿各自合法路径切线 s 方向反向分离（保证 100% 留在人行道/石阶内，绝不推入车行道或墙体）
+              const pushEach = deficit * 0.55;
+              const pathA = this.scheduler.getPath(a.pathId);
+              const pathB = this.scheduler.getPath(b.pathId);
+              const projA = -(nx * a.forward.x + nz * a.forward.z);
+              const projB = nx * b.forward.x + nz * b.forward.z;
+
+              const dirA = Math.abs(projA) > 0.18 ? Math.sign(projA) : a.id < b.id ? -1 : 1;
+              const dirB = Math.abs(projB) > 0.18 ? Math.sign(projB) : b.id > a.id ? 1 : -1;
+
+              a.s = THREE.MathUtils.clamp(a.s + dirA * pushEach, 0.05, Math.max(0.08, pathA.totalLength - 0.05));
+              b.s = THREE.MathUtils.clamp(b.s + dirB * pushEach, 0.05, Math.max(0.08, pathB.totalLength - 0.05));
+              syncAgentWorldPos(a);
+              syncAgentWorldPos(b);
+
+              // 若因路径垂直或贴近端头导致切向分离后仍未脱出硬间距，再尝试安全横向让位或中远距疏散
+              const remDist = Math.hypot(b.position.x - a.position.x, b.position.z - a.position.z);
+              if (remDist < minReq) {
+                const latNeed = (minReq - remDist + 0.03) * 0.6;
+                const tryShiftLat = (ag: PedestrianAgent, pathObj: typeof pathA, sign: number): void => {
+                  const rx = -ag.forward.z;
+                  const rz = ag.forward.x;
+                  const maxL = pathObj.isStairs ? 0.45 : 1.25;
+                  const candLat = THREE.MathUtils.clamp(ag.lateralOffset + sign * latNeed, -maxL, maxL);
+                  this.scheduler.samplePose(pathObj, ag.s, this.tempPos, this.tempFwd);
+                  const tx = this.tempPos.x + rx * candLat;
+                  const tz = this.tempPos.z + rz * candLat;
+                  if (
+                    !this.obstacleGuard ||
+                    !this.obstacleGuard.isDetourBlocked(tx, this.tempPos.y, tz, pathObj.isElevatedWalkway)
+                  ) {
+                    ag.lateralOffset = candLat;
+                    syncAgentWorldPos(ag);
+                  }
+                };
+                tryShiftLat(a, pathA, a.id < b.id ? -1 : 1);
+                tryShiftLat(b, pathB, a.id < b.id ? 1 : -1);
+              }
+              anyMoved = true;
+            }
+          }
+        }
+      }
+      if (!anyMoved) break;
+    }
+  }
+
+  /** 周期性疏散局部 3.5m 内超过 3 人的汇聚扎堆节点，保证全城人流自然舒展而不堆积成团 */
+  private disperseOvercrowdedClusters(focusPos: THREE.Vector3): void {
+    this.clumpDispersalTick = (this.clumpDispersalTick + 1) % 2;
+    if (this.clumpDispersalTick !== 0) {
+      return;
+    }
+    const minVisibleRelocateR2 = 15 * 15;
+    for (let i = 0; i < this.agents.length; i += 1) {
+      const ag = this.agents[i];
+      const n35 = this.scheduler.countLocalNeighbors(
+        this.agents,
+        ag.id,
+        ag.position.x,
+        ag.position.y,
+        ag.position.z,
+        3.65,
+      );
+      const n60 = this.scheduler.countLocalNeighbors(
+        this.agents,
+        ag.id,
+        ag.position.x,
+        ag.position.y,
+        ag.position.z,
+        6.0,
+      );
+      if (n35 < 3 && n60 < 5) {
+        continue;
+      }
+      if (ag.position.distanceToSquared(focusPos) >= minVisibleRelocateR2) {
+        if (!this.scheduler.relocateNearFocus(ag, this.agents, focusPos)) {
+          this.scheduler.relocateAnywhereQuiet(ag, this.agents, focusPos);
+        }
+      } else {
+        // 玩家近景偶发多路汇流时令外围行人解除驻足并加速向前分流，避免静态滞留成团
+        ag.pauseTimerSec = 0;
+        ag.pauseTargetYaw = null;
+      }
+    }
   }
 
   public getPedestrianCount(): number {

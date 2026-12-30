@@ -161,7 +161,7 @@ class SpatialPlacementGuard {
       if (road.pts.length < 2) {
         continue;
       }
-      const halfW = road.tier === 3 ? 2.2 : roadHalfWidth(road);
+      const halfW = road.tier === 3 ? 2.5 : roadHalfWidth(road);
       for (let i = 0; i < road.pts.length - 1; i += 1) {
         const a = road.pts[i];
         const b = road.pts[i + 1];
@@ -393,19 +393,46 @@ class SpacingGrid {
   }
 }
 
+export interface FurnitureVisualGroundSample {
+  y: number;
+  normalY: number;
+  isRoadAsphalt?: boolean;
+}
+
 /**
  * 基于渝中半岛真实 OSM 三维路网、地形高程与建筑轮廓计算全城街景道具布设点位
- * 统一执行边界裁剪、双幅路网避让、上层天桥垂向净空与核心地标打卡视线净空保护
+ * 统一执行边界裁剪、双幅路网避让、视觉沥青禁种、上层天桥垂向净空与核心地标打卡视线净空保护
  */
 export function computeStreetFurnitureLayout(
   pack: RadarPackData,
   viewpoints: LandmarkViewpoint[],
   sampleTerrainY: (worldX: number, worldZ: number) => number,
   signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
+  sampleVisualGround: ((worldX: number, worldZ: number) => FurnitureVisualGroundSample | null) | null = null,
 ): StreetFurnitureLayout {
   const guard = new SpatialPlacementGuard(pack, viewpoints);
   const lampGrid = new SpacingGrid(20.0);
   const treeGrid = new SpacingGrid(15.0);
+
+  const isVisualAsphaltNear = (x: number, y: number, z: number, radius: number): boolean => {
+    if (!sampleVisualGround) {
+      return false;
+    }
+    const probes: ReadonlyArray<[number, number]> = [
+      [0, 0],
+      [radius, 0],
+      [-radius, 0],
+      [0, radius],
+      [0, -radius],
+    ];
+    for (let k = 0; k < probes.length; k += 1) {
+      const hit = sampleVisualGround(x + probes[k][0], z + probes[k][1]);
+      if (hit && hit.isRoadAsphalt && Math.abs(hit.y - y) < 3.0) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const lamps: StreetLampPlacement[] = [];
   const bridgeRails: GuardrailPlacement[] = [];
@@ -636,7 +663,7 @@ export function computeStreetFurnitureLayout(
             // 同步校验灯杆基座与伸出灯臂端头至黄桷树冠的完整净空，杜绝灯臂或灯杆擦碰近中景树冠边缘
             const nearPlacedTree = trees.some(
               (tr) =>
-                Math.abs(tr.y - ly) < 8.5 &&
+                Math.abs(tr.y - ly) < 10.5 &&
                 (Math.hypot(tr.x - lx, tr.z - lz) < 12.4 ||
                   Math.hypot(tr.x - headX, tr.z - headZ) < 11.4),
             );
@@ -648,6 +675,7 @@ export function computeStreetFurnitureLayout(
               onDualBridgeInnerMedian ||
               nearSignalPole ||
               nearPlacedTree ||
+              (!road.bridge && isVisualAsphaltNear(lx, ly, lz, 0.55)) ||
               (!road.bridge && guard.isInsideRoadway(lx, ly, lz, 0.35, 8.2)) ||
               guard.isInsideBuilding(lx, lz, 1.05) ||
               guard.isNearViewpoint(lx, lz, 10.5)
@@ -699,12 +727,12 @@ export function computeStreetFurnitureLayout(
 
           const nearLamp = lamps.some(
             (l) =>
-              Math.abs(l.y - terrainY) < 8.5 &&
+              Math.abs(l.y - terrainY) < 10.5 &&
               (Math.hypot(l.x - tx, l.z - tz) < 12.4 ||
                 Math.hypot(l.headX - tx, l.headZ - tz) < 11.4),
           );
           const nearSignal = signalPoles.some(
-            (sp) => Math.abs(sp.y - terrainY) < 7.0 && Math.hypot(sp.x - tx, sp.z - tz) < 6.2,
+            (sp) => Math.abs(sp.y - terrainY) < 10.5 && Math.hypot(sp.x - tx, sp.z - tz) < 12.4,
           );
           if (
             !nearLamp &&
@@ -713,7 +741,8 @@ export function computeStreetFurnitureLayout(
             !guard.isOverWater(terrainY, 2.2) &&
             terrainY <= py + 1.8 &&
             py - terrainY <= 6.8 &&
-            !guard.isInsideRoadway(tx, terrainY, tz, 0.85, 7.6) &&
+            !isVisualAsphaltNear(tx, terrainY, tz, 2.25) &&
+            !guard.isInsideRoadway(tx, terrainY, tz, 2.25, 7.6) &&
             !guard.isInsideBuilding(tx, tz, 2.8) &&
             !guard.isNearViewpoint(tx, tz, 11.5) &&
             treeGrid.tryAccept(tx, terrainY, tz)
@@ -746,20 +775,30 @@ export function computeStreetFurnitureLayout(
     bridgeRailChains,
     cliffRailChains,
     trees,
-    shrubs: computeHillsideFoliage(guard, treeGrid, trees, lamps, sampleTerrainY),
+    shrubs: computeHillsideFoliage(
+      guard,
+      treeGrid,
+      trees,
+      lamps,
+      signalPoles,
+      sampleTerrainY,
+      isVisualAsphaltNear,
+    ),
   };
 }
 
 /**
  * 在山城绿坡、滨江缓岸与索道下方荒坡增补自然群落黄桷树与亚热带灌木带：
- * 严格保持车行道、外侧人行道（>= 2.8m）、建筑外墙、路灯杆、地标视廊及长江索道净空零穿插
+ * 严格保持车行道、视觉沥青面、外侧人行道（>= 2.8m）、建筑外墙、路灯杆、信号灯杆、地标视廊及长江索道净空零穿插
  */
 function computeHillsideFoliage(
   guard: SpatialPlacementGuard,
   treeGrid: SpacingGrid,
   trees: HuangjueTreePlacement[],
   lamps: readonly StreetLampPlacement[],
+  signalPoles: ReadonlyArray<{ x: number; y: number; z: number }>,
   sampleTerrainY: (worldX: number, worldZ: number) => number,
+  isVisualAsphaltNear: (x: number, y: number, z: number, radius: number) => boolean,
 ): HillsideShrubPlacement[] {
   const shrubs: HillsideShrubPlacement[] = [];
   const shrubGrid = new SpacingGrid(6.2);
@@ -810,9 +849,11 @@ function computeHillsideFoliage(
       }
 
       if (
+        isVisualAsphaltNear(x, y, z, 1.45) ||
         guard.isInsideRoadway(x, y, z, 2.8, 8.6) ||
         guard.isInsideBuilding(x, z, 2.0) ||
         guard.isNearViewpoint(x, z, 15.0) ||
+        signalPoles.some((sp) => Math.abs(sp.y - y) < 8.5 && Math.hypot(sp.x - x, sp.z - z) < 12.4) ||
         lamps.some(
           (l) =>
             Math.abs(l.y - y) < 8.5 &&

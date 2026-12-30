@@ -203,6 +203,13 @@ function isInsideAnyRoadway(
   return false;
 }
 
+/** 信号灯杆视觉地表采样结果（用于校验非沥青平地与精确贴地高程） */
+export interface SignalVisualGroundSample {
+  y: number;
+  normalY: number;
+  isRoadAsphalt: boolean;
+}
+
 /**
  * 从渝中半岛真实 OSM 主次干道中三维聚类并提取标准平面信号灯路口与无穿模转角悬臂灯杆位姿
  */
@@ -212,6 +219,7 @@ export function detectSignalIntersections(
   sampleTerrainY: (worldX: number, worldZ: number) => number,
   waterY: number,
   buildings: readonly RadarBuildingFootprint[] = [],
+  sampleVisualGround: ((worldX: number, worldZ: number, refY?: number) => SignalVisualGroundSample | null) | null = null,
 ): SignalIntersection[] {
   const buckets = new Map<string, number[]>();
   const rawNodes: RawJunctionNode[] = [];
@@ -344,9 +352,15 @@ export function detectSignalIntersections(
     const interId = intersections.length;
     const poles: SignalPolePlacement[] = [];
 
-    // 在各入路口支路的右侧人行道转角搜索无穿路、无穿楼的安全点位竖立 L 型悬臂信号灯
-    const lateralCandidates = [5.6, 6.4, 7.2, 4.9, 8.0];
-    const setbackCandidates = [9.2, 11.2, 13.0, 7.8];
+    // 在各入路口支路的右侧人行道转角搜索无穿路、无穿楼、零落沥青且贴合局部真实地表的安全点位竖立悬臂信号灯
+    const lateralCandidates = [6.2, 7.0, 7.8, 5.4, 8.6, 9.6];
+    const setbackCandidates = [9.5, 11.5, 13.5, 8.2, 15.2];
+    const baseProbeOffsets: ReadonlyArray<[number, number]> = [
+      [0.48, 0],
+      [-0.48, 0],
+      [0, 0.48],
+      [0, -0.48],
+    ];
     for (const branchAngle of uniqueDirs.slice(0, 4)) {
       const bx = Math.cos(branchAngle);
       const bz = Math.sin(branchAngle);
@@ -358,15 +372,54 @@ export function detectSignalIntersections(
         for (const lat of lateralCandidates) {
           const px = cx + bx * setback + rightX * lat;
           const pz = cz + bz * setback + rightZ * lat;
-          const terrainY = sampleTerrainY(px, pz);
-          if (terrainY <= waterY + 1.8 || Math.abs(terrainY - cy) > 8.0) {
+          if (poles.some((existing) => Math.hypot(existing.x - px, existing.z - pz) < 4.5)) {
             continue;
           }
-          const py = cy - 0.16;
-          if (isInsideAnyBuilding(px, pz, buildings, 0.55)) {
+          let groundY: number;
+          if (sampleVisualGround) {
+            const gHit = sampleVisualGround(px, pz, cy + 2.0);
+            if (
+              !gHit ||
+              gHit.isRoadAsphalt ||
+              gHit.normalY < 0.87 ||
+              gHit.y <= waterY + 1.8 ||
+              Math.abs(gHit.y - cy) > 4.2
+            ) {
+              continue;
+            }
+            let baseOk = true;
+            for (let k = 0; k < baseProbeOffsets.length; k += 1) {
+              const pHit = sampleVisualGround(
+                px + baseProbeOffsets[k][0],
+                pz + baseProbeOffsets[k][1],
+                gHit.y + 1.5,
+              );
+              if (
+                !pHit ||
+                (pHit.isRoadAsphalt && Math.abs(pHit.y - gHit.y) < 2.6) ||
+                pHit.normalY < 0.82 ||
+                Math.abs(pHit.y - gHit.y) > 0.5
+              ) {
+                baseOk = false;
+                break;
+              }
+            }
+            if (!baseOk) {
+              continue;
+            }
+            groundY = gHit.y;
+          } else {
+            const terrainY = sampleTerrainY(px, pz);
+            if (terrainY <= waterY + 1.8 || Math.abs(terrainY - cy) > 4.2) {
+              continue;
+            }
+            groundY = terrainY;
+          }
+          const py = groundY - 0.1;
+          if (isInsideAnyBuilding(px, pz, buildings, 0.75)) {
             continue;
           }
-          if (isInsideAnyRoadway(px, py, pz, roads, 0.15)) {
+          if (isInsideAnyRoadway(px, py, pz, roads, 0.85)) {
             continue;
           }
           chosen = { x: px, y: py, z: pz };

@@ -117,6 +117,7 @@ export class WorldSimulationHost {
       worldScene.getBaseWaterY(),
       worldScene.getLightingPreset(),
       radarPack?.buildings ?? [],
+      (x, z, refY) => worldScene.sampleVisualGroundSurface(x, z, refY),
     );
     this.traffic.setSignalQuery(this.trafficSignals);
     worldScene.buildRoadMarkings(scene, roadSegments, this.trafficSignals.getIntersections());
@@ -138,13 +139,14 @@ export class WorldSimulationHost {
         worldScene.getViewpoints(),
         (x, z) => this.minimap.sampleTerrainHeight(x, z),
         assetLoader,
-        this.trafficSignals,
         streetObstacles
           ? {
               copingSegments: streetObstacles.copingSegments,
               furnitureLayout: streetObstacles.furnitureLayout,
               signalPoles,
               streetPropObstacles: streetObstacles.streetPropObstacles,
+              stepDeckChains: streetObstacles.stepDeckChains,
+              stepHandrailChains: streetObstacles.stepHandrailChains,
             }
           : undefined,
         (x, z, refY) => worldScene.sampleVisualGroundSurface(x, z, refY),

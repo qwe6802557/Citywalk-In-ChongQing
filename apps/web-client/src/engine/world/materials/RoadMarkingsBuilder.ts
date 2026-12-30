@@ -59,17 +59,24 @@ export class RoadMarkingsBuilder {
 
     const roadBuckets = this.indexRoadSegments(roads);
     const junctions = this.collectUrbanJunctions(roads, intersections);
+    const allCrosswalkZones: Array<{ x: number; y: number; z: number; radius: number }> = [];
+
+    interface PreparedRoad {
+      seg: RadarRoadSegment;
+      clipped: Array<[number, number, number]>;
+      halfW: number;
+      liftY: number;
+    }
+    const preparedRoads: PreparedRoad[] = [];
 
     for (const seg of roads) {
       if (seg.tier === 3 || seg.pts.length < 2) {
         continue;
       }
-
       const clipped = this.clipPointsToWorld(seg.pts);
       if (clipped.length < 2) {
         continue;
       }
-
       const halfW = getRoadHalfWidth(seg);
       const liftY = seg.bridge
         ? 0.068
@@ -78,9 +85,9 @@ export class RoadMarkingsBuilder {
           : seg.tier === 1
             ? 0.06
             : 0.056;
+      preparedRoads.push({ seg, clipped, halfW, liftY });
 
-      // 优先布设平交路口人行横道斑马线、停止线与导向箭头，并回传净空区供纵向实虚线自动截断退让
-      const crosswalkZones: Array<{ x: number; y: number; z: number; radius: number }> = [];
+      // 第一阶段：全城优先布设路口斑马线、停止线与导向箭头，汇总全局斑马线净空区并跨路段去重
       if (!seg.bridge && halfW >= 2.6) {
         this.emitJunctionApproachMarkings(
           seg,
@@ -90,10 +97,13 @@ export class RoadMarkingsBuilder {
           roadBuckets,
           junctions,
           whiteAcc,
-          crosswalkZones,
+          allCrosswalkZones,
         );
       }
+    }
 
+    // 第二阶段：依据全城完整斑马线净空区裁切每一条纵向黄/白实虚线，彻底杜绝任何标线横穿相邻路段斑马线
+    for (const { seg, clipped, halfW, liftY } of preparedRoads) {
       this.emitRoadSegmentMarkings(
         seg,
         clipped,
@@ -101,7 +111,7 @@ export class RoadMarkingsBuilder {
         liftY,
         roadBuckets,
         junctions,
-        crosswalkZones,
+        allCrosswalkZones,
         yellowAcc,
         whiteAcc,
       );
@@ -316,12 +326,12 @@ export class RoadMarkingsBuilder {
           if (Math.abs(y - py) > 2.2) continue;
 
           const align = Math.abs(dirX * o.dirX + dirZ * o.dirZ);
-          // 仅放行直线同向首尾续接的拆分路段（夹角 < 10°），对 Y 型分叉、匝道三角端与斜交汇入严格退让
+          // 仅放行直线同向首尾续接的同级路段，对 Y 型分叉、匝道三角端与并行低等级辅道重叠严格退让
           const isCrossing = align < 0.985;
-          const isLowerUnderOverlap = align >= 0.985 && o.tier < selfTier;
+          const isLowerUnderOverlap = align >= 0.9 && o.tier < selfTier;
           if (!isCrossing && !isLowerUnderOverlap) continue;
 
-          const lim = o.halfW + extraPad;
+          const lim = o.halfW + extraPad + (isLowerUnderOverlap ? 0.65 : 0);
           const ox = x - px;
           const oz = z - pz;
           if (ox * ox + oz * oz < lim * lim) {
@@ -398,7 +408,7 @@ export class RoadMarkingsBuilder {
       const dirZ = dz / segLen;
       const rightX = -dirZ;
       const rightZ = dirX;
-      const steps = Math.max(1, Math.ceil(segLen / 1.8));
+      const steps = Math.max(1, Math.ceil(segLen / 1.0));
 
       for (let s = 0; s <= steps; s += 1) {
         if (i > 0 && s === 0) continue;
@@ -413,6 +423,7 @@ export class RoadMarkingsBuilder {
           (!seg.bridge &&
             (this.isInsideJunctionBox(px, py, pz, junctions, 0.96) ||
               this.isInsideJunctionBox(ex, py, ez, junctions, 1.02) ||
+              this.isInsideCrosswalkZone(px, py, pz, crosswalkZones) ||
               this.isInsideCrosswalkZone(ex, py, ez, crosswalkZones))) ||
           this.isInsideCrossingRoad(seg.id, seg.tier, px, py, pz, dirX, dirZ, roadBuckets, centerPad) ||
           this.isInsideCrossingRoad(seg.id, seg.tier, ex, py, ez, dirX, dirZ, roadBuckets, edgePad);
@@ -637,6 +648,12 @@ export class RoadMarkingsBuilder {
           if (candS < 4.5 || candS > totalLen - 4.5) continue;
           if (placedS.some((ps) => Math.abs(ps - candS) < 14)) continue;
           const pose = sampleAt(candS);
+          const nearExistingCrosswalk = crosswalkZones.some(
+            (cz) =>
+              Math.abs(cz.y - pose.y) < 2.8 &&
+              Math.hypot(cz.x - pose.x, cz.z - pose.z) < 13.0,
+          );
+          if (nearExistingCrosswalk) continue;
           if (isFootprintClear(pose, edgeOff, 1.45, 0.94, 0.45)) {
             chosenS = candS;
             cPose = pose;
@@ -650,7 +667,7 @@ export class RoadMarkingsBuilder {
           x: cPose.x,
           y: cPose.y,
           z: cPose.z,
-          radius: Math.max(2.3, halfW * 0.72),
+          radius: Math.max(3.2, halfW * 0.96),
         });
 
         // 标准人行横道斑马线（深 2.6m，条宽 0.40m，间距 0.80m）

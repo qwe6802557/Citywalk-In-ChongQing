@@ -24,10 +24,12 @@ export interface AvoidanceOutput {
   blockedByPlayer: boolean;
 }
 
-/** 成年人双肩硬性零穿模半径（0.43m + 0.43m），任何时刻不得侵入 */
-export const PED_HARD_CLEARANCE = 0.86;
+/** 成年人双肩硬性零穿模净距（0.48m + 0.48m），任何时刻绝不收缩侵入 */
+export const PED_HARD_CLEARANCE = 0.96;
+/** 结伴同行伙伴并肩零穿模硬性净距（避免肩臂与外套重叠） */
+export const PED_COMPANION_CLEARANCE = 0.8;
 /** 提前主动绕路的舒适错身净距 */
-export const PED_COMFORT_CLEARANCE = 1.18;
+export const PED_COMFORT_CLEARANCE = 1.38;
 /** 主动发现前方碰撞风险的前瞻距离与预测时窗（提前 6.2m 平缓转弧，无需急闪） */
 const LOOKAHEAD_DIST = 6.2;
 const LOOKAHEAD_TIME = 3.2;
@@ -151,8 +153,8 @@ export function solvePedestrianDetour(params: {
   let speedCapMs = baseDesiredSpeed;
   let mustWait = false;
   let blockedByPlayer = false;
-  const npcHardClear = PED_HARD_CLEARANCE * THREE.MathUtils.clamp(npcClearanceScale, 0.58, 1);
-  const npcComfortClear = PED_COMFORT_CLEARANCE * THREE.MathUtils.clamp(npcClearanceScale, 0.65, 1);
+  const npcHardClear = PED_HARD_CLEARANCE * THREE.MathUtils.clamp(npcClearanceScale, 0.96, 1);
+  const npcComfortClear = PED_COMFORT_CLEARANCE * THREE.MathUtils.clamp(npcClearanceScale, 0.92, 1);
 
   const evaluateObstacle = (
     obsX: number,
@@ -194,9 +196,9 @@ export function solvePedestrianDetour(params: {
     const cpaZ = rz + vrz * tCpa;
     const cpaDist = Math.hypot(cpaX, cpaZ);
 
-    // 结伴同行伙伴采用 0.68m 亲密并肩净距，陌生人保持舒适社交距离；预测轨迹不会接近则无需绕行
-    const hardR = isPlayer ? PED_HARD_CLEARANCE : isCompanion ? 0.68 : npcHardClear;
-    const comfortR = isPlayer ? PED_COMFORT_CLEARANCE + 0.1 : isCompanion ? 0.78 : npcComfortClear;
+    // 结伴同行伙伴采用 0.80m 亲密并肩零穿模净距，陌生人保持舒适社交距离；预测轨迹不会接近则无需绕行
+    const hardR = isPlayer ? PED_HARD_CLEARANCE : isCompanion ? PED_COMPANION_CLEARANCE : npcHardClear;
+    const comfortR = isPlayer ? PED_COMFORT_CLEARANCE + 0.12 : isCompanion ? 0.94 : npcComfortClear;
     if (cpaDist >= comfortR && dist >= comfortR + 0.2) {
       return;
     }
@@ -263,25 +265,33 @@ export function solvePedestrianDetour(params: {
       }
     }
 
-    // 纵向阻挡窗口与 enforceHardNonPenetration 严格对齐（ahead > -0.12），消除 Walk/Idle 边界拉锯抽搐
+    // 纵向跟行/阻挡窗口与 enforceHardNonPenetration 对齐，彻底禁止追尾静止或慢行前人
     const currentLatGap = Math.abs(agent.lateralOffset - obsLat);
-    if (ahead > -0.12 && ahead < 2.25 && currentLatGap < hardR + 0.08) {
-      if (achievedClear < hardR && ahead < 1.6) {
-        // 狭路两侧均被墙体/路缘卡死无法安全绕过：停步礼让，绝不穿模硬撞
+    if (ahead > -0.15 && ahead < 2.65 && currentLatGap < hardR + 0.14) {
+      if (ahead < 1.38) {
+        // 横向尚未让出安全肩宽前直接刹停等待横移到位，绝不从背后穿模
         mustWait = true;
         if (isPlayer) {
           blockedByPlayer = true;
         }
         speedCapMs = 0;
       } else if (isPlayer || sameDirDot <= 0.35) {
-        // 尚在横向切出弧线上时柔和减速，避免未绕开前直接撞上
-        const slowFactor = THREE.MathUtils.clamp((ahead - 0.85) / 1.35, 0.22, 0.85);
+        const slowFactor = THREE.MathUtils.clamp((ahead - 1.18) / 1.45, 0.12, 0.82);
         speedCapMs = Math.min(speedCapMs, baseDesiredSpeed * slowFactor);
       } else {
-        // 同向跟行慢速前人：若空间充裕则平滑超车，否则匹配前人车速保持间距
+        // 同向跟行：前人静止时按剩余距离线性刹停至 0；前人缓行时未错开肩宽前限速贴合前人步速
         const obsSpeed = Math.hypot(obsVx, obsVz);
-        if (achievedClear < hardR) {
-          speedCapMs = Math.min(speedCapMs, Math.max(0.25, obsSpeed * 0.86));
+        if (obsSpeed < 0.22) {
+          const gapFactor = THREE.MathUtils.clamp((ahead - 1.38) / 1.25, 0, 1);
+          speedCapMs = Math.min(speedCapMs, baseDesiredSpeed * gapFactor * 0.55);
+          if (gapFactor < 0.08) {
+            mustWait = true;
+            speedCapMs = 0;
+          }
+        } else if (achievedClear < hardR) {
+          speedCapMs = Math.min(speedCapMs, Math.max(0.08, obsSpeed * 0.84));
+        } else {
+          speedCapMs = Math.min(speedCapMs, Math.max(0.2, obsSpeed * 0.94));
         }
       }
     }
@@ -373,7 +383,7 @@ export function enforceHardNonPenetration(params: {
   const rightZ = fwdX;
   const maxLatPush = HARD_PUSH_LAT_SPEED * dt;
   const maxBackStep = HARD_YIELD_BACK_SPEED * dt;
-  const npcMinDist = PED_HARD_CLEARANCE * THREE.MathUtils.clamp(npcClearanceScale, 0.58, 1);
+  const npcMinDist = PED_HARD_CLEARANCE * THREE.MathUtils.clamp(npcClearanceScale, 0.96, 1);
 
   let finalS = candS;
   let finalLat = THREE.MathUtils.clamp(agent.lateralOffset, maxNegLat, maxPosLat);
@@ -397,7 +407,11 @@ export function enforceHardNonPenetration(params: {
     const dx = px - obsX;
     const dz = pz - obsZ;
     const distSq = dx * dx + dz * dz;
-    const minDist = isPlayer ? PED_HARD_CLEARANCE + 0.04 : isCompanion ? 0.68 : npcMinDist;
+    const minDist = isPlayer
+      ? PED_HARD_CLEARANCE + 0.04
+      : isCompanion
+        ? PED_COMPANION_CLEARANCE
+        : npcMinDist;
     if (distSq >= minDist * minDist) {
       return;
     }
@@ -455,8 +469,8 @@ export function enforceHardNonPenetration(params: {
         const stepBack = Math.min(maxBackStep, minDist - remDist);
         const dirSign = obsAhead >= 0 ? -1 : 1;
         finalS = Math.max(0.05, finalS + dirSign * stepBack);
-      } else if (remDist < minDist * 0.86) {
-        const stepBack = Math.min(maxBackStep * 0.9, (minDist - remDist) * 0.65);
+      } else {
+        const stepBack = Math.min(maxBackStep * 1.15, (minDist - remDist) * 0.85);
         const dirSign = Math.abs(obsAhead) > 0.04 ? (obsAhead >= 0 ? -1 : 1) : agent.id > obsId ? -1 : 1;
         finalS = Math.max(0.05, finalS + dirSign * stepBack);
       }

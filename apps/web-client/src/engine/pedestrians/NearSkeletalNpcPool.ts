@@ -42,6 +42,8 @@ export class NearSkeletalNpcPool {
   private readonly agentToSlot = new Map<number, number>();
   private readonly activeMark = new Set<number>();
   private readonly sharedTextures: THREE.Texture[] = [];
+  private readonly shadowProxyDisposables: Array<{ dispose: () => void }> = [];
+  private sharedShadowProxyMat: THREE.MeshBasicMaterial | null = null;
 
   private static readonly SLOTS_PER_GENDER = 10;
 
@@ -258,6 +260,74 @@ export class NearSkeletalNpcPool {
       tex.dispose();
     }
     this.sharedTextures.length = 0;
+    for (const item of this.shadowProxyDisposables) {
+      item.dispose();
+    }
+    this.shadowProxyDisposables.length = 0;
+    this.sharedShadowProxyMat = null;
+  }
+
+  /** 将轻量刚体纯阴影胶囊直接挂接至近景 NPC 骨骼，确保 WebGPU 日光下所有近景行人拥有与主角同等锐利且 1:1 步态同步的方向影 */
+  private attachNpcBoneShadowProxies(modelRoot: THREE.Object3D): void {
+    if (!this.sharedShadowProxyMat) {
+      this.sharedShadowProxyMat = new THREE.MeshBasicMaterial({
+        colorWrite: false,
+        depthWrite: false,
+        shadowSide: THREE.DoubleSide,
+      });
+      this.shadowProxyDisposables.push(this.sharedShadowProxyMat);
+    }
+    const proxyMat = this.sharedShadowProxyMat;
+
+    const bonePairs: Array<[string, string, number, number]> = [
+      ['Hips', 'Spine', 0.13, 0.135],
+      ['Spine', 'Spine1', 0.135, 0.14],
+      ['Spine1', 'Spine2', 0.14, 0.145],
+      ['Spine2', 'Neck', 0.14, 0.11],
+      ['LeftArm', 'LeftForeArm', 0.048, 0.042],
+      ['LeftForeArm', 'LeftHand', 0.04, 0.032],
+      ['RightArm', 'RightForeArm', 0.048, 0.042],
+      ['RightForeArm', 'RightHand', 0.04, 0.032],
+      ['LeftUpLeg', 'LeftLeg', 0.072, 0.056],
+      ['LeftLeg', 'LeftFoot', 0.054, 0.045],
+      ['RightUpLeg', 'RightLeg', 0.072, 0.056],
+      ['RightLeg', 'RightFoot', 0.054, 0.045],
+    ];
+
+    const yUp = new THREE.Vector3(0, 1, 0);
+    const dir = new THREE.Vector3();
+
+    for (const [parentName, childName, rTop, rBot] of bonePairs) {
+      const parentBone = modelRoot.getObjectByName(parentName);
+      const childBone = modelRoot.getObjectByName(childName);
+      if (!parentBone || !childBone) {
+        continue;
+      }
+      const len = childBone.position.length();
+      if (len < 0.02) {
+        continue;
+      }
+      const geo = new THREE.CylinderGeometry(rBot, rTop, len, 6);
+      this.shadowProxyDisposables.push(geo);
+      const mesh = new THREE.Mesh(geo, proxyMat);
+      mesh.position.copy(childBone.position).multiplyScalar(0.5);
+      dir.copy(childBone.position).normalize();
+      mesh.quaternion.setFromUnitVectors(yUp, dir);
+      mesh.castShadow = true;
+      mesh.receiveShadow = false;
+      parentBone.add(mesh);
+    }
+
+    const headBone = modelRoot.getObjectByName('Head');
+    if (headBone) {
+      const headGeo = new THREE.SphereGeometry(0.11, 7, 6);
+      this.shadowProxyDisposables.push(headGeo);
+      const headProxy = new THREE.Mesh(headGeo, proxyMat);
+      headProxy.position.set(0, 0.1, 0);
+      headProxy.castShadow = true;
+      headProxy.receiveShadow = false;
+      headBone.add(headProxy);
+    }
   }
 
   private loadFabricSet(prefix: string, repeatScale: number): FabricMapSet {
@@ -359,6 +429,7 @@ export class NearSkeletalNpcPool {
       });
 
       const mixer = new THREE.AnimationMixer(cloned);
+      this.attachNpcBoneShadowProxies(cloned);
       const actions: Record<ActionKey, THREE.AnimationAction> = {
         idle_wait: mixer.clipAction(clips.idle_wait),
         walk_primary: mixer.clipAction(clips.walk_primary),

@@ -42,7 +42,11 @@ import {
   ChongqingStreetLifeBuilder,
   type StreetLifePropGeometries,
 } from '@/engine/world/props/streetlife/ChongqingStreetLifeBuilder';
-import type { StreetPropObstacle } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
+import type {
+  StepDeckChain,
+  StepHandrailChain,
+  StreetPropObstacle,
+} from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
 import { JiangbeizuiSkylineSystem } from '@/engine/world/skyline/JiangbeizuiSkylineSystem';
 import { RainWeatherSystem } from '@/engine/world/weather/RainWeatherSystem';
 import type { LightingPreset, WeatherPreset } from '@/game/types';
@@ -188,6 +192,11 @@ export class YuzhongWorldScene {
         this.waterNodeBaseY = mesh.position.y;
         continue;
       }
+      if (mesh.name === 'Vis_Steps_Yuzhong') {
+        // 隐藏 Blender 导出的无裙边薄片石阶带，全城真实山城梯坎统一由实心深裙墙 Vis_StepDecks_Yuzhong 承接，平缓广场保留原生花岗岩铺装
+        mesh.visible = false;
+        continue;
+      }
       if (mesh.name === 'Vis_Terrain_Yuzhong') {
         this.terrainMesh = mesh;
         this.groundSurfaceEntries.push({
@@ -196,8 +205,7 @@ export class YuzhongWorldScene {
         });
       } else if (
         mesh.name === 'Vis_Roads_Yuzhong' ||
-        mesh.name === 'Vis_Bridges_Yuzhong' ||
-        mesh.name === 'Vis_Steps_Yuzhong'
+        mesh.name === 'Vis_Bridges_Yuzhong'
       ) {
         this.groundSurfaceEntries.push({
           mesh,
@@ -255,6 +263,11 @@ export class YuzhongWorldScene {
     if (rafflesDeck) {
       const deckCol = physics.addStaticTrimeshFromMesh(rafflesDeck);
       onColliderRegistered?.(deckCol.handle, rafflesDeck.name);
+    }
+    const stepDeckMesh = this.streetLife.getStepDeckMesh();
+    if (stepDeckMesh) {
+      const stepCol = physics.addStaticTrimeshFromMesh(stepDeckMesh);
+      onColliderRegistered?.(stepCol.handle, stepDeckMesh.name);
     }
   }
 
@@ -373,6 +386,8 @@ export class YuzhongWorldScene {
     copingSegments: CopingSegment[];
     furnitureLayout: StreetFurnitureLayout;
     streetPropObstacles: StreetPropObstacle[];
+    stepDeckChains: StepDeckChain[];
+    stepHandrailChains: StepHandrailChain[];
     streetPoiAnchors: StreetPoiAnchor[];
   } {
     const wallResult = this.retainingWalls.build(scene, pack, sampleTerrainY);
@@ -391,6 +406,7 @@ export class YuzhongWorldScene {
       this.currentPreset,
       this.foliageGeometries,
       signalPoles,
+      (x, z) => this.sampleVisualGroundSurface(x, z),
     );
     const streetLifeLayout = this.streetLife.build(
       scene,
@@ -402,7 +418,18 @@ export class YuzhongWorldScene {
       (x, z) => this.sampleVisualGroundSurface(x, z),
       this.streetLifeGeometries,
       this.currentPreset,
+      signalPoles,
     );
+    // 将全城实心青石梯坎踏步注册为可步行视觉地表，确保主角与行人踏上梯坎及转角平台时零下沉穿模
+    const stepDeckMesh = this.streetLife.getStepDeckMesh();
+    if (stepDeckMesh) {
+      stepDeckMesh.updateMatrixWorld(true);
+      this.groundSurfaceEntries.push({
+        mesh: stepDeckMesh,
+        normalMatrix: new THREE.Matrix3().getNormalMatrix(stepDeckMesh.matrixWorld),
+      });
+      this.occluders.push(stepDeckMesh);
+    }
     this.rooftopEcology.build(
       scene,
       pack,
@@ -430,6 +457,8 @@ export class YuzhongWorldScene {
       copingSegments: wallResult.copingSegments,
       furnitureLayout,
       streetPropObstacles: streetLifeLayout.pedestrianObstacles,
+      stepDeckChains: streetLifeLayout.stepDeckChains,
+      stepHandrailChains: streetLifeLayout.stepHandrailChains,
       streetPoiAnchors,
     };
   }
