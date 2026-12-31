@@ -59,11 +59,13 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
 
     centerline: list[Vector] = []
     outer_half_widths: list[float] = []
+    deck_seps: list[float] = []
     for pt in primary_pts:
         p_vec = Vector(pt)
         nearest = min(secondary_pts, key=lambda q: (q[0] - pt[0]) ** 2 + (q[1] - pt[1]) ** 2)
         n_vec = Vector(nearest)
         sep = (p_vec.xy - n_vec.xy).length
+        deck_seps.append(sep)
         if sep < 36.0:
             centerline.append(0.5 * (p_vec + n_vec))
             outer_half_widths.append(min(12.2, max(7.2, sep * 0.5 + qsm_deck_half_w + 0.12)))
@@ -166,27 +168,20 @@ def sculpt_qiansimen_hollow_shuttle_bridge(
             builder.add_strut_beam(p3, p4, 0.22, IDX_TRUSS)
             builder.add_local_box(mid_xy, ua, va, 0.0, side * (seg_outer_w + 0.04), z_avg - 0.62, slen + 0.14, 0.16, 0.22, IDX_LIGHT)
 
-    stride = max(1, len(centerline) // 18)
-    for idx in range(2, len(centerline) - 2, stride):
+    # 还原重庆千厮门嘉陵江大桥真实单索面中央分隔带斜拉索，仅在双幅主桥跨江直线段锚固于中分带，彻底杜绝拉索斜穿行车道
+    stride = max(1, len(centerline) // 20)
+    for idx in range(4, len(centerline) - 4, stride):
         if abs(idx - mid_i) <= 2:
             continue
+        if deck_seps[idx] < 6.0 or deck_seps[idx] > 24.0:
+            continue
         pt = centerline[idx]
-        prev_pt = centerline[idx - 1]
-        next_pt = centerline[idx + 1]
-        seg_tan = (next_pt - prev_pt).xy.normalized()
-        seg_v = (-seg_tan.y, seg_tan.x)
-        anchor_lat = max(5.6, outer_half_widths[idx] - 0.22)
         dist_ratio = min(1.0, abs(idx - mid_i) / (len(centerline) * 0.5))
         anchor_z = split_height + 6.0 + dist_ratio * (tower_top_z - split_height - 10.0)
         p_top = Vector((p_mid.x, p_mid.y, anchor_z))
-        for side in (-1.0, 1.0):
-            p_deck = Vector((
-                pt.x + seg_v[0] * side * anchor_lat,
-                pt.y + seg_v[1] * side * anchor_lat,
-                pt.z + 0.15,
-            ))
-            if (p_deck - p_top).length < 360.0:
-                builder.add_strut_beam(p_top, p_deck, 0.11, IDX_CABLE)
+        p_deck = Vector((pt.x, pt.y, pt.z + 0.35))
+        if (p_deck - p_top).length < 340.0:
+            builder.add_strut_beam(p_top, p_deck, 0.12, IDX_CABLE)
 
     for end_idx in (0, len(centerline) - 1):
         ep = centerline[end_idx]

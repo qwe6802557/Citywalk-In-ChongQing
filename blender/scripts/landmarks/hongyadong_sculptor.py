@@ -111,7 +111,7 @@ def sculpt_hongyadong_complex(
 
             fz = base_3f_z + rel_idx * floor_h
             v_front = 21.0 + v_protrude - tier_group * 6.8 + in_tier_step * 0.68
-            v_back = -6.0 - tier_group * 7.5
+            v_back = -5.5 - tier_group * 6.8
             depth_v = max(11.0, v_front - v_back)
             v_center = 0.5 * (v_front + v_back)
 
@@ -176,16 +176,18 @@ def sculpt_hongyadong_complex(
                 add_chuan_yu_flying_eave_roof(
                     builder,
                     origin_xy, u_axis, v_axis,
-                    u_mid, v_center + 0.6, fz + floor_h - 0.15,
-                    bay_w + 1.2, depth_v + 1.6,
+                    u_mid, v_center + 0.9, fz + floor_h - 0.15,
+                    bay_w + 1.2, depth_v + 0.8,
                     roof_h=3.6 if lv == max_lv else 2.2,
-                    overhang=2.1 if lv == max_lv else 1.5,
+                    overhang=1.8 if lv == max_lv else 1.35,
                     corner_lift=1.05 if lv == max_lv else 0.68,
                     mat_tile=IDX_TILE,
                     mat_timber=IDX_TIMBER,
                     mat_glow=IDX_WINDOW,
                     mat_lantern=IDX_LANTERN,
                     hang_lanterns=True,
+                    hang_back_lanterns=False,
+                    emit_soffit_glow=(tier_group >= 1),
                 )
 
         if is_center:
@@ -249,12 +251,32 @@ def sculpt_hongyadong_complex(
         builder.add_extruded_polygon(eave_pts, oz + 3.5, oz + 5.6, IDX_TILE, IDX_TILE, scale_top=0.12)
 
     terrace_z = 38.6
+    # 沧白路侧 11F 观景平台改为退居吊脚楼背檐之外（v∈[-32.2,-22.6]）的直扎崖壁石砌台基与扶壁柱，彻底消除悬空与飞檐穿墙
     builder.add_local_box(
         origin_xy, u_axis, v_axis,
-        0.0, -23.5, terrace_z - 3.5,
-        172.0, 16.0, 3.6,
+        0.0, -27.5, 14.0,
+        171.2, 10.4, 13.8,
         IDX_STONE,
     )
+    builder.add_local_box(
+        origin_xy, u_axis, v_axis,
+        0.0, -27.4, 27.6,
+        170.0, 9.4, terrace_z + 0.1 - 27.6,
+        IDX_STONE,
+    )
+    builder.add_local_box(
+        origin_xy, u_axis, v_axis,
+        0.0, -27.4, terrace_z - 0.45,
+        170.6, 10.0, 0.55,
+        IDX_STONE,
+    )
+    for u_buttress in range(-80, 84, 16):
+        builder.add_local_box(
+            origin_xy, u_axis, v_axis,
+            float(u_buttress), -32.3, 14.0,
+            2.2, 1.3, terrace_z - 14.2,
+            IDX_STONE,
+        )
     for gate_u in (-9.0, -3.2, 3.2, 9.0):
         builder.add_local_box(
             origin_xy, u_axis, v_axis,
@@ -270,12 +292,13 @@ def sculpt_hongyadong_complex(
         roof_h=2.8, overhang=1.8, corner_lift=0.95,
         mat_tile=IDX_TILE, mat_timber=IDX_TIMBER,
         mat_glow=IDX_WINDOW, mat_lantern=IDX_LANTERN,
+        hang_back_lanterns=False,
     )
 
     for col_v, col_z0, col_d, col_h in (
         (11.0, 1.0, 24.0, 26.0),
         (-6.5, 14.0, 22.0, 29.0),
-        (-23.5, 35.1, 16.0, 3.6),
+        (-27.4, 14.0, 10.2, 24.7),
     ):
         hu, hv = 86.0, col_d * 0.5
         c_uv = [(-hu, col_v - hv), (hu, col_v - hv), (hu, col_v + hv), (-hu, col_v + hv)]

@@ -120,7 +120,6 @@ export class WorldSimulationHost {
       (x, z, refY) => worldScene.sampleVisualGroundSurface(x, z, refY),
     );
     this.traffic.setSignalQuery(this.trafficSignals);
-    worldScene.buildRoadMarkings(scene, roadSegments, this.trafficSignals.getIntersections());
 
     const signalPoles = this.trafficSignals.getPolePlacements();
     const streetObstacles = radarPack
@@ -131,6 +130,14 @@ export class WorldSimulationHost {
           signalPoles,
         )
       : null;
+
+    // 标线构建置于梯坎与挡墙就绪之后，确保斑马线两侧可精确校验真实人行道与石阶平台落地条件
+    worldScene.buildRoadMarkings(
+      scene,
+      roadSegments,
+      this.trafficSignals.getIntersections(),
+      radarPack?.buildings ?? [],
+    );
 
     if (radarPack) {
       await this.pedestrians.initialize(

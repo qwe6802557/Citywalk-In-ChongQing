@@ -13,10 +13,10 @@ function getRadialShadowTexture(): THREE.CanvasTexture {
   const ctx = canvas.getContext('2d');
   if (ctx) {
     const half = size * 0.5;
-    const grad = ctx.createRadialGradient(half, half, size * 0.06, half, half, half);
-    grad.addColorStop(0.0, 'rgba(3, 6, 14, 0.72)');
-    grad.addColorStop(0.45, 'rgba(3, 6, 14, 0.44)');
-    grad.addColorStop(0.78, 'rgba(3, 6, 14, 0.14)');
+    const grad = ctx.createRadialGradient(half, half, size * 0.08, half, half, half);
+    grad.addColorStop(0.0, 'rgba(3, 6, 14, 0.88)');
+    grad.addColorStop(0.42, 'rgba(3, 6, 14, 0.62)');
+    grad.addColorStop(0.76, 'rgba(3, 6, 14, 0.22)');
     grad.addColorStop(1.0, 'rgba(3, 6, 14, 0.0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, size, size);

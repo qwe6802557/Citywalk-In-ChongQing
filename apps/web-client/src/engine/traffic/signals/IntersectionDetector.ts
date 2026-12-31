@@ -3,7 +3,10 @@ import type {
   RadarBuildingFootprint,
   RadarRoadSegment,
 } from '@/engine/minimap/RadarTypes';
-import { getRoadHalfWidth } from '@/engine/world/props/RoadRetainingWallBuilder';
+import {
+  getRoadHalfWidth,
+  isClosedUnnamedPedestrianLoop,
+} from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 
 /** 交叉口正交相位轴组：A 为主干轴，B 为相交次轴 */
@@ -176,7 +179,7 @@ function isInsideAnyRoadway(
   extraPad: number,
 ): boolean {
   for (const rd of roads) {
-    if (rd.tier === 3 || rd.pts.length < 2) {
+    if (rd.tier === 3 || rd.pts.length < 2 || isClosedUnnamedPedestrianLoop(rd)) {
       continue;
     }
     const hw = getRoadHalfWidth(rd) + extraPad;
@@ -195,6 +198,48 @@ function isInsideAnyRoadway(
       if (ox * ox + oz * oz < hwSq) {
         const cy = a[1] + (b[1] - a[1]) * t;
         if (Math.abs(y - cy) < 3.4) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** 校验信号灯杆确实紧贴至少一条真实车行道外侧（0.85~4.2m），防止立柱孤立落在空旷斜坡或广场中央 */
+function isAdjacentToDriveway(
+  x: number,
+  y: number,
+  z: number,
+  roads: readonly RadarRoadSegment[],
+): boolean {
+  for (const rd of roads) {
+    if (
+      rd.tier > 2 ||
+      rd.bridge ||
+      rd.name.includes('隧道') ||
+      rd.pts.length < 2 ||
+      isClosedUnnamedPedestrianLoop(rd)
+    ) {
+      continue;
+    }
+    const hw = getRoadHalfWidth(rd);
+    const minDist = hw + 0.85;
+    const maxDist = hw + 4.2;
+    const maxDistSq = maxDist * maxDist;
+    for (let i = 0; i < rd.pts.length - 1; i += 1) {
+      const a = rd.pts[i];
+      const b = rd.pts[i + 1];
+      const dx = b[0] - a[0];
+      const dz = b[2] - a[2];
+      const l2 = dx * dx + dz * dz;
+      const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (z - a[2]) * dz) / l2)) : 0;
+      const ox = x - (a[0] + dx * t);
+      const oz = z - (a[2] + dz * t);
+      const dSq = ox * ox + oz * oz;
+      if (dSq >= minDist * minDist && dSq <= maxDistSq) {
+        const cy = a[1] + (b[1] - a[1]) * t;
+        if (Math.abs(y - cy) <= 1.15) {
           return true;
         }
       }
@@ -257,7 +302,13 @@ export function detectSignalIntersections(
   };
 
   for (const rd of roads) {
-    if (rd.tier > 2 || rd.bridge || rd.name.includes('隧道') || rd.pts.length < 2) {
+    if (
+      rd.tier > 2 ||
+      rd.bridge ||
+      rd.name.includes('隧道') ||
+      rd.pts.length < 2 ||
+      isClosedUnnamedPedestrianLoop(rd)
+    ) {
       continue;
     }
     const isArterial = rd.tier <= 1;
@@ -420,6 +471,9 @@ export function detectSignalIntersections(
             continue;
           }
           if (isInsideAnyRoadway(px, py, pz, roads, 0.85)) {
+            continue;
+          }
+          if (!isAdjacentToDriveway(px, py, pz, roads)) {
             continue;
           }
           chosen = { x: px, y: py, z: pz };

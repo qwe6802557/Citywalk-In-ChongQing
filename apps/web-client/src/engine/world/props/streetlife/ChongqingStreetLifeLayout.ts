@@ -6,6 +6,7 @@ import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 import {
   computeMiterOffsets,
   getRoadHalfWidth,
+  isClosedUnnamedPedestrianLoop,
   type CopingSegment,
 } from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
@@ -215,7 +216,7 @@ class StreetLifeCollisionGuard {
     this.monorailPiers = extractMonorailPierCoords(pack);
 
     for (const road of pack.roads) {
-      if (road.pts.length < 2) {
+      if (road.pts.length < 2 || isClosedUnnamedPedestrianLoop(road)) {
         continue;
       }
       const halfW = road.tier === 3 ? 1.85 : getRoadHalfWidth(road);
@@ -768,36 +769,61 @@ export function computeChongqingStreetLifeLayout(
       }
       deckChain = [];
     };
+    const isPointNearRoadOrAsphalt = (px: number, py: number, pz: number): boolean => {
+      const hit = sampleVisualGround(px, pz);
+      if (hit && hit.isRoadAsphalt && Math.abs(hit.y - py) < 2.8) {
+        return true;
+      }
+      return (
+        guard.isOverWater(py, 1.2) ||
+        guard.isInsideRoadway(px, py, pz, 1.35, road.id, 4.5, true) ||
+        guard.isInsideBuilding(px, pz, 0.45)
+      );
+    };
+
     for (let i = 0; i < raisedCenter.length - 1; i += 1) {
       if (detachedFlags[i] || detachedFlags[i + 1]) {
         flushDeckChain();
         continue;
       }
-      const a = raisedCenter[i];
-      const b = raisedCenter[i + 1];
-      if (guard.isOutOfWorld(a[0], a[2]) || guard.isOutOfWorld(b[0], b[2])) {
-        flushDeckChain();
-        continue;
-      }
-      const mx = (a[0] + b[0]) * 0.5;
-      const my = (a[1] + b[1]) * 0.5;
-      const mz = (a[2] + b[2]) * 0.5;
-      const midHit = sampleVisualGround(mx, mz);
-      const onVisualAsphalt = Boolean(midHit && midHit.isRoadAsphalt && Math.abs(midHit.y - my) < 2.6);
-      if (
-        onVisualAsphalt ||
-        guard.isOverWater(my, 1.2) ||
-        guard.isSegmentNearMonorailPier(a[0], a[2], b[0], b[2], pierClearance) ||
-        guard.isInsideRoadway(mx, my, mz, 0.35, road.id, 4.2, true) ||
-        guard.isInsideBuilding(mx, mz, 0.35)
-      ) {
-        flushDeckChain();
-        continue;
-      }
-      if (deckChain.length === 0) {
-        deckChain.push(a, b);
-      } else {
-        deckChain.push(b);
+      const rawA = raisedCenter[i];
+      const rawB = raisedCenter[i + 1];
+      const rawLen = Math.hypot(rawB[0] - rawA[0], rawB[2] - rawA[2]);
+      const subSteps = Math.max(1, Math.ceil(rawLen / 2.2));
+      for (let s = 0; s < subSteps; s += 1) {
+        const f0 = s / subSteps;
+        const f1 = (s + 1) / subSteps;
+        const a: [number, number, number] = [
+          rawA[0] + (rawB[0] - rawA[0]) * f0,
+          rawA[1] + (rawB[1] - rawA[1]) * f0,
+          rawA[2] + (rawB[2] - rawA[2]) * f0,
+        ];
+        const b: [number, number, number] = [
+          rawA[0] + (rawB[0] - rawA[0]) * f1,
+          rawA[1] + (rawB[1] - rawA[1]) * f1,
+          rawA[2] + (rawB[2] - rawA[2]) * f1,
+        ];
+        if (guard.isOutOfWorld(a[0], a[2]) || guard.isOutOfWorld(b[0], b[2])) {
+          flushDeckChain();
+          continue;
+        }
+        const mx = (a[0] + b[0]) * 0.5;
+        const my = (a[1] + b[1]) * 0.5;
+        const mz = (a[2] + b[2]) * 0.5;
+        if (
+          guard.isSegmentNearMonorailPier(a[0], a[2], b[0], b[2], pierClearance) ||
+          isPointNearRoadOrAsphalt(a[0], a[1], a[2]) ||
+          isPointNearRoadOrAsphalt(mx, my, mz) ||
+          isPointNearRoadOrAsphalt(b[0], b[1], b[2])
+        ) {
+          flushDeckChain();
+          continue;
+        }
+        if (deckChain.length === 0) {
+          deckChain.push(a, b);
+        } else {
+          deckChain.push(b);
+        }
       }
     }
     flushDeckChain();
@@ -890,7 +916,13 @@ export function computeChongqingStreetLifeLayout(
           continue;
         }
 
+        const hasOverlappingCliffRail = furniture.cliffRails.some(
+          (r) =>
+            Math.abs((r.ay + r.by) * 0.5 - midY) < 2.6 &&
+            distSqToSegXZ(midX, midZ, r.ax, r.az, r.bx, r.bz).distSq < 2.4 * 2.4,
+        );
         if (
+          hasOverlappingCliffRail ||
           guard.isNearViewpoint(midX, midZ, 2.0) ||
           guard.isInsideRoadway(midX, midY, midZ, 0.25, road.id, 1.9) ||
           guard.isInsideBuilding(midX, midZ, 0.55)
@@ -1011,8 +1043,8 @@ export function computeChongqingStreetLifeLayout(
       return;
     }
     layout.hotpotTables.push({ x: cx, y: gy, z: cz, yaw, scale: 0.96 + hash01(cx, cz, 11) * 0.08 });
-    guard.recordObstacle(cx, gy, cz, 1.75);
-    layout.pedestrianObstacles.push({ x: cx, y: gy, z: cz, radius: 1.65 });
+    guard.recordObstacle(cx, gy, cz, 2.15);
+    layout.pedestrianObstacles.push({ x: cx, y: gy, z: cz, radius: 2.1 });
 
     // 尝试在紧邻侧方再排 1 桌形成结伴山城露天坝坝茶/火锅氛围
     if (layout.hotpotTables.length < maxCount) {
@@ -1030,8 +1062,8 @@ export function computeChongqingStreetLifeLayout(
           yaw: yaw + 0.35,
           scale: 0.94 + hash01(cx + tx, cz + tz, 17) * 0.1,
         });
-        guard.recordObstacle(cx + tx, gy2, cz + tz, 1.75);
-        layout.pedestrianObstacles.push({ x: cx + tx, y: gy2, z: cz + tz, radius: 1.65 });
+        guard.recordObstacle(cx + tx, gy2, cz + tz, 2.15);
+        layout.pedestrianObstacles.push({ x: cx + tx, y: gy2, z: cz + tz, radius: 2.1 });
       }
     }
   };

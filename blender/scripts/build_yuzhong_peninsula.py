@@ -104,9 +104,21 @@ def build_and_export() -> dict:
     bm_steps = bmesh.new()
     bm_col_roads = bmesh.new()
 
-    road_footprint_index = build_road_footprint_index(spec["roads"])
+    def is_closed_unnamed_pedestrian_area(rd: dict) -> bool:
+        pts_r = rd.get("points", [])
+        if rd.get("kind") != "pedestrian" or rd.get("name") or len(pts_r) < 4:
+            return False
+        return math.hypot(pts_r[0][0] - pts_r[-1][0], pts_r[0][1] - pts_r[-1][1]) < 0.8
 
-    for r_idx, rd in enumerate(spec["roads"]):
+    # 过滤 OSM 无名闭合步行广场多边形（含悬空无墩的封闭步行平台环），防止被误挤出为穿楼沥青高架
+    active_roads = [rd for rd in spec["roads"] if not is_closed_unnamed_pedestrian_area(rd)]
+    road_footprint_index = build_road_footprint_index(active_roads)
+
+    z_grid_vis = spec["terrain"]["visZ"]
+    bm_piers = bmesh.new()
+    bm_tunnel_dark = bmesh.new()
+
+    for r_idx, rd in enumerate(active_roads):
         pts = rd["points"]
         w = float(rd["width"])
         if rd["kind"] == "steps":
@@ -116,21 +128,26 @@ def build_and_export() -> dict:
             append_ribbon_to_bmesh(
                 bm_bridges, pts, w, 1.15, add_parapets=True,
                 road_idx=r_idx, road_index=road_footprint_index,
+                z_grid=z_grid_vis, half_extent=half_extent,
+                bm_abutment=bm_piers,
             )
             append_ribbon_to_bmesh(
                 bm_col_roads, pts, w, 1.15, add_parapets=True, include_bottom=True,
                 road_idx=r_idx, road_index=road_footprint_index,
+                z_grid=z_grid_vis, half_extent=half_extent,
             )
         else:
-            append_ribbon_to_bmesh(bm_surface_roads, pts, w, 0.18, add_parapets=False)
-            append_ribbon_to_bmesh(bm_col_roads, pts, w, 0.0, add_parapets=False, include_bottom=False)
-
-    bm_piers = bmesh.new()
-    bm_tunnel_dark = bmesh.new()
-    z_grid_vis = spec["terrain"]["visZ"]
+            append_ribbon_to_bmesh(
+                bm_surface_roads, pts, w, 0.18, add_parapets=False,
+                road_idx=r_idx, road_index=road_footprint_index,
+            )
+            append_ribbon_to_bmesh(
+                bm_col_roads, pts, w, 0.0, add_parapets=False, include_bottom=False,
+                road_idx=r_idx, road_index=road_footprint_index,
+            )
 
     def pier_clear_of_all_roads(cur_idx: int, cx: float, cy: float) -> bool:
-        for o_idx, o_half_w, _, min_x, max_x, min_y, max_y, o_pts in road_footprint_index:
+        for o_idx, o_half_w, _, _, min_x, max_x, min_y, max_y, o_pts in road_footprint_index:
             if o_idx == cur_idx:
                 continue
             pad = o_half_w + 2.4
@@ -149,7 +166,7 @@ def build_and_export() -> dict:
                     return False
         return True
 
-    for r_idx, rd in enumerate(spec["roads"]):
+    for r_idx, rd in enumerate(active_roads):
         if not rd["bridge"] or rd["kind"] in ("steps", "pedestrian"):
             continue
         pts = rd["points"]
@@ -183,7 +200,7 @@ def build_and_export() -> dict:
             if pt[2] - gz <= 3.5:
                 continue
             connected = False
-            for o_idx, _, _, min_x, max_x, min_y, max_y, o_pts in road_footprint_index:
+            for o_idx, _, _, _, min_x, max_x, min_y, max_y, o_pts in road_footprint_index:
                 if o_idx == r_idx:
                     continue
                 if pt[0] < min_x - 5.5 or pt[0] > max_x + 5.5 or pt[1] < min_y - 5.5 or pt[1] > max_y + 5.5:
@@ -237,7 +254,7 @@ def build_and_export() -> dict:
     o_col_rd.hide_viewport = True
     col_phys.objects.link(o_col_rd)
 
-    bldg_count = build_buildings_grouped(spec["buildings"], col_bldg, col_phys, bldg_mats)
+    bldg_count = build_buildings_grouped(spec["buildings"], col_bldg, col_phys, bldg_mats, z_grid_vis, half_extent)
 
     landmark_script_path = Path(__file__).resolve().parent / "sculpt_yuzhong_landmarks.py"
     lm_spec = importlib.util.spec_from_file_location("sculpt_yuzhong_landmarks", str(landmark_script_path))

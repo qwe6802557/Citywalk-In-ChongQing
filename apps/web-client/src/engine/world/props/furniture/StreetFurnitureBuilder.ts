@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { RadarPackData } from '@/engine/minimap/RadarTypes';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
+import type { CopingSegment } from '@/engine/world/props/RoadRetainingWallBuilder';
 import {
   buildContinuousRailBeamGeometry,
   buildLampBulbGeometry,
@@ -53,7 +54,8 @@ export class StreetFurnitureBuilder {
     initialPreset: LightingPreset,
     foliage: SculptedFoliageGeometries,
     signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
-    sampleVisualGround: ((worldX: number, worldZ: number) => FurnitureVisualGroundSample | null) | null = null,
+    sampleVisualGround: ((worldX: number, worldZ: number, refY?: number) => FurnitureVisualGroundSample | null) | null = null,
+    copingSegments: readonly CopingSegment[] = [],
   ): StreetFurnitureLayout {
     const layout = computeStreetFurnitureLayout(
       pack,
@@ -61,6 +63,7 @@ export class StreetFurnitureBuilder {
       sampleTerrainY,
       signalPoles,
       sampleVisualGround,
+      copingSegments,
     );
     this.root.name = 'Street_Furniture';
     this.buildLamps(layout.lamps);
@@ -239,6 +242,7 @@ export class StreetFurnitureBuilder {
       metalness: isBridge ? 0.68 : 0.58,
     });
     const beamMesh = new THREE.Mesh(beamGeom, beamMat);
+    beamMesh.name = isBridge ? 'Street_BridgeRail_Beams' : 'Street_CliffRail_Beams';
     beamMesh.receiveShadow = true;
     beamMesh.castShadow = false;
     beamMesh.frustumCulled = false;
@@ -292,6 +296,7 @@ export class StreetFurnitureBuilder {
       metalness: 0.64,
     });
     const postInst = new THREE.InstancedMesh(postGeom, postMat, Math.max(1, postPositions.length));
+    postInst.name = isBridge ? 'Street_BridgeRail_Posts' : 'Street_CliffRail_Posts';
     postInst.receiveShadow = true;
     postInst.castShadow = true;
     postInst.frustumCulled = false;

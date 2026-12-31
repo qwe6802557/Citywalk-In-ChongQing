@@ -13,7 +13,11 @@ import type { DrivableVehicleSpec } from '@/engine/entities/vehicle/VehicleCatal
 import type { VehicleImpactEvent } from '@/engine/entities/vehicle/VehicleDamageSystem';
 import type { VehicleDoorSide } from '@/engine/entities/vehicle/VehicleDoorRig';
 import type { VehicleSyncPayload } from '@/engine/entities/vehicle/VehicleTypes';
-import type { RadarPackData, RadarRoadSegment } from '@/engine/minimap/RadarTypes';
+import type {
+  RadarBuildingFootprint,
+  RadarPackData,
+  RadarRoadSegment,
+} from '@/engine/minimap/RadarTypes';
 import type { StreetPoiAnchor } from '@/engine/pedestrians/PedestrianTypes';
 import type { SignalIntersection } from '@/engine/traffic/signals/IntersectionDetector';
 import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
@@ -121,6 +125,8 @@ export class YuzhongWorldScene {
   private terrainMesh: THREE.Mesh | null = null;
   private readonly groundSurfaceEntries: Array<{ mesh: THREE.Mesh; normalMatrix: THREE.Matrix3 }> =
     [];
+  private readonly roadSurfaceEntries: Array<{ mesh: THREE.Mesh; normalMatrix: THREE.Matrix3 }> =
+    [];
   private readonly buildingMeshes: THREE.Mesh[] = [];
   private readonly tempGroundNormal = new THREE.Vector3();
   private readonly groundRaycaster = new THREE.Raycaster();
@@ -186,6 +192,7 @@ export class YuzhongWorldScene {
     this.groundRaycaster.firstHitOnly = true;
     this.buildingMeshes.length = 0;
     this.groundSurfaceEntries.length = 0;
+    this.roadSurfaceEntries.length = 0;
     for (const mesh of parsed.cameraOccluders) {
       if (mesh.name === 'Vis_Water_TwoRivers') {
         this.waterNode = mesh;
@@ -207,10 +214,12 @@ export class YuzhongWorldScene {
         mesh.name === 'Vis_Roads_Yuzhong' ||
         mesh.name === 'Vis_Bridges_Yuzhong'
       ) {
-        this.groundSurfaceEntries.push({
+        const entry = {
           mesh,
           normalMatrix: new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld),
-        });
+        };
+        this.groundSurfaceEntries.push(entry);
+        this.roadSurfaceEntries.push(entry);
       } else if (mesh.name.startsWith('Vis_Bldg_')) {
         this.buildingMeshes.push(mesh);
       }
@@ -335,6 +344,139 @@ export class YuzhongWorldScene {
     };
   }
 
+  /** 采样高精度视觉地形网格（Vis_Terrain_Yuzhong）精确高程，供挡土墙与护坡底部扎地校验 */
+  public sampleVisualTerrainY(worldX: number, worldZ: number): number | null {
+    if (!this.terrainMesh) {
+      return null;
+    }
+    this.groundRayOrigin.set(worldX, 320, worldZ);
+    this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
+    this.groundRaycaster.far = 520;
+    const hits = this.groundRaycaster.intersectObject(this.terrainMesh, false);
+    return hits.length > 0 ? hits[0].point.y : null;
+  }
+
+  /** 按参考样条高程多层采样真实路面/桥面（Vis_Roads_Yuzhong / Vis_Bridges_Yuzhong），供标线三维贴合与防浮沉校验 */
+  public sampleVisualRoadSurface(
+    worldX: number,
+    worldZ: number,
+    refY: number,
+  ): {
+    y: number;
+    normalX: number;
+    normalY: number;
+    normalZ: number;
+    isBridge: boolean;
+    blockedByTerrain: boolean;
+  } | null {
+    if (this.roadSurfaceEntries.length === 0) {
+      return null;
+    }
+    // 关闭 firstHitOnly 以采集立体立交多层路面交点，再按与参考样条最近原则锁定本层路面
+    const prevFirstHitOnly = this.groundRaycaster.firstHitOnly;
+    this.groundRaycaster.firstHitOnly = false;
+    this.groundRayOrigin.set(worldX, refY + 2.4, worldZ);
+    this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
+    this.groundRaycaster.far = 4.8;
+
+    const layerHits: Array<{ y: number; nx: number; ny: number; nz: number; isBridge: boolean; diff: number }> = [];
+    let bestDiff = Infinity;
+
+    for (let i = 0; i < this.roadSurfaceEntries.length; i += 1) {
+      const entry = this.roadSurfaceEntries[i];
+      const hits = this.groundRaycaster.intersectObject(entry.mesh, false);
+      for (let h = 0; h < hits.length; h += 1) {
+        const hit = hits[h];
+        const diff = Math.abs(hit.point.y - refY);
+        if (diff > 1.8) {
+          continue;
+        }
+        let nx = 0;
+        let ny = 1;
+        let nz = 0;
+        if (hit.face) {
+          this.tempGroundNormal
+            .copy(hit.face.normal)
+            .applyMatrix3(entry.normalMatrix)
+            .normalize();
+          if (this.tempGroundNormal.y < 0) {
+            this.tempGroundNormal.negate();
+          }
+          nx = this.tempGroundNormal.x;
+          ny = this.tempGroundNormal.y;
+          nz = this.tempGroundNormal.z;
+        }
+        layerHits.push({
+          y: hit.point.y,
+          nx,
+          ny,
+          nz,
+          isBridge: entry.mesh.name === 'Vis_Bridges_Yuzhong',
+          diff,
+        });
+        if (diff < bestDiff) {
+          bestDiff = diff;
+        }
+      }
+    }
+
+    let bestY = -Infinity;
+    let bestNx = 0;
+    let bestNy = 1;
+    let bestNz = 0;
+    let bestIsBridge = false;
+    let found = false;
+
+    if (layerHits.length > 0) {
+      let anchorY = 0;
+      for (let i = 0; i < layerHits.length; i += 1) {
+        if (layerHits[i].diff === bestDiff) {
+          anchorY = layerHits[i].y;
+          break;
+        }
+      }
+      // 同层相交/重铺的双层沥青丝带（高差 <= 0.35m）统一吸附至最顶层可见表面，避免标线被上覆路面掩埋 5cm
+      for (let i = 0; i < layerHits.length; i += 1) {
+        const cand = layerHits[i];
+        if (Math.abs(cand.y - anchorY) <= 0.35 && cand.y > bestY) {
+          bestY = cand.y;
+          bestNx = cand.nx;
+          bestNy = cand.ny;
+          bestNz = cand.nz;
+          bestIsBridge = cand.isBridge;
+          found = true;
+        }
+      }
+    }
+
+    let blockedByTerrain = false;
+    if (found && this.terrainMesh) {
+      this.groundRayOrigin.set(worldX, bestY + 2.0, worldZ);
+      this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
+      this.groundRaycaster.far = 3.0;
+      const terrHits = this.groundRaycaster.intersectObject(this.terrainMesh, false);
+      for (let t = 0; t < terrHits.length; t += 1) {
+        if (terrHits[t].point.y > bestY + 0.03) {
+          blockedByTerrain = true;
+          break;
+        }
+      }
+    }
+    this.groundRaycaster.firstHitOnly = prevFirstHitOnly;
+
+    if (!found) {
+      return null;
+    }
+    return {
+      y: bestY,
+      normalX: bestNx,
+      normalY: bestNy,
+      normalZ: bestNz,
+      isBridge: bestIsBridge,
+      blockedByTerrain,
+    };
+  }
+
   /** 根据玩家平面坐标匹配当前所处的重庆真实地标片区 */
   public resolveDistrictName(worldX: number, worldZ: number): string {
     let bestName = '重庆 · 渝中半岛风貌区';
@@ -367,13 +509,21 @@ export class YuzhongWorldScene {
     return this.heroCharacter.drainFootstepEvents(out);
   }
 
-  /** 基于真实 OSM 三维路网样条与信号灯路口真源合批构建全城道路标线、斑马线、停止线与导向箭头 */
+  /** 基于真实 OSM 三维路网样条、视觉路面采样与信号灯路口真源合批构建全城道路标线、斑马线、停止线与导向箭头 */
   public buildRoadMarkings(
     scene: THREE.Scene,
     roads: RadarRoadSegment[],
     intersections: readonly SignalIntersection[] = [],
+    buildings: readonly RadarBuildingFootprint[] = [],
   ): void {
-    this.roadMarkings.build(scene, roads, intersections);
+    this.roadMarkings.build(
+      scene,
+      roads,
+      intersections,
+      (x, z, refY) => this.sampleVisualRoadSurface(x, z, refY),
+      (x, z, refY) => this.sampleVisualGroundSurface(x, z, refY),
+      buildings,
+    );
   }
 
   /** 基于全城路网、地形高程与建筑轮廓批量构建山城堡坎挡土墙、路灯、护栏、黄桷树、屋顶生态、梯坎扶手、滨江灯带、街头烟火道具与重庆招牌 */
@@ -390,7 +540,12 @@ export class YuzhongWorldScene {
     stepHandrailChains: StepHandrailChain[];
     streetPoiAnchors: StreetPoiAnchor[];
   } {
-    const wallResult = this.retainingWalls.build(scene, pack, sampleTerrainY);
+    const wallResult = this.retainingWalls.build(
+      scene,
+      pack,
+      sampleTerrainY,
+      (x, z) => this.sampleVisualTerrainY(x, z),
+    );
     this.retainingWallColliderMesh = wallResult.colliderMesh;
     if (wallResult.occluderMesh) {
       this.occluders.push(wallResult.occluderMesh);
@@ -406,7 +561,8 @@ export class YuzhongWorldScene {
       this.currentPreset,
       this.foliageGeometries,
       signalPoles,
-      (x, z) => this.sampleVisualGroundSurface(x, z),
+      (x, z, refY) => this.sampleVisualGroundSurface(x, z, refY),
+      wallResult.copingSegments,
     );
     const streetLifeLayout = this.streetLife.build(
       scene,

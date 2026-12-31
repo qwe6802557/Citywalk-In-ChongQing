@@ -169,6 +169,37 @@ def sculpt_monorail_pierce_complex(
     beam_h = 1.55
     top_l, top_r, bot_l, bot_r = [], [], [], []
 
+    # 预提取单轨廊道沿线全部道路与梯坎包络，严禁单轨八角立柱落入车行道或步行梯道造成穿透
+    corridor_roads = []
+    for rd in spec.get("roads", []):
+        rpts = rd.get("points", [])
+        if len(rpts) < 2:
+            continue
+        hw = float(rd.get("width", 5.0)) * 0.5 + 1.55
+        xs = [p[0] for p in rpts]
+        ys = [p[1] for p in rpts]
+        if max(xs) < -680.0 or min(xs) > -40.0 or max(ys) < 40.0 or min(ys) > 260.0:
+            continue
+        corridor_roads.append((hw, min(xs) - hw, max(xs) + hw, min(ys) - hw, max(ys) + hw, rpts))
+
+    def is_pier_clear_of_roads(cx: float, cy: float) -> bool:
+        for hw, min_x, max_x, min_y, max_y, rpts in corridor_roads:
+            if cx < min_x or cx > max_x or cy < min_y or cy > max_y:
+                continue
+            hw_sq = hw * hw
+            for k in range(len(rpts) - 1):
+                a, b = rpts[k], rpts[k + 1]
+                vx, vy = b[0] - a[0], b[1] - a[1]
+                lsq = vx * vx + vy * vy
+                t = 0.0 if lsq < 1e-6 else max(0.0, min(1.0, ((cx - a[0]) * vx + (cy - a[1]) * vy) / lsq))
+                dx = cx - (a[0] + vx * t)
+                dy = cy - (a[1] + vy * t)
+                if dx * dx + dy * dy < hw_sq:
+                    return False
+        return True
+
+    placed_piers_xy: list[tuple[float, float]] = []
+
     for i, pt in enumerate(pts):
         curr = Vector((float(pt[0]), float(pt[1]), float(pt[2])))
         if i == 0:
@@ -179,7 +210,8 @@ def sculpt_monorail_pierce_complex(
             tan = Vector(pts[i + 1]) - Vector(pts[i - 1])
 
         tlen = math.hypot(tan.x, tan.y) or 1.0
-        nx, ny = -tan.y / tlen, tan.x / tlen
+        tx, ty = tan.x / tlen, tan.y / tlen
+        nx, ny = -ty, tx
 
         tl = builder.bm.verts.new((curr.x + nx * beam_hw, curr.y + ny * beam_hw, curr.z))
         tr = builder.bm.verts.new((curr.x - nx * beam_hw, curr.y - ny * beam_hw, curr.z))
@@ -191,11 +223,23 @@ def sculpt_monorail_pierce_complex(
         bot_r.append(br)
 
         rel_u = (curr.x - origin_xy[0]) * u_ax[0] + (curr.y - origin_xy[1]) * u_ax[1]
-        if abs(rel_u) > (bldg_w * 0.5 + 4.5) and i > 0 and i < len(pts) - 1 and i % 2 == 0:
-            pier_poly = regular_ngon_xy(curr.x, curr.y, 1.05, 8)
-            builder.add_extruded_polygon(pier_poly, 2.0, curr.z - beam_h - 1.2, IDX_CONC, IDX_CONC)
-            cap_poly = regular_ngon_xy(curr.x, curr.y, 1.65, 8)
-            builder.add_extruded_polygon(cap_poly, curr.z - beam_h - 1.2, curr.z - beam_h + 0.1, IDX_CONC, IDX_CONC)
+        if abs(rel_u) > (bldg_w * 0.5 + 4.5) and 0 < i < len(pts) - 1:
+            too_close = any(math.hypot(curr.x - px, curr.y - py) < 20.0 for px, py in placed_piers_xy)
+            if not too_close:
+                chosen_xy = None
+                for shift in (0.0, 2.5, -2.5, 5.0, -5.0):
+                    cand_x = curr.x + tx * shift
+                    cand_y = curr.y + ty * shift
+                    if is_pier_clear_of_roads(cand_x, cand_y):
+                        chosen_xy = (cand_x, cand_y)
+                        break
+                if chosen_xy is not None:
+                    px, py = chosen_xy
+                    placed_piers_xy.append((px, py))
+                    pier_poly = regular_ngon_xy(px, py, 1.05, 8)
+                    builder.add_extruded_polygon(pier_poly, 2.0, curr.z - beam_h - 1.2, IDX_CONC, IDX_CONC)
+                    cap_poly = regular_ngon_xy(px, py, 1.65, 8)
+                    builder.add_extruded_polygon(cap_poly, curr.z - beam_h - 1.2, curr.z - beam_h + 0.1, IDX_CONC, IDX_CONC)
 
     for i in range(len(pts) - 1):
         try:

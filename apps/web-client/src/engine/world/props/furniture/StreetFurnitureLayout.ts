@@ -4,8 +4,11 @@ import type {
   RadarRoadSegment,
 } from '@/engine/minimap/RadarTypes';
 import {
+  computeEffectiveRoadEdgeOffsets,
   computeMiterOffsets,
   getRoadHalfWidth,
+  isClosedUnnamedPedestrianLoop,
+  type CopingSegment,
 } from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
 
@@ -158,7 +161,7 @@ class SpatialPlacementGuard {
     this.waterY = pack.waterY;
 
     for (const road of pack.roads) {
-      if (road.pts.length < 2) {
+      if (road.pts.length < 2 || isClosedUnnamedPedestrianLoop(road)) {
         continue;
       }
       const halfW = road.tier === 3 ? 2.5 : roadHalfWidth(road);
@@ -408,25 +411,110 @@ export function computeStreetFurnitureLayout(
   viewpoints: LandmarkViewpoint[],
   sampleTerrainY: (worldX: number, worldZ: number) => number,
   signalPoles: ReadonlyArray<{ x: number; y: number; z: number }> = [],
-  sampleVisualGround: ((worldX: number, worldZ: number) => FurnitureVisualGroundSample | null) | null = null,
+  sampleVisualGround: ((worldX: number, worldZ: number, refY?: number) => FurnitureVisualGroundSample | null) | null = null,
+  copingSegments: readonly CopingSegment[] = [],
 ): StreetFurnitureLayout {
   const guard = new SpatialPlacementGuard(pack, viewpoints);
   const lampGrid = new SpacingGrid(20.0);
   const treeGrid = new SpacingGrid(15.0);
 
+  const copingCellSize = 24;
+  const copingBuckets = new Map<string, CopingSegment[]>();
+  for (const cSeg of copingSegments) {
+    const minCx = Math.floor((Math.min(cSeg.ax, cSeg.bx) - 1.5) / copingCellSize);
+    const maxCx = Math.floor((Math.max(cSeg.ax, cSeg.bx) + 1.5) / copingCellSize);
+    const minCz = Math.floor((Math.min(cSeg.az, cSeg.bz) - 1.5) / copingCellSize);
+    const maxCz = Math.floor((Math.max(cSeg.az, cSeg.bz) + 1.5) / copingCellSize);
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const key = `${cx},${cz}`;
+        let list = copingBuckets.get(key);
+        if (!list) {
+          list = [];
+          copingBuckets.set(key, list);
+        }
+        list.push(cSeg);
+      }
+    }
+  }
+
+  const sampleCopingSupportY = (x: number, z: number, refY: number): number | null => {
+    const cx = Math.floor(x / copingCellSize);
+    const cz = Math.floor(z / copingCellSize);
+    const list = copingBuckets.get(`${cx},${cz}`);
+    if (!list) {
+      return null;
+    }
+    let bestY: number | null = null;
+    for (const s of list) {
+      const { distSq, t } = distSqPointToSegmentXZ(x, z, s.ax, s.az, s.bx, s.bz);
+      // 必须严格落在混凝土压顶实体顶面核心宽度内且避开起止斜坡端头，确保立柱底座实踩压顶不悬空
+      const lim = Math.max(0.10, s.halfWidth - 0.10);
+      if (distSq > lim * lim || t < 0.02 || t > 0.98) {
+        continue;
+      }
+      const sy = s.ay + (s.by - s.ay) * t;
+      if (Math.abs(sy - refY) <= 1.0) {
+        const topY = sy + 0.17;
+        if (bestY === null || topY > bestY) {
+          bestY = topY;
+        }
+      }
+    }
+    return bestY;
+  };
+
+  /** 逐点核验护栏底部是否存在真实视觉桥面/防撞墙、路肩沥青或连续堡坎压顶承托，兼顾连贯防护与零立柱悬空 */
+  const resolveRailSupportY = (
+    x: number,
+    splineY: number,
+    z: number,
+    isBridge: boolean,
+  ): number | null => {
+    if (!sampleVisualGround) {
+      return splineY + (isBridge ? 1.05 : 0.04);
+    }
+    if (isBridge) {
+      const hit = sampleVisualGround(x, z, splineY + 1.6);
+      if (!hit || !hit.isRoadAsphalt) {
+        return null;
+      }
+      if (hit.y < splineY - 0.45 || hit.y > splineY + 1.45) {
+        return null;
+      }
+      return hit.y;
+    }
+    const copingY = sampleCopingSupportY(x, z, splineY);
+    const gHit = sampleVisualGround(x, z, splineY + 0.65);
+    const groundOk = gHit !== null && gHit.y >= splineY - 0.45 && gHit.y <= splineY + 0.55;
+    if (copingY !== null) {
+      return groundOk && gHit ? Math.max(copingY, gHit.y) : copingY;
+    }
+    if (!groundOk || !gHit) {
+      return null;
+    }
+    return gHit.y;
+  };
+
   const isVisualAsphaltNear = (x: number, y: number, z: number, radius: number): boolean => {
     if (!sampleVisualGround) {
       return false;
     }
+    const diag = radius * 0.7071;
+    // 9 点含 45° 对角探测并传入本层参考高程，杜绝山城斜向马路在正交探测盲区内被行道树或灯杆压线侵入
     const probes: ReadonlyArray<[number, number]> = [
       [0, 0],
       [radius, 0],
       [-radius, 0],
       [0, radius],
       [0, -radius],
+      [diag, diag],
+      [diag, -diag],
+      [-diag, diag],
+      [-diag, -diag],
     ];
     for (let k = 0; k < probes.length; k += 1) {
-      const hit = sampleVisualGround(x + probes[k][0], z + probes[k][1]);
+      const hit = sampleVisualGround(x + probes[k][0], z + probes[k][1], y + 1.5);
       if (hit && hit.isRoadAsphalt && Math.abs(hit.y - y) < 3.0) {
         return true;
       }
@@ -447,7 +535,12 @@ export function computeStreetFurnitureLayout(
 
   // 先按每条道路双侧生成斜接连续无断口护栏链（带滞回防碎牙、最短 10m 门槛与 5 点避让）
   for (const road of pack.roads) {
-    if (road.tier === 3 || road.pts.length < 2 || road.name.includes('隧道')) {
+    if (
+      road.tier === 3 ||
+      road.pts.length < 2 ||
+      road.name.includes('隧道') ||
+      isClosedUnnamedPedestrianLoop(road)
+    ) {
       continue;
     }
     if (!road.bridge && road.tier > 1) {
@@ -455,14 +548,36 @@ export function computeStreetFurnitureLayout(
     }
     const halfW = roadHalfWidth(road);
     const isBridge = road.bridge;
-    const railOffset = isBridge ? halfW - 0.21 : halfW + 0.08;
-    const liftY = isBridge ? 1.05 : 0.18;
+
+    // 细分长折线段（<= 3.0m）并同步对齐 Blender 错层内收与桥路渐缩有效半宽，确保上层并行滨江路护栏全线连贯不中断
+    const densePts: Array<[number, number, number]> = [];
+    for (let i = 0; i < road.pts.length - 1; i += 1) {
+      const a = road.pts[i];
+      const b = road.pts[i + 1];
+      const segL = Math.hypot(b[0] - a[0], b[2] - a[2]);
+      const steps = Math.max(1, Math.ceil(segL / 3.0));
+      for (let s = 0; s < steps; s += 1) {
+        const f = s / steps;
+        densePts.push([
+          a[0] + (b[0] - a[0]) * f,
+          a[1] + (b[1] - a[1]) * f,
+          a[2] + (b[2] - a[2]) * f,
+        ]);
+      }
+    }
+    densePts.push(road.pts[road.pts.length - 1]);
+    const effEdges = isBridge ? null : computeEffectiveRoadEdgeOffsets(road, densePts, pack.roads);
 
     for (const side of [-1, 1] as const) {
-      const miterPts = computeMiterOffsets(road.pts, side, railOffset);
-      const probePts = isBridge ? miterPts : computeMiterOffsets(road.pts, side, halfW + 2.6);
+      const sideHw = effEdges ? (side === 1 ? effEdges.rightHw : effEdges.leftHw) : halfW;
+      // 桥栏内收至桥面护墙顶心，临崖护栏贴合真实收口/内收路肩顶面（杜绝悬出空坡或误判侵入下层车道而中断）
+      const miterPts = computeMiterOffsets(densePts, side, sideHw, isBridge ? -0.24 : -0.16);
+      const probePts = isBridge ? miterPts : computeMiterOffsets(densePts, side, sideHw, 2.6);
+
       const segCount = miterPts.length - 1;
       const segActive = new Uint8Array(segCount);
+      const supportedY = new Float32Array(miterPts.length);
+      supportedY.fill(Number.NaN);
 
       let inCliffRun = false;
       for (let i = 0; i < segCount; i += 1) {
@@ -508,14 +623,43 @@ export function computeStreetFurnitureLayout(
           inCliffRun = false;
           continue;
         }
+
+        const supA = Number.isFinite(supportedY[i])
+          ? supportedY[i]
+          : resolveRailSupportY(a[0], a[1], a[2], isBridge);
+        const supB = Number.isFinite(supportedY[i + 1])
+          ? supportedY[i + 1]
+          : resolveRailSupportY(b[0], b[1], b[2], isBridge);
+        if (supA === null || supB === null) {
+          inCliffRun = false;
+          continue;
+        }
+        // 5 点连续承托校验，杜绝弯桥缺口或压顶断档处的单根立柱跨空悬停
+        let spanSupported = true;
+        for (const f of [0.25, 0.5, 0.75]) {
+          const sx = a[0] + (b[0] - a[0]) * f;
+          const sy = a[1] + (b[1] - a[1]) * f;
+          const sz = a[2] + (b[2] - a[2]) * f;
+          const supF = resolveRailSupportY(sx, sy, sz, isBridge);
+          if (supF === null || Math.abs(supF - (supA + (supB - supA) * f)) > 0.28) {
+            spanSupported = false;
+            break;
+          }
+        }
+        if (!spanSupported) {
+          inCliffRun = false;
+          continue;
+        }
+        supportedY[i] = supA;
+        supportedY[i + 1] = supB;
         segActive[i] = 1;
       }
 
-      // 将连续有效段合并为完整斜接折线链，过滤总长不足 10m 的孤立碎段
+      // 将连续有效段合并为完整斜接折线链，过滤总长不足门槛的孤立碎段
       let runPts: Array<[number, number, number]> = [];
       let runLen = 0;
       const flushChain = (): void => {
-        const minLen = isBridge ? 8 : 18;
+        const minLen = isBridge ? 8 : 14;
         const targetRails = isBridge ? bridgeRails : cliffRails;
         const targetChains = isBridge ? bridgeRailChains : cliffRailChains;
         if (runPts.length >= 2 && runLen >= minLen && targetRails.length < maxRailSegments) {
@@ -538,8 +682,8 @@ export function computeStreetFurnitureLayout(
         if (segActive[i] === 1) {
           const a = miterPts[i];
           const b = miterPts[i + 1];
-          const pA: [number, number, number] = [a[0], a[1] + liftY, a[2]];
-          const pB: [number, number, number] = [b[0], b[1] + liftY, b[2]];
+          const pA: [number, number, number] = [a[0], supportedY[i], a[2]];
+          const pB: [number, number, number] = [b[0], supportedY[i + 1], b[2]];
           if (runPts.length === 0) {
             runPts.push(pA, pB);
           } else {
@@ -555,16 +699,23 @@ export function computeStreetFurnitureLayout(
   }
 
   for (const road of pack.roads) {
-    if (road.tier === 3 || road.pts.length < 2) {
-      continue;
-    }
-    if (road.name.includes('隧道')) {
+    if (
+      road.tier === 3 ||
+      road.pts.length < 2 ||
+      road.name.includes('隧道') ||
+      isClosedUnnamedPedestrianLoop(road)
+    ) {
       continue;
     }
 
     const halfW = roadHalfWidth(road);
     const lampStep = road.bridge ? 34 : road.tier === 0 ? 34 : road.tier === 1 ? 42 : 56;
-    const treeStep = !road.bridge && road.tier <= 2 ? (road.tier === 0 ? 22 : 25) : 0;
+    const treeStep =
+      !road.bridge && road.tier <= 2 && !road.name.includes('广场')
+        ? road.tier === 0
+          ? 22
+          : 25
+        : 0;
 
     let lampDistAcc = 12;
     let treeDistAcc = 6;
@@ -607,7 +758,7 @@ export function computeStreetFurnitureLayout(
             if (lamps.length >= maxLamps) {
               break;
             }
-            const latOffset = road.bridge ? halfW - 0.21 : halfW + 0.55;
+            const latOffset = road.bridge ? halfW - 0.21 : halfW + 1.12;
             const lx = px + rightX * side * latOffset;
             const lz = pz + rightZ * side * latOffset;
             let ly = road.bridge ? py + 0.96 : py - 0.12;
@@ -621,10 +772,11 @@ export function computeStreetFurnitureLayout(
               if (guard.isOverWater(terrainY, 1.5)) {
                 continue;
               }
-              if (Math.abs(terrainY - py) > 2.2) {
+              // 仅在齐平人行道台肩布设路灯，严禁种到挡土墙外侧低洼草坡上
+              if (Math.abs(terrainY - py) > 0.85) {
                 continue;
               }
-              ly = Math.max(terrainY - 0.35, Math.min(py, terrainY) - 0.15);
+              ly = Math.max(terrainY - 0.25, Math.min(py, terrainY) - 0.12);
             } else if (guard.isOverWater(py, 1.5)) {
               continue;
             }
@@ -675,8 +827,8 @@ export function computeStreetFurnitureLayout(
               onDualBridgeInnerMedian ||
               nearSignalPole ||
               nearPlacedTree ||
-              (!road.bridge && isVisualAsphaltNear(lx, ly, lz, 0.55)) ||
-              (!road.bridge && guard.isInsideRoadway(lx, ly, lz, 0.35, 8.2)) ||
+              (!road.bridge && isVisualAsphaltNear(lx, ly, lz, 0.95)) ||
+              (!road.bridge && guard.isInsideRoadway(lx, ly, lz, 0.90, 8.2)) ||
               guard.isInsideBuilding(lx, lz, 1.05) ||
               guard.isNearViewpoint(lx, lz, 10.5)
             ) {
@@ -720,10 +872,14 @@ export function computeStreetFurnitureLayout(
           const side = treeToggle;
           treeToggle = -treeToggle;
 
-          const latOffset = halfW + 2.05;
+          const latOffset = halfW + 2.95;
           const tx = px + rightX * side * latOffset;
           const tz = pz + rightZ * side * latOffset;
           const terrainY = sampleTerrainY(tx, tz);
+          const nearRoadEndpoint =
+            Math.hypot(tx - road.pts[0][0], tz - road.pts[0][2]) < 8.5 ||
+            Math.hypot(tx - road.pts[road.pts.length - 1][0], tz - road.pts[road.pts.length - 1][2]) < 8.5;
+          const inJiefangbeiCore = Math.hypot(tx + 352.7, tz - 376.8) < 28.5;
 
           const nearLamp = lamps.some(
             (l) =>
@@ -734,15 +890,23 @@ export function computeStreetFurnitureLayout(
           const nearSignal = signalPoles.some(
             (sp) => Math.abs(sp.y - terrainY) < 10.5 && Math.hypot(sp.x - tx, sp.z - tz) < 12.4,
           );
+          const nearGuardrail = cliffRails.some(
+            (r) =>
+              Math.abs((r.ay + r.by) * 0.5 - terrainY) < 6.5 &&
+              distSqPointToSegmentXZ(tx, tz, r.ax, r.az, r.bx, r.bz).distSq < 3.6 * 3.6,
+          );
           if (
+            !nearRoadEndpoint &&
+            !inJiefangbeiCore &&
             !nearLamp &&
             !nearSignal &&
+            !nearGuardrail &&
             !guard.isOutOfWorld(tx, tz) &&
             !guard.isOverWater(terrainY, 2.2) &&
-            terrainY <= py + 1.8 &&
-            py - terrainY <= 6.8 &&
-            !isVisualAsphaltNear(tx, terrainY, tz, 2.25) &&
-            !guard.isInsideRoadway(tx, terrainY, tz, 2.25, 7.6) &&
+            terrainY <= py + 1.4 &&
+            py - terrainY <= 1.8 &&
+            !isVisualAsphaltNear(tx, terrainY, tz, 2.75) &&
+            !guard.isInsideRoadway(tx, terrainY, tz, 2.75, 7.6) &&
             !guard.isInsideBuilding(tx, tz, 2.8) &&
             !guard.isNearViewpoint(tx, tz, 11.5) &&
             treeGrid.tryAccept(tx, terrainY, tz)
@@ -849,8 +1013,8 @@ function computeHillsideFoliage(
       }
 
       if (
-        isVisualAsphaltNear(x, y, z, 1.45) ||
-        guard.isInsideRoadway(x, y, z, 2.8, 8.6) ||
+        isVisualAsphaltNear(x, y, z, 4.2) ||
+        guard.isInsideRoadway(x, y, z, 6.2, 14.0) ||
         guard.isInsideBuilding(x, z, 2.0) ||
         guard.isNearViewpoint(x, z, 15.0) ||
         signalPoles.some((sp) => Math.abs(sp.y - y) < 8.5 && Math.hypot(sp.x - x, sp.z - z) < 12.4) ||

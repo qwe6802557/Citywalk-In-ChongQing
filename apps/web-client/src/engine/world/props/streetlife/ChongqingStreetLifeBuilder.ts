@@ -2,7 +2,10 @@ import * as THREE from 'three';
 import { createContactShadowMaterial } from '@/engine/entities/ContactShadowDecal';
 import type { RadarPackData } from '@/engine/minimap/RadarTypes';
 import type { LandmarkViewpoint } from '@/engine/world/YuzhongWorldScene';
-import type { CopingSegment } from '@/engine/world/props/RoadRetainingWallBuilder';
+import {
+  computeMiterOffsets,
+  type CopingSegment,
+} from '@/engine/world/props/RoadRetainingWallBuilder';
 import type { StreetFurnitureLayout } from '@/engine/world/props/furniture/StreetFurnitureLayout';
 import {
   computeChongqingStreetLifeLayout,
@@ -204,7 +207,7 @@ export class ChongqingStreetLifeBuilder {
     this.root.name = 'Chongqing_Street_Life';
     this.stepDeckMesh = null;
 
-    this.buildStepDecks(layout.stepDeckChains);
+    this.buildStepDecks(layout.stepDeckChains, sampleTerrainY);
     this.buildStepHandrails(layout.stepHandrailChains);
     this.buildBinjiangRibbons(layout.binjiangRibbonChains);
     this.buildInstancedStreetProps(layout, props);
@@ -307,8 +310,11 @@ export class ChongqingStreetLifeBuilder {
     return tex;
   }
 
-  /** 合批构建全城梯坎实心青石条石踏步面、两侧护肩与深扎坡体的混凝土挡墙基础，彻底根除草坡掩埋台阶与扶手悬空 */
-  private buildStepDecks(chains: StepDeckChain[]): void {
+  /** 合批构建全城梯坎实心青石条石踏步面、两侧护肩与深扎坡体的混凝土挡墙基础，彻底根除草坡掩埋台阶与裙边悬空 */
+  private buildStepDecks(
+    chains: StepDeckChain[],
+    sampleTerrainY: (worldX: number, worldZ: number) => number,
+  ): void {
     if (chains.length === 0) {
       return;
     }
@@ -317,17 +323,26 @@ export class ChongqingStreetLifeBuilder {
     const stoneDarkRgb: [number, number, number] = [0.54, 0.57, 0.61];
     const curbRgb: [number, number, number] = [0.46, 0.49, 0.53];
     const skirtRgb: [number, number, number] = [0.36, 0.39, 0.43];
-    const skirtDepth = 3.45;
+    const minSkirtDepth = 3.45;
     const curbW = 0.2;
     const curbH = 0.08;
 
+    const resolveSkirtBotY = (x: number, topY: number, z: number): number =>
+      Math.min(topY - minSkirtDepth, sampleTerrainY(x, z) - 1.8);
+
     const appendLandingPad = (cx: number, cy: number, cz: number, padR: number): void => {
       const yTop = cy + 0.015;
-      const yBot = cy - skirtDepth;
       const c0: [number, number, number] = [cx - padR, yTop, cz - padR];
       const c1: [number, number, number] = [cx - padR, yTop, cz + padR];
       const c2: [number, number, number] = [cx + padR, yTop, cz + padR];
       const c3: [number, number, number] = [cx + padR, yTop, cz - padR];
+      const yBot = Math.min(
+        resolveSkirtBotY(c0[0], cy, c0[2]),
+        resolveSkirtBotY(c1[0], cy, c1[2]),
+        resolveSkirtBotY(c2[0], cy, c2[2]),
+        resolveSkirtBotY(c3[0], cy, c3[2]),
+      );
+      const padSkirtH = Math.max(minSkirtDepth, yTop - yBot);
       pushQuad(buf, c0, c1, c2, c3, 0, 1, 0, padR * 2, padR * 2, stoneLightRgb);
       const sides: Array<[[number, number, number], [number, number, number], number, number]> = [
         [c0, c1, -1, 0],
@@ -338,7 +353,7 @@ export class ChongqingStreetLifeBuilder {
       for (const [p0, p1, nx, nz] of sides) {
         const b0: [number, number, number] = [p0[0], yBot, p0[2]];
         const b1: [number, number, number] = [p1[0], yBot, p1[2]];
-        pushQuad(buf, p0, p1, b1, b0, nx, 0, nz, padR * 2, skirtDepth, skirtRgb);
+        pushQuad(buf, p0, p1, b1, b0, nx, 0, nz, padR * 2, padSkirtH, skirtRgb);
       }
     };
 
@@ -380,11 +395,19 @@ export class ChongqingStreetLifeBuilder {
           const erz = edx / eh;
           const topL: [number, number, number] = [endPt[0] - erx * hw, endPt[1], endPt[2] - erz * hw];
           const topR: [number, number, number] = [endPt[0] + erx * hw, endPt[1], endPt[2] + erz * hw];
-          const botR: [number, number, number] = [topR[0], endPt[1] - skirtDepth, topR[2]];
-          const botL: [number, number, number] = [topL[0], endPt[1] - skirtDepth, topL[2]];
-          pushQuad(buf, topL, topR, botR, botL, fnx, 0, fnz, hw * 2, skirtDepth, skirtRgb);
+          const botYL = resolveSkirtBotY(topL[0], endPt[1], topL[2]);
+          const botYR = resolveSkirtBotY(topR[0], endPt[1], topR[2]);
+          const botR: [number, number, number] = [topR[0], botYR, topR[2]];
+          const botL: [number, number, number] = [topL[0], botYL, topL[2]];
+          const capH = Math.max(minSkirtDepth, endPt[1] - Math.min(botYL, botYR));
+          pushQuad(buf, topL, topR, botR, botL, fnx, 0, fnz, hw * 2, capH, skirtRgb);
         }
       }
+
+      const leftOutPts = computeMiterOffsets(pts, -1, hw);
+      const rightOutPts = computeMiterOffsets(pts, 1, hw);
+      const leftInPts = computeMiterOffsets(pts, -1, hw - curbW);
+      const rightInPts = computeMiterOffsets(pts, 1, hw - curbW);
 
       for (let i = 0; i < pts.length - 1; i += 1) {
         const a = pts[i];
@@ -399,47 +422,65 @@ export class ChongqingStreetLifeBuilder {
         const rx = -dz / horiz;
         const rz = dx / horiz;
         const subCount = Math.max(1, Math.round(horiz / 0.48));
-        const treadHw = hw - curbW;
+        const lInA = leftInPts[i];
+        const lInB = leftInPts[i + 1];
+        const rInA = rightInPts[i];
+        const rInB = rightInPts[i + 1];
 
         for (let s = 0; s < subCount; s += 1) {
           const t0 = s / subCount;
           const t1 = (s + 1) / subCount;
-          const ax = a[0] + dx * t0;
           const ay = a[1] + dy * t0;
-          const az = a[2] + dz * t0;
-          const bx = a[0] + dx * t1;
           const by = a[1] + dy * t1;
-          const bz = a[2] + dz * t1;
           const rgb = stepCounter % 2 === 0 ? stoneLightRgb : stoneDarkRgb;
           stepCounter += 1;
 
-          const pL0: [number, number, number] = [ax - rx * treadHw, ay, az - rz * treadHw];
-          const pR0: [number, number, number] = [ax + rx * treadHw, ay, az + rz * treadHw];
-          const pR1: [number, number, number] = [bx + rx * treadHw, by, bz + rz * treadHw];
-          const pL1: [number, number, number] = [bx - rx * treadHw, by, bz - rz * treadHw];
-          pushQuad(buf, pL0, pL1, pR1, pR0, 0, 1, 0, horiz / subCount, treadHw * 2, rgb);
+          const pL0: [number, number, number] = [
+            lInA[0] + (lInB[0] - lInA[0]) * t0,
+            ay,
+            lInA[2] + (lInB[2] - lInA[2]) * t0,
+          ];
+          const pR0: [number, number, number] = [
+            rInA[0] + (rInB[0] - rInA[0]) * t0,
+            ay,
+            rInA[2] + (rInB[2] - rInA[2]) * t0,
+          ];
+          const pR1: [number, number, number] = [
+            rInA[0] + (rInB[0] - rInA[0]) * t1,
+            by,
+            rInA[2] + (rInB[2] - rInA[2]) * t1,
+          ];
+          const pL1: [number, number, number] = [
+            lInA[0] + (lInB[0] - lInA[0]) * t1,
+            by,
+            lInA[2] + (lInB[2] - lInA[2]) * t1,
+          ];
+          pushQuad(buf, pL0, pL1, pR1, pR0, 0, 1, 0, horiz / subCount, (hw - curbW) * 2, rgb);
         }
 
-        // 左右两侧混凝土护肩与直扎山坡 2.2m 的基础挡墙裙边
+        // 左右两侧采用连续斜接顶点无缝焊接混凝土护肩与动态扎地基础挡墙裙边，彻底杜绝梯坎弯折处竖向裂隙
         for (const side of [-1, 1] as const) {
-          const inOff = side * (hw - curbW);
-          const outOff = side * hw;
-          const aIn: [number, number, number] = [a[0] + rx * inOff, a[1] + curbH, a[2] + rz * inOff];
-          const aOut: [number, number, number] = [a[0] + rx * outOff, a[1] + curbH, a[2] + rz * outOff];
-          const bOut: [number, number, number] = [b[0] + rx * outOff, b[1] + curbH, b[2] + rz * outOff];
-          const bIn: [number, number, number] = [b[0] + rx * inOff, b[1] + curbH, b[2] + rz * inOff];
+          const inPts = side > 0 ? rightInPts : leftInPts;
+          const outPts = side > 0 ? rightOutPts : leftOutPts;
+          const aIn: [number, number, number] = [inPts[i][0], a[1] + curbH, inPts[i][2]];
+          const aOut: [number, number, number] = [outPts[i][0], a[1] + curbH, outPts[i][2]];
+          const bOut: [number, number, number] = [outPts[i + 1][0], b[1] + curbH, outPts[i + 1][2]];
+          const bIn: [number, number, number] = [inPts[i + 1][0], b[1] + curbH, inPts[i + 1][2]];
           if (side > 0) {
             pushQuad(buf, aIn, bIn, bOut, aOut, 0, 1, 0, horiz, curbW, curbRgb);
           } else {
             pushQuad(buf, aOut, bOut, bIn, aIn, 0, 1, 0, horiz, curbW, curbRgb);
           }
 
-          const aBot: [number, number, number] = [aOut[0], a[1] - skirtDepth, aOut[2]];
-          const bBot: [number, number, number] = [bOut[0], b[1] - skirtDepth, bOut[2]];
+          const aBotY = resolveSkirtBotY(aOut[0], a[1], aOut[2]);
+          const bBotY = resolveSkirtBotY(bOut[0], b[1], bOut[2]);
+          const segSkirtH = Math.max(minSkirtDepth, Math.max(a[1] - aBotY, b[1] - bBotY));
+          const aBot: [number, number, number] = [aOut[0], aBotY, aOut[2]];
+          const bBot: [number, number, number] = [bOut[0], bBotY, bOut[2]];
           if (side > 0) {
-            pushQuad(buf, aOut, bOut, bBot, aBot, rx, 0, rz, horiz, skirtDepth, skirtRgb);
+            pushQuad(buf, aOut, bOut, bBot, aBot, rx, 0, rz, horiz, segSkirtH, skirtRgb);
           } else {
-            pushQuad(buf, bOut, aOut, aBot, bBot, -rx, 0, -rz, horiz, skirtDepth, skirtRgb);
+            pushQuad(buf, bOut, aOut, aBot, bBot, -rx, 0, -rz, horiz, segSkirtH, skirtRgb);
           }
         }
       }

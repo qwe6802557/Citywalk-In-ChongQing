@@ -84,7 +84,7 @@ export class PedestrianCrowdRenderer {
     // 紧贴脚底的 0.62m 接触环境光遮蔽贴片，随坡度法线贴地并在建筑阴影区稳固鞋底落地感
     const shadowGeo = new THREE.PlaneGeometry(0.62, 0.62);
     shadowGeo.rotateX(-Math.PI * 0.5);
-    const shadowMat = createContactShadowMaterial(0.68);
+    const shadowMat = createContactShadowMaterial(0.86);
     this.shadowMesh = new THREE.InstancedMesh(shadowGeo, shadowMat, totalCount);
     this.shadowMesh.renderOrder = 2;
 

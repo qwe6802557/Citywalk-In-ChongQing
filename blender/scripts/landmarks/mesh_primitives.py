@@ -295,6 +295,8 @@ def add_chuan_yu_flying_eave_roof(
     mat_glow: int,
     mat_lantern: int,
     hang_lanterns: bool = True,
+    hang_back_lanterns: bool = True,
+    emit_soffit_glow: bool = True,
 ) -> None:
     """雕刻川渝传统歇山反宇飞檐翘角屋顶，含凹弧屋面、正脊吻兽、檐下洗墙灯带与朱红灯笼"""
 
@@ -380,30 +382,55 @@ def add_chuan_yu_flying_eave_roof(
             mat_timber,
         )
 
-    builder.add_local_box(
-        origin_xy, u_axis, v_axis,
-        u_c, v_c, z_base - 0.24,
-        width_u * 0.96, depth_v * 0.96, 0.22,
-        mat_glow,
-        cap_bottom=True,
-    )
+    if emit_soffit_glow:
+        builder.add_local_box(
+            origin_xy, u_axis, v_axis,
+            u_c, v_c, z_base - 0.24,
+            width_u * 0.96, depth_v * 0.96, 0.22,
+            mat_glow,
+            cap_bottom=True,
+        )
 
     if hang_lanterns:
+        cv_sides = (-1.0, 1.0) if hang_back_lanterns else (1.0,)
         for cu in (-1.0, 1.0):
-            for cv in (-1.0, 1.0):
-                lu = u_c + cu * (hu0 * 0.92)
-                lv = v_c + cv * (hv0 * 0.92)
-                lz = z_base + corner_lift - 1.15
+            for cv in cv_sides:
+                lu = u_c + cu * (hu0 * 0.94)
+                lv = v_c + cv * (hv0 * 0.94)
+                lz = z_base + corner_lift - 1.38
+                # 挂杆直插飞檐底部，外包宽于灯芯的巴渝深木上下帽与四角竖棂，远近视角均清晰呈现雕花宫灯轮廓
                 builder.add_local_box(
                     origin_xy, u_axis, v_axis,
-                    lu, lv, lz + 0.68,
-                    0.12, 0.12, 0.48,
+                    lu, lv, lz + 0.74,
+                    0.14, 0.14, 1.05,
                     mat_timber,
                 )
                 builder.add_local_box(
                     origin_xy, u_axis, v_axis,
-                    lu, lv, lz,
-                    0.62, 0.62, 0.72,
+                    lu, lv, lz + 0.66,
+                    0.74, 0.74, 0.14,
+                    mat_timber,
+                    cap_bottom=True,
+                )
+                builder.add_local_box(
+                    origin_xy, u_axis, v_axis,
+                    lu, lv, lz + 0.10,
+                    0.54, 0.54, 0.56,
                     mat_lantern,
+                    cap_bottom=True,
+                )
+                for ru in (-0.28, 0.28):
+                    for rv in (-0.28, 0.28):
+                        builder.add_local_box(
+                            origin_xy, u_axis, v_axis,
+                            lu + ru, lv + rv, lz + 0.08,
+                            0.09, 0.09, 0.60,
+                            mat_timber,
+                        )
+                builder.add_local_box(
+                    origin_xy, u_axis, v_axis,
+                    lu, lv, lz - 0.04,
+                    0.68, 0.68, 0.14,
+                    mat_timber,
                     cap_bottom=True,
                 )

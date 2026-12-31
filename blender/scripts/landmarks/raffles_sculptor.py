@@ -61,12 +61,56 @@ def sculpt_raffles_city_crystal(
     podium_hf = hfs.get("1307164454")
     podium_top_z = 58.0
     if podium_hf and len(podium_hf["footprint"]) >= 4:
-        pod_fp = [(float(p[0]), float(p[1])) for p in podium_hf["footprint"]]
-        builder.add_extruded_polygon(pod_fp, 8.0, podium_top_z, IDX_EXO, IDX_EXO)
+        raw_pod_fp = [(float(p[0]), float(p[1])) for p in podium_hf["footprint"]]
+        pod_cx = sum(p[0] for p in raw_pod_fp) / len(raw_pod_fp)
+        pod_cy = sum(p[1] for p in raw_pod_fp) / len(raw_pod_fp)
+        xinyi_pts: list[list[float]] = []
+        for rd in spec.get("roads", []):
+            if rd.get("id") == 831047014:
+                xinyi_pts = rd.get("points", [])
+                break
+
+        def closest_on_xinyi(px: float, py: float) -> tuple[float, float, float]:
+            best_d = 1e9
+            best_x = px
+            best_y = py
+            for k in range(len(xinyi_pts) - 1):
+                a, b = xinyi_pts[k], xinyi_pts[k + 1]
+                vx, vy = b[0] - a[0], b[1] - a[1]
+                l2 = vx * vx + vy * vy
+                t = 0.0 if l2 < 1e-6 else max(0.0, min(1.0, ((px - a[0]) * vx + (py - a[1]) * vy) / l2))
+                cx_r = a[0] + vx * t
+                cy_r = a[1] + vy * t
+                d = math.hypot(px - cx_r, py - cy_r)
+                if d < best_d:
+                    best_d = d
+                    best_x = cx_r
+                    best_y = cy_r
+            return (best_d, best_x, best_y)
+
+        # 西侧裙楼角点紧贴信义街弯道时，沿垂直路中线法线方向严格外推至 8.2m 净距，避免沥青切窗并确保外弯挡土墙全线贯通
+        pod_fp: list[tuple[float, float]] = []
+        for px, py in raw_pod_fp:
+            if xinyi_pts:
+                d_road, rx, ry = closest_on_xinyi(px, py)
+                if d_road < 8.2:
+                    nx = px - rx
+                    ny = py - ry
+                    nl = math.hypot(nx, ny)
+                    if nl < 1e-4:
+                        nx, ny = pod_cx - px, pod_cy - py
+                        nl = math.hypot(nx, ny) or 1.0
+                    shift = 8.2 - d_road
+                    pod_fp.append((px + (nx / nl) * shift, py + (ny / nl) * shift))
+                    continue
+            pod_fp.append((px, py))
+
+        # 朝天门两江交汇岸坡低至水面 -3m，裙楼基座直扎水下岩层 -8m 杜绝临江东端悬空
+        builder.add_extruded_polygon(pod_fp, -8.0, podium_top_z, IDX_EXO, IDX_EXO)
         builder.add_extruded_polygon(pod_fp, podium_top_z, podium_top_z + 4.4, IDX_SAIL, IDX_EXO, scale_top=0.90)
         builder.add_extruded_polygon(pod_fp, podium_top_z + 4.4, podium_top_z + 8.2, IDX_EXO, IDX_GLOW, scale_top=0.76)
 
-        cb = [col_bm.verts.new((x, y, 8.0)) for x, y in pod_fp]
+        cb = [col_bm.verts.new((x, y, -8.0)) for x, y in pod_fp]
         ct = [col_bm.verts.new((x, y, podium_top_z + 4.0)) for x, y in pod_fp]
         n_pod = len(pod_fp)
         for i in range(n_pod):
@@ -104,7 +148,7 @@ def sculpt_raffles_city_crystal(
         fp = [(float(p[0]), float(p[1])) for p in thf["footprint"]]
         cx = sum(p[0] for p in fp) / len(fp)
         cy = sum(p[1] for p in fp) / len(fp)
-        z_base = 12.0
+        z_base = -4.0
         n_slices = 28
         n_corners = len(fp)
 

@@ -952,7 +952,7 @@ export class EngineApp {
     const navRoute = this.worldSim.minimap.getNavRouteSnapshot();
     this.worldSim.gpsGuide?.update(
       this.elapsedSeconds,
-      this.worldSim.timeTrial.isActive() ? null : navRoute.target,
+      this.worldSim.timeTrial.isActive() || this.photoMode.isActive() ? null : navRoute.target,
     );
 
     if (this.photoMode.isActive()) {

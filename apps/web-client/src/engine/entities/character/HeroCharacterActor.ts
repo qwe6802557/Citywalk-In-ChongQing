@@ -69,7 +69,7 @@ export class HeroCharacterActor {
     });
 
     // 紧凑贴合鞋底的脚底环境光遮蔽（0.72m），随坡度法线倾转杜绝山城陡坡浮空或宽大双影光斑
-    this.contactShadow = createContactShadowDecal(0.72, 0.72, 0.62);
+    this.contactShadow = createContactShadowDecal(0.86, 0.86, 0.84);
     this.contactShadow.position.y = HeroCharacterActor.FOOT_GROUND_OFFSET_Y + 0.028;
     this.root.add(this.contactShadow);
 

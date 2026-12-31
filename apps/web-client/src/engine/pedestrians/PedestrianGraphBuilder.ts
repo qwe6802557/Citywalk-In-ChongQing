@@ -206,14 +206,14 @@ export class PedestrianObstacleGuard {
           }
         }
         for (const lamp of obstacles.furnitureLayout.lamps) {
-          this.addPointObstacle(lamp.x, lamp.y, lamp.z, 0.62);
+          this.addPointObstacle(lamp.x, lamp.y, lamp.z, 0.94);
         }
         for (const tree of obstacles.furnitureLayout.trees) {
-          this.addPointObstacle(tree.x, tree.y, tree.z, 1.38);
+          this.addPointObstacle(tree.x, tree.y, tree.z, 1.48);
         }
       }
       for (const pole of obstacles.signalPoles) {
-        this.addPointObstacle(pole.x, pole.y, pole.z, 0.58);
+        this.addPointObstacle(pole.x, pole.y, pole.z, 0.88);
       }
       if (obstacles.streetPropObstacles) {
         for (const prop of obstacles.streetPropObstacles) {
@@ -873,10 +873,12 @@ export function buildPedestrianWalkGraph(
                 continue;
               }
               const terrY = groundHit ? groundHit.y : sampleTerrainY(wx, wz);
-              // 收紧非石阶人行道允许坡度至 20.7°（normalY >= 0.935），彻底杜绝行人在陡绿草坡上横穿行走
-              const slopeOk = groundHit ? groundHit.normalY >= 0.935 : true;
+              // 50m 以上硬化城区台地放行缓坡（normalY >= 0.945）；50m 以下绿坡崖壁带严格限平地亲水步道（normalY >= 0.978），杜绝行人踩陡草坡
+              const minNormalY = terrY >= 49.5 ? 0.945 : 0.978;
+              const maxRelY = terrY >= 49.5 ? 0.85 : 0.65;
+              const slopeOk = groundHit ? groundHit.normalY >= minNormalY : false;
               const relY = terrY - pt[1];
-              if (!slopeOk || terrY <= pack.waterY + 1.6 || relY < -1.25 || relY > 1.25) {
+              if (!slopeOk || terrY <= pack.waterY + 1.6 || relY < -maxRelY || relY > maxRelY) {
                 continue;
               }
               wy = terrY;
