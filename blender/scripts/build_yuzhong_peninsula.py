@@ -39,11 +39,29 @@ RAW_GLB_OUT_PATH = REPO_ROOT / "blender" / "raw-exports" / "yuzhong_0_0_raw.glb"
 PUBLIC_META_PATH = REPO_ROOT / "apps" / "web-client" / "public" / "chunks" / "yuzhong_0_0.meta.json"
 
 
-def build_and_export() -> dict:
+def build_and_export(*, overwrite_meta: bool = False) -> dict:
+    """重烘渝中区块，只有明确指定时才允许覆盖与生成源不一致的手调数据。"""
     spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
     meta = spec["meta"]
     half_extent = float(meta["halfExtent"])
     water_z = float(meta["waterZ"])
+    web_meta = build_web_chunk_meta(meta, water_z, half_extent)
+
+    # 在清场和保存模型前检查差异，避免元数据冲突留下半套新资产。
+    write_meta = overwrite_meta or not PUBLIC_META_PATH.exists()
+    if not write_meta:
+        published = json.loads(PUBLIC_META_PATH.read_text(encoding="utf-8"))
+        if not isinstance(published, dict):
+            raise ValueError(f"{PUBLIC_META_PATH.name} 的根节点必须是 JSON 对象")
+        changed = sorted(
+            key for key in published.keys() | web_meta.keys()
+            if key not in published or key not in web_meta or published[key] != web_meta[key]
+        )
+        if changed:
+            raise ValueError(
+                f"{PUBLIC_META_PATH.name} 的 {', '.join(changed)} 与生成源不一致。"
+                "请核对 GIS 数据和 build_web_chunk_meta，确认覆盖时可追加 -- --overwrite-meta。"
+            )
 
     clear_previous_generated_scene()
 
@@ -295,9 +313,10 @@ def build_and_export() -> dict:
         o.hide_viewport = True
     bpy.ops.wm.save_mainfile()
 
-    web_meta = build_web_chunk_meta(meta, water_z, half_extent)
-    PUBLIC_META_PATH.parent.mkdir(parents=True, exist_ok=True)
-    PUBLIC_META_PATH.write_text(json.dumps(web_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    if write_meta:
+        PUBLIC_META_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with PUBLIC_META_PATH.open("w" if overwrite_meta else "x", encoding="utf-8") as output:
+            json.dump(web_meta, output, ensure_ascii=False, indent=2)
 
     return {
         "blendFile": str(BLEND_SAVE_PATH),
@@ -312,5 +331,6 @@ def build_and_export() -> dict:
 
 
 if __name__ == "__main__":
-    summary = build_and_export()
+    args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    summary = build_and_export(overwrite_meta="--overwrite-meta" in args)
     print("[blender-yuzhong] Export complete:", json.dumps(summary, ensure_ascii=False))

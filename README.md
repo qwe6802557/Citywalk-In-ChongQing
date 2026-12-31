@@ -75,6 +75,20 @@ npm run gis:fetch
 npm run gis:preprocess
 ```
 
+GIS 预处理会在地形整平后恢复已验收的嘉陵江滨江路单向宽度、李子坝入桥口节点和来福士裙房雷达轮廓。道路或信义街精调契约发生变化时会显式报错，避免重新拉取 OSM 后静默覆盖手调数据。
+
+### 渝中半岛重烘
+
+准备好 GIS 缓存后，在仓库根目录执行以下命令。若 Blender 未加入 PATH，请将 `blender` 换成本机可执行文件路径。
+
+```bash
+blender --background --factory-startup --python-exit-code 1 --python blender/scripts/build_yuzhong_peninsula.py
+```
+
+脚本会重建场景和原始 GLB，首次导出时生成 `yuzhong_0_0.meta.json`。
+
+街区、固定观景点及沧白路人车落点在 [build_web_chunk_meta](blender/scripts/peninsula/scene_and_materials.py) 中维护。已有元数据与生成结果相同时保留原文件，有差异时脚本会在清场前报出字段并停止。核对手调值和 GIS 输入后，若确认采用生成结果，在命令末尾追加 `-- --overwrite-meta`。
+
 ## 默认操控键位（渝中半岛真实高差与精雕核心地标）
 
 - **点击画面**：锁定鼠标指针开启自由环视第三人称相机（`ESC` 释放鼠标）

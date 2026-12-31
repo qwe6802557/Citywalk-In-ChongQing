@@ -28,6 +28,55 @@ EXCLUDED_UNDERPASS_ROAD_IDS = {
     818780576,
 }
 
+# 手调道路节点的雷达层级锚点与道路几何分别维护，避免重算覆盖精调值。
+RADAR_AVG_Y_REFINEMENTS = {
+    672167671: 19.4,
+    831047009: 15.8,
+    831047039: 23.5,
+}
+
+
+def apply_manual_gis_refinements(roads_out: list[dict]) -> None:
+    """恢复已验收的道路宽度与李子坝入桥口精调节点。"""
+    road_by_id = {road["id"]: road for road in roads_out}
+    expected = {
+        672167671: {"name": "嘉陵江滨江路", "kind": "primary", "bridge": False, "oneway": True},
+        831047009: {"name": "嘉陵江滨江路", "kind": "primary", "bridge": True, "oneway": True},
+        831047039: {"name": "嘉陵江滨江路", "kind": "primary", "bridge": False, "oneway": True},
+    }
+    if set(RADAR_AVG_Y_REFINEMENTS) != set(expected):
+        raise ValueError("嘉陵江滨江路雷达高程精调契约与道路集合不一致")
+
+    for road_id, contract in expected.items():
+        road = road_by_id.get(road_id)
+        if road is None:
+            raise ValueError(f"GIS 精调道路 {road_id} 不存在")
+        for key, value in contract.items():
+            if road[key] != value:
+                raise ValueError(f"GIS 精调道路 {road_id} 的 {key} 不符合契约")
+
+    ground_west = road_by_id[672167671]
+    ground_east = road_by_id[831047039]
+    bridge_west = road_by_id[831047009]
+    expected_point_counts = {672167671: 22, 831047009: 16, 831047039: 24}
+    for road_id, point_count in expected_point_counts.items():
+        if len(road_by_id[road_id]["points"]) != point_count:
+            raise ValueError(f"GIS 精调道路 {road_id} 的节点数量不符合契约")
+
+    source_bridge_head = [-293.19, 178.76, 13.06]
+    if (
+        ground_west["points"][0] != source_bridge_head
+        or bridge_west["points"][-1] != source_bridge_head
+    ):
+        raise ValueError("嘉陵江滨江路入桥口原始共享节点不符合契约")
+
+    bridge_head = [-292.0, 180.4, 14.1]
+    ground_west["width"] = 6.4
+    ground_west["points"][0] = bridge_head[:]
+    ground_west["points"][1] = [-305.5, 176.9, 14.1]
+    bridge_west["points"][-1] = bridge_head[:]
+    ground_east["width"] = 6.4
+
 
 def _seg_dir_2d(pts_list: list[list[float]], idx: int) -> tuple[float, float]:
     i0 = max(0, idx - 1)

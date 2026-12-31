@@ -15,6 +15,8 @@ from .terrarium_dtm import (
     polygon_signed_area,
     sample_dtm_grid,
 )
+from .raffles_geometry import refine_raffles_podium_footprint
+from .road_network_processor import RADAR_AVG_Y_REFINEMENTS
 
 # 由 Blender 精细化地标雕刻模块接管的 OSM 建筑 ID（从通用粗模合批中剔除，杜绝面片重叠）
 HERO_BUILDING_IDS = {
@@ -54,6 +56,14 @@ RADAR_TIER_MAP = {
     "pedestrian": 2,
     "steps": 3,
 }
+
+
+def _sequential_mean(values: list[float]) -> float:
+    """显式顺序累加，保持不同 Python 版本的雷达舍入结果一致。"""
+    total = 0.0
+    for value in values:
+        total += value
+    return total / len(values)
 
 
 def extract_buildings_and_grade_dtm(
@@ -384,7 +394,10 @@ def build_radar_pack(
                     continue
             pts_three.append([x3, y3, z3])
         if len(pts_three) >= 2:
-            avg_y = round(sum(p[1] for p in pts_three) / len(pts_three), 1)
+            if rd["id"] in RADAR_AVG_Y_REFINEMENTS:
+                avg_y = RADAR_AVG_Y_REFINEMENTS[rd["id"]]
+            else:
+                avg_y = round(_sequential_mean([p[1] for p in pts_three]), 1)
             radar_roads.append({
                 "id": rd["id"],
                 "name": rd["name"],
@@ -400,8 +413,8 @@ def build_radar_pack(
     for b in buildings_out:
         fp = b["footprint"]
         pts_xz = [[round(p[0], 1), round(-p[1], 1)] for p in fp]
-        cx3 = round(sum(p[0] for p in pts_xz) / len(pts_xz), 1)
-        cz3 = round(sum(p[1] for p in pts_xz) / len(pts_xz), 1)
+        cx3 = round(_sequential_mean([p[0] for p in pts_xz]), 1)
+        cz3 = round(_sequential_mean([p[1] for p in pts_xz]), 1)
         radar_buildings.append({
             "hero": False,
             "y": round(float(b["baseZ"]) + 5.0, 1),
@@ -414,9 +427,35 @@ def build_radar_pack(
         if wid == 661717188:
             continue
         fp = hf["footprint"]
-        pts_xz = [[round(p[0], 1), round(-p[1], 1)] for p in fp]
-        cx3 = round(sum(p[0] for p in pts_xz) / len(pts_xz), 1)
-        cz3 = round(sum(p[1] for p in pts_xz) / len(pts_xz), 1)
+        if wid == 1307164454:
+            xinyi_road = next(
+                (
+                    road
+                    for road in roads_out
+                    if road["id"] == 831047014
+                ),
+                None,
+            )
+            if xinyi_road is None:
+                raise ValueError("来福士裙房精调需要信义街道路 831047014")
+            if (
+                xinyi_road["name"] != "信义街"
+                or xinyi_road["kind"] != "secondary"
+                or xinyi_road["bridge"]
+                or not xinyi_road["oneway"]
+            ):
+                raise ValueError("信义街道路 831047014 不符合来福士裙房精调契约")
+            xinyi_points = [
+                [round(point[0], 1), round(point[1], 1)] for point in xinyi_road["points"]
+            ]
+            refined_fp = refine_raffles_podium_footprint(fp, xinyi_points)
+            pts_xz = [[round(point[0], 2), round(-point[1], 2)] for point in refined_fp]
+            cx3 = round(_sequential_mean([point[0] for point in fp]), 1)
+            cz3 = round(_sequential_mean([-point[1] for point in fp]), 1)
+        else:
+            pts_xz = [[round(p[0], 1), round(-p[1], 1)] for p in fp]
+            cx3 = round(_sequential_mean([p[0] for p in pts_xz]), 1)
+            cz3 = round(_sequential_mean([p[1] for p in pts_xz]), 1)
         radar_buildings.append({
             "hero": True,
             "y": round(float(hf["medGroundZ"]), 1),

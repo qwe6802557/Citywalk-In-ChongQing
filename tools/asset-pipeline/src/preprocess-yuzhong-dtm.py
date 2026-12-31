@@ -17,7 +17,7 @@ from dtm.city_exports_builder import (
     extract_buildings_and_grade_dtm,
     find_safe_spawn_pose,
 )
-from dtm.road_network_processor import extract_and_refine_roads
+from dtm.road_network_processor import apply_manual_gis_refinements, extract_and_refine_roads
 from dtm.terrarium_dtm import (
     COL_GRID_N,
     ELEVATION_DATUM,
@@ -71,6 +71,8 @@ def main() -> None:
             drivable_indices,
         )
     )
+    # 保持既有地形整平采样结果不变，只修正导出的道路宽度与入桥口节点。
+    apply_manual_gis_refinements(roads_out)
     spawn = find_safe_spawn_pose(roads_out, buildings_out, hero_footprints, graded_dtm)
     monorails_out, transit_lines_web = build_transit_splines(roads_out)
 
