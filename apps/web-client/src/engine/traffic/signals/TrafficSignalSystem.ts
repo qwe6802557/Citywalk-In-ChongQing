@@ -44,6 +44,7 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
   private redLensMesh: THREE.InstancedMesh | null = null;
   private amberLensMesh: THREE.InstancedMesh | null = null;
   private greenLensMesh: THREE.InstancedMesh | null = null;
+  private shadowProxyMesh: THREE.Mesh | null = null;
 
   private redMat: THREE.MeshStandardMaterial | null = null;
   private amberMat: THREE.MeshStandardMaterial | null = null;
@@ -149,9 +150,9 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
     for (const mesh of allMeshes) {
       mesh.frustumCulled = false;
     }
-    this.poleMesh.castShadow = true;
+    this.poleMesh.castShadow = false;
     this.poleMesh.receiveShadow = true;
-    this.housingMesh.castShadow = true;
+    this.housingMesh.castShadow = false;
 
     const pos = new THREE.Vector3();
     const quat = new THREE.Quaternion();
@@ -184,6 +185,7 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
       this.amberLensMesh,
       this.greenLensMesh,
     );
+    this.buildSignalShadowProxy(scene);
 
     this.disposables.push(
       geos.pole,
@@ -327,10 +329,94 @@ export class TrafficSignalSystem implements TrafficSignalQuery {
   }
 
   public dispose(): void {
+    this.shadowProxyMesh?.removeFromParent();
+    this.shadowProxyMesh = null;
     for (const item of this.disposables) {
       item.dispose();
     }
     this.disposables.length = 0;
+  }
+
+  /** 将全城 L 型悬臂交通信号灯杆与灯箱烘焙为单次 Draw Call 静态仅阴影网格，补齐 WebGPU 方向影 */
+  private buildSignalShadowProxy(scene: THREE.Scene): void {
+    if (this.poles.length === 0) {
+      return;
+    }
+    const mast = new THREE.CylinderGeometry(0.10, 0.15, 6.2, 6, 1);
+    mast.translate(0, 3.0, 0);
+    const arm = new THREE.BoxGeometry(3.65, 0.15, 0.15);
+    arm.translate(-1.8, 5.58, 0);
+    const box = new THREE.BoxGeometry(1.42, 0.52, 0.30);
+    box.translate(-2.45, 5.58, 0.12);
+    const tpls = [mast, arm, box];
+
+    let totalVerts = 0;
+    let totalIndices = 0;
+    for (const g of tpls) {
+      totalVerts += g.getAttribute('position').count * this.poles.length;
+      totalIndices += (g.index ? g.index.count : g.getAttribute('position').count) * this.poles.length;
+    }
+
+    const positions = new Float32Array(totalVerts * 3);
+    const indices = new Uint32Array(totalIndices);
+    let vCursor = 0;
+    let iCursor = 0;
+
+    for (let i = 0; i < this.poles.length; i += 1) {
+      const p = this.poles[i];
+      const c = Math.cos(p.yaw);
+      const s = Math.sin(p.yaw);
+      for (let k = 0; k < tpls.length; k += 1) {
+        const tpl = tpls[k];
+        const srcPos = tpl.getAttribute('position');
+        const baseV = vCursor;
+        for (let v = 0; v < srcPos.count; v += 1) {
+          const lx = srcPos.getX(v);
+          const ly = srcPos.getY(v);
+          const lz = srcPos.getZ(v);
+          positions[vCursor * 3] = p.x + lx * c + lz * s;
+          positions[vCursor * 3 + 1] = p.y + ly;
+          positions[vCursor * 3 + 2] = p.z - lx * s + lz * c;
+          vCursor += 1;
+        }
+        if (tpl.index) {
+          for (let ii = 0; ii < tpl.index.count; ii += 1) {
+            indices[iCursor] = baseV + tpl.index.getX(ii);
+            iCursor += 1;
+          }
+        } else {
+          for (let ii = 0; ii < srcPos.count; ii += 1) {
+            indices[iCursor] = baseV + ii;
+            iCursor += 1;
+          }
+        }
+      }
+    }
+    for (const g of tpls) {
+      g.dispose();
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(totalVerts * 2), 2));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+
+    const mat = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: false,
+      shadowSide: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = 'Traffic_Signal_ShadowProxy';
+    mesh.castShadow = true;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+    this.shadowProxyMesh = mesh;
+    this.disposables.push(geo, mat);
   }
 
   private evaluatePhase(cycleTime: number, group: SignalAxisGroup): SignalColorState {

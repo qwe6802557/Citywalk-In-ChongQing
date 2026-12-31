@@ -915,10 +915,13 @@ export class ChongqingStreetLifeBuilder {
       g.dispose();
     }
 
+    const totalShadowVerts = hv + kv + sv;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(totalShadowVerts * 2), 2));
     geo.setIndex(new THREE.BufferAttribute(indices, 1));
     geo.computeVertexNormals();
+    geo.computeBoundingBox();
     geo.computeBoundingSphere();
 
     const mat = new THREE.MeshBasicMaterial({

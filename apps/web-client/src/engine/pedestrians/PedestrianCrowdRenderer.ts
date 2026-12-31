@@ -25,6 +25,7 @@ export class PedestrianCrowdRenderer {
   private umbrellaMesh: THREE.InstancedMesh | null = null;
   private shadowMesh: THREE.InstancedMesh | null = null;
   private farShadowMesh: THREE.Mesh | null = null;
+  private farShadowGeo: THREE.BufferGeometry | null = null;
   private farShadowPosAttr: THREE.BufferAttribute | null = null;
   private readonly disposables: Array<{ dispose: () => void }> = [];
 
@@ -131,7 +132,19 @@ export class PedestrianCrowdRenderer {
     const farShadowPosAttr = new THREE.BufferAttribute(shadowPositions, 3);
     farShadowPosAttr.setUsage(THREE.DynamicDrawUsage);
     farShadowGeo.setAttribute('position', farShadowPosAttr);
+    // 补全 normal 与 uv 属性，满足 Three.js WebGPU 阴影覆盖通道完整顶点管线要求
+    farShadowGeo.setAttribute(
+      'normal',
+      new THREE.BufferAttribute(new Float32Array(maxSlots * vertsPerSlot * 3), 3),
+    );
+    farShadowGeo.setAttribute(
+      'uv',
+      new THREE.BufferAttribute(new Float32Array(maxSlots * vertsPerSlot * 2), 2),
+    );
     farShadowGeo.setIndex(new THREE.BufferAttribute(shadowIndices, 1));
+    farShadowGeo.computeVertexNormals();
+    farShadowGeo.computeBoundingBox();
+    farShadowGeo.computeBoundingSphere();
     const farShadowMat = new THREE.MeshBasicMaterial({
       colorWrite: false,
       depthWrite: false,
@@ -143,6 +156,7 @@ export class PedestrianCrowdRenderer {
     farShadowMesh.receiveShadow = false;
     farShadowMesh.frustumCulled = false;
     this.farShadowMesh = farShadowMesh;
+    this.farShadowGeo = farShadowGeo;
     this.farShadowPosAttr = farShadowPosAttr;
 
     scene.add(...all, farShadowMesh);
@@ -328,17 +342,19 @@ export class PedestrianCrowdRenderer {
       }
     }
 
-    if (farShadowArr && this.farShadowPosAttr) {
+    if (farShadowArr && this.farShadowPosAttr && this.farShadowGeo) {
       const strideFloats = PedestrianCrowdRenderer.VERTS_PER_SHADOW_SLOT * 3;
+      const parkY = focusPos.y - 45;
       for (let s = farShadowSlot; s < PedestrianCrowdRenderer.MAX_FAR_SHADOW_SLOTS; s += 1) {
         const base = s * strideFloats;
         for (let k = 0; k < PedestrianCrowdRenderer.VERTS_PER_SHADOW_SLOT; k += 1) {
-          farShadowArr[base + k * 3] = 0;
-          farShadowArr[base + k * 3 + 1] = -9999;
-          farShadowArr[base + k * 3 + 2] = 0;
+          farShadowArr[base + k * 3] = focusPos.x;
+          farShadowArr[base + k * 3 + 1] = parkY;
+          farShadowArr[base + k * 3 + 2] = focusPos.z;
         }
       }
       this.farShadowPosAttr.needsUpdate = true;
+      this.farShadowGeo.computeVertexNormals();
     }
 
     this.torsoMesh.instanceMatrix.needsUpdate = true;
@@ -358,6 +374,7 @@ export class PedestrianCrowdRenderer {
   public dispose(): void {
     this.farShadowMesh?.removeFromParent();
     this.farShadowMesh = null;
+    this.farShadowGeo = null;
     this.farShadowPosAttr = null;
     for (const item of this.disposables) {
       item.dispose();

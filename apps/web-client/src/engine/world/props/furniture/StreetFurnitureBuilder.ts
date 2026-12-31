@@ -544,8 +544,11 @@ export class StreetFurnitureBuilder {
 
     const proxyGeo = new THREE.BufferGeometry();
     proxyGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    // Three.js WebGPU 阴影深度覆盖通道要求几何体完备 position/normal/uv 与包围盒，缺失 uv 会导致整批阴影被静默跳过
+    proxyGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(totalVerts * 2), 2));
     proxyGeo.setIndex(new THREE.BufferAttribute(indices, 1));
     proxyGeo.computeVertexNormals();
+    proxyGeo.computeBoundingBox();
     proxyGeo.computeBoundingSphere();
 
     const proxyMat = new THREE.MeshBasicMaterial({
