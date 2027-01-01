@@ -488,14 +488,28 @@ def build_radar_pack(
 
     raw_connections: list[tuple[int, int, int, int]] = []
     protected_by_road: dict[int, set[int]] = {}
+    externally_connected_ids: set[int] = set()
     if road_meta is not None:
         raw_connections, protected_by_road = _collect_verified_raw_connections(roads_out, road_meta)
+        for wid_a, _, wid_b, _ in raw_connections:
+            if wid_a != wid_b:
+                externally_connected_ids.add(wid_a)
+                externally_connected_ids.add(wid_b)
 
     radar_roads = []
     radar_road_by_id: dict[int, dict] = {}
     orig_to_radar_idx: dict[int, dict[int, int]] = {}
     for rd in roads_out:
         wid = rd["id"]
+        # 剔除因拉取管线排除 footway 而悬空孤立的无名高架梯坎残段，避免雷达伪线与步行导航误吸附
+        if (
+            road_meta is not None
+            and rd["kind"] == "steps"
+            and rd.get("bridge")
+            and not rd.get("name")
+            and wid not in externally_connected_ids
+        ):
+            continue
         pts_src = rd["points"]
         protected = protected_by_road.get(wid, set())
         pts_three: list[list[float]] = []

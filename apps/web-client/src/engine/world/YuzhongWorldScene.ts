@@ -382,10 +382,25 @@ export class YuzhongWorldScene {
       throw new Error('高精黄桷树、屋顶套件或街头烟火道具几何资产尚未加载完成');
     }
     const allViewpoints = this.getViewpoints();
+    // 出生点与初始座驾同样需要保留镜头与树冠/灯杆净空，避免移除孤立幽灵路网残段后黄桷树遮挡开场机位
+    const furnitureClearancePoints: LandmarkViewpoint[] = [
+      ...allViewpoints,
+      {
+        id: 'spawn',
+        label: '出生点',
+        x: this.meta.spawn.x,
+        y: this.meta.spawn.y,
+        z: this.meta.spawn.z,
+        yaw: this.meta.spawn.yaw,
+        vehicleX: this.meta.spawn.vehicleX,
+        vehicleY: this.meta.spawn.vehicleY,
+        vehicleZ: this.meta.spawn.vehicleZ,
+      },
+    ];
     const furnitureLayout = this.streetFurniture.build(
       scene,
       pack,
-      allViewpoints,
+      furnitureClearancePoints,
       sampleTerrainY,
       this.currentPreset,
       this.foliageGeometries,

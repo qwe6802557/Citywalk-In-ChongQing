@@ -220,6 +220,16 @@ async function main() {
   assert.equal(hasRoadPairConn(pack.roadConnections, 809713498, 1416968837), true, '降采样受保护共享节点 809713498<->1416968837 必须保留');
   assert.equal(hasRoadPairConn(pack.roadConnections, 831047006, 1417501987), true, '降采样受保护共享节点 831047006<->1417501987 必须保留');
   assert.equal(hasRoadPairConn(pack.roadConnections, 1418261456, 1418261455), true, '降采样受保护共享节点 1418261456<->1418261455 必须保留');
+  const isolatedOverpassStepsIds = [
+    847288602, 847288603, 950173497, 950173498, 950173499,
+    950173500, 1416968855, 1416968856, 1418261461, 1418261467,
+  ];
+  for (const ghostId of isolatedOverpassStepsIds) {
+    assert.equal(roadById.has(ghostId), false, `孤立悬空无名梯坎残段 ${ghostId} 不应导出至雷达路网`);
+  }
+  assert.equal(roadById.has(312090245), true, '具名阶梯 十八梯 必须保留');
+  assert.equal(roadById.has(847288619), true, '已连通梯坎 847288619 必须保留');
+
   assert.equal(hasConn(connSet, 1358370847, 0, 1358370847, roadById.get(1358370847).pts.length - 1), true, '解放碑广场闭合环路必须自闭环');
 
   assert.throws(() => new RoadGraphNavigator([makeRoad(1, 'bad', 1, true, [[0, 0, 0], [10, 0, 0]], { onewayDir: 2 })]), /onewayDir/);
@@ -577,6 +587,9 @@ async function main() {
       walk: wk.status === 'reached' ? Number(wk.distanceMeters.toFixed(1)) : wk.reason,
     };
   }
+  assert.equal(typeof spawnReport.jiefangbei.walk, 'number', '出生点步行至解放碑必须可达');
+  assert.equal(typeof spawnReport.qiansimen.walk, 'number', '出生点步行至千厮门必须可达');
+  assert.equal(typeof spawnReport.hongyadong.walk, 'number', '出生点步行至洪崖洞必须可达');
 
   console.log(JSON.stringify({
     ok: true,
