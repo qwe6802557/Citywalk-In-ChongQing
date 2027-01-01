@@ -174,7 +174,10 @@ def extract_and_refine_roads(
         end_nid = clipped_pairs[-1][0]
 
         is_bridge = tags.get("bridge") in ("yes", "viaduct")
-        is_oneway = str(tags.get("oneway", "")).lower() in ("yes", "1", "-1")
+        oneway_tag = str(tags.get("oneway", "")).strip().lower()
+        is_roundabout = tags.get("junction") in ("roundabout", "circular")
+        is_oneway = oneway_tag in ("yes", "1", "-1") or (is_roundabout and oneway_tag != "no")
+        oneway_dir = -1 if oneway_tag == "-1" else 1
         name = tags.get("name", "")
         layer = max(0, int(str(tags.get("layer", "0")).split(";")[0].strip() or "0"))
 
@@ -269,7 +272,7 @@ def extract_and_refine_roads(
                 z_val = sample_dtm_grid(dtm, px, py) + 0.55
                 pts_3d.append([round(px, 2), round(py, 2), round(z_val, 2)])
 
-        roads_out.append({
+        road_entry = {
             "id": wid,
             "name": name,
             "kind": hw,
@@ -277,7 +280,11 @@ def extract_and_refine_roads(
             "oneway": is_oneway,
             "width": round(width_m, 2),
             "points": pts_3d,
-        })
+        }
+        # 保留原始共享几何点序，仅对 OSM oneway=-1 标注反向通行方向
+        if is_oneway and oneway_dir == -1:
+            road_entry["onewayDir"] = -1
+        roads_out.append(road_entry)
         road_meta.append({
             "layer": layer,
             "start_nid": start_nid,
@@ -287,7 +294,7 @@ def extract_and_refine_roads(
 
     _align_parallel_bridge_decks(roads_out, road_meta)
     _stitch_bridge_and_ramp_endpoints(roads_out, road_meta, dtm)
-    _connect_qiansimen_approach_ramps(roads_out, dtm)
+    _connect_qiansimen_approach_ramps(roads_out, dtm, road_meta)
     drivable_indices = _enforce_clearances_welds_and_slopes(roads_out, road_meta, water_rel_z)
     return roads_out, road_meta, drivable_indices
 
@@ -495,9 +502,18 @@ def _stitch_bridge_and_ramp_endpoints(
                 pts[k][2] = round(max(gz + 0.55, z0 * (1.0 - frac) + z1 * frac), 2)
 
 
-def _connect_qiansimen_approach_ramps(roads_out: list[dict], dtm: list[list[float]]) -> None:
-    """贯通千厮门大桥南北引道并保留 28~32m 等高分流/汇入净空段"""
+def _connect_qiansimen_approach_ramps(
+    roads_out: list[dict],
+    dtm: list[list[float]],
+    road_meta: list[dict] | None = None,
+) -> None:
+    """贯通千厮门大桥南北引道，同步维护 OSM 节点索引并记录显式人工衔接关系"""
     road_by_id = {rd["id"]: rd for rd in roads_out}
+    meta_by_id = (
+        {rd["id"]: meta for rd, meta in zip(roads_out, road_meta)}
+        if road_meta is not None
+        else {}
+    )
     if 345984423 in road_by_id and 345984422 in road_by_id:
         r_s = road_by_id[345984423]
         r_target = road_by_id[345984422]
@@ -508,6 +524,15 @@ def _connect_qiansimen_approach_ramps(roads_out: list[dict], dtm: list[list[floa
             for k in range(3)
         ]
         r_s["points"] = bridge_prefix + r_s["points"]
+        if 345984423 in meta_by_id:
+            prefix_len = len(bridge_prefix)
+            meta_s = meta_by_id[345984423]
+            meta_s["node_pt_indices"] = {
+                nid: pi + prefix_len for nid, pi in meta_s["node_pt_indices"].items()
+            }
+            meta_s.setdefault("explicit_joins", []).append(
+                (345984422, len(r_target["points"]) - 1, 0)
+            )
         pts_s = r_s["points"]
         z_end = pts_s[-1][2]
         tot_s = sum(
@@ -526,12 +551,21 @@ def _connect_qiansimen_approach_ramps(roads_out: list[dict], dtm: list[list[floa
     if 345984418 in road_by_id and 819801616 in road_by_id:
         r_nl = road_by_id[345984418]
         pts_nl = r_nl["points"]
+        pts_616 = road_by_id[819801616]["points"]
         sx, sy, _ = pts_nl[0]
-        best_pt = min(
-            road_by_id[819801616]["points"],
-            key=lambda p: math.hypot(p[0] - sx, p[1] - sy),
+        best_idx = min(
+            range(len(pts_616)),
+            key=lambda i: math.hypot(pts_616[i][0] - sx, pts_616[i][1] - sy),
         )
+        best_pt = pts_616[best_idx]
         pts_nl[0] = [best_pt[0], best_pt[1], best_pt[2]]
+        if 345984418 in meta_by_id:
+            meta_nl = meta_by_id[345984418]
+            # 起点已吸附至北滨一路既有节点，移除失效的原 OSM 节点索引并改为显式衔接
+            meta_nl["node_pt_indices"] = {
+                nid: pi for nid, pi in meta_nl["node_pt_indices"].items() if pi != 0
+            }
+            meta_nl.setdefault("explicit_joins", []).append((819801616, best_idx, 0))
         z_land = best_pt[2]
         z_hi = pts_nl[-1][2]
         tot_nl = sum(
@@ -550,12 +584,18 @@ def _connect_qiansimen_approach_ramps(roads_out: list[dict], dtm: list[list[floa
     if 345984424 in road_by_id and 819801616 in road_by_id:
         r_nr = road_by_id[345984424]
         pts_nr = r_nr["points"]
+        pts_616 = road_by_id[819801616]["points"]
         ex, ey, _ = pts_nr[-1]
-        best_pt = min(
-            road_by_id[819801616]["points"],
-            key=lambda p: math.hypot(p[0] - ex, p[1] - ey),
+        best_idx = min(
+            range(len(pts_616)),
+            key=lambda i: math.hypot(pts_616[i][0] - ex, pts_616[i][1] - ey),
         )
+        best_pt = pts_616[best_idx]
         pts_nr.append([best_pt[0], best_pt[1], best_pt[2]])
+        if 345984424 in meta_by_id:
+            meta_by_id[345984424].setdefault("explicit_joins", []).append(
+                (819801616, best_idx, len(pts_nr) - 1)
+            )
         z_hi = pts_nr[0][2]
         z_land = best_pt[2]
         tot_nr = sum(

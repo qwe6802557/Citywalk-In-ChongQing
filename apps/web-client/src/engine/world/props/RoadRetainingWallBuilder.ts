@@ -175,7 +175,108 @@ export function computeEffectiveRoadEdgeOffsets(
   const rightHw = new Float32Array(n);
   leftHw.fill(halfW);
   rightHw.fill(halfW);
-  if (road.bridge || n < 2) {
+  if (n < 2) {
+    return { leftHw, rightHw, hasEndpointTaper: false };
+  }
+  if (road.bridge) {
+    // 同步 Blender 共端小夹角高架桥梁分叉高幅内缘退让（road_ribbon_builder.py），避免车流与标线越入低幅分叉口
+    const firstPt = pts[0];
+    const lastPt = pts[n - 1];
+    const forkBridges: Array<{ hw: number; pts: Array<[number, number, number]>; connX: number; connZ: number }> = [];
+    for (const o of allRoads) {
+      if (o.id === road.id || !o.bridge || o.pts.length < 2) continue;
+      const oFirst = o.pts[0];
+      const oLast = o.pts[o.pts.length - 1];
+      for (const [myEnd, myNext] of [
+        [firstPt, pts[1]],
+        [lastPt, pts[n - 2]],
+      ] as const) {
+        for (const [oEnd, oNext] of [
+          [oFirst, o.pts[1]],
+          [oLast, o.pts[o.pts.length - 2]],
+        ] as const) {
+          if (Math.hypot(myEnd[0] - oEnd[0], myEnd[2] - oEnd[2]) < 1.8 && Math.abs(myEnd[1] - oEnd[1]) < 1.2) {
+            const ax = myNext[0] - myEnd[0];
+            const az = myNext[2] - myEnd[2];
+            const bx = oNext[0] - oEnd[0];
+            const bz = oNext[2] - oEnd[2];
+            const al = Math.hypot(ax, az);
+            const bl = Math.hypot(bx, bz);
+            if (al > 1e-4 && bl > 1e-4 && (ax * bx + az * bz) / (al * bl) > 0.82) {
+              forkBridges.push({ hw: getRoadHalfWidth(o), pts: o.pts, connX: myEnd[0], connZ: myEnd[2] });
+            }
+          }
+        }
+      }
+    }
+    if (forkBridges.length > 0) {
+      for (let i = 0; i < n; i += 1) {
+        const cx = pts[i][0];
+        const cy = pts[i][1];
+        const cz = pts[i][2];
+        const dx = i === 0 ? pts[1][0] - pts[0][0] : i === n - 1 ? pts[n - 1][0] - pts[n - 2][0] : pts[i + 1][0] - pts[i - 1][0];
+        const dz = i === 0 ? pts[1][2] - pts[0][2] : i === n - 1 ? pts[n - 1][2] - pts[n - 2][2] : pts[i + 1][2] - pts[i - 1][2];
+        const tLen = Math.hypot(dx, dz);
+        if (tLen < 1e-5) continue;
+        const rightX = -dz / tLen;
+        const rightZ = dx / tLen;
+        for (const fb of forkBridges) {
+          if (Math.hypot(cx - fb.connX, cz - fb.connZ) > 34.0) continue;
+          let bestDist = Infinity;
+          let bestOx = 0;
+          let bestOy = cy;
+          let bestOz = 0;
+          for (let k = 0; k < fb.pts.length - 1; k += 1) {
+            const a = fb.pts[k];
+            const b = fb.pts[k + 1];
+            const { distSq, t } = distSqToSegXZ(cx, cz, a[0], a[2], b[0], b[2]);
+            if (distSq < bestDist) {
+              bestDist = distSq;
+              bestOx = a[0] + (b[0] - a[0]) * t;
+              bestOy = a[1] + (b[1] - a[1]) * t;
+              bestOz = a[2] + (b[2] - a[2]) * t;
+            }
+          }
+          const cDist = Math.sqrt(bestDist);
+          const dzH = cy - bestOy;
+          if (dzH < -0.05 || dzH >= 4.0) continue;
+          let toX = bestOx - cx;
+          let toZ = bestOz - cz;
+          if (Math.abs(dzH) <= 0.02 && Math.hypot(cx - fb.connX, cz - fb.connZ) <= 3.5) {
+            const probeIdx = i < 2 ? Math.min(n - 1, 2) : Math.max(0, n - 3);
+            const pp = pts[probeIdx];
+            let pBest = Infinity;
+            let pOy = pp[1];
+            let pOx = pp[0];
+            let pOz = pp[2];
+            for (let k = 0; k < fb.pts.length - 1; k += 1) {
+              const a = fb.pts[k];
+              const b = fb.pts[k + 1];
+              const { distSq, t } = distSqToSegXZ(pp[0], pp[2], a[0], a[2], b[0], b[2]);
+              if (distSq < pBest) {
+                pBest = distSq;
+                pOx = a[0] + (b[0] - a[0]) * t;
+                pOy = a[1] + (b[1] - a[1]) * t;
+                pOz = a[2] + (b[2] - a[2]) * t;
+              }
+            }
+            if (pp[1] <= pOy + 0.02) continue;
+            toX = pOx - pp[0];
+            toZ = pOz - pp[2];
+          } else if (dzH <= 0.02) {
+            continue;
+          }
+          const sideDot = toX * rightX + toZ * rightZ;
+          if (Math.abs(sideDot) <= 0.05) continue;
+          const safe = Math.max(1.25, Math.min(halfW, cDist - 1.65));
+          if (sideDot > 0) {
+            if (safe < rightHw[i]) rightHw[i] = safe;
+          } else if (safe < leftHw[i]) {
+            leftHw[i] = safe;
+          }
+        }
+      }
+    }
     return { leftHw, rightHw, hasEndpointTaper: false };
   }
 
@@ -198,7 +299,7 @@ export function computeEffectiveRoadEdgeOffsets(
     if (pz > maxZ) maxZ = pz;
   }
   const searchPad = halfW + 14;
-  const nearby: Array<{ hw: number; pts: Array<[number, number, number]> }> = [];
+  const nearby: Array<{ id: number; hw: number; isBridge: boolean; pts: Array<[number, number, number]> }> = [];
   for (const o of allRoads) {
     if (o.id === road.id || o.tier === 3 || o.pts.length < 2 || isClosedUnnamedPedestrianLoop(o)) {
       continue;
@@ -218,7 +319,7 @@ export function computeEffectiveRoadEdgeOffsets(
       }
     }
     if (hit) {
-      nearby.push({ hw: oHw, pts: o.pts });
+      nearby.push({ id: o.id, hw: oHw, isBridge: Boolean(o.bridge), pts: o.pts });
     }
   }
 
@@ -248,6 +349,9 @@ export function computeEffectiveRoadEdgeOffsets(
     cx: number,
     cy: number,
     cz: number,
+    curS: number,
+    ux: number,
+    uz: number,
     dirX: number,
     dirZ: number,
     baseHw: number,
@@ -265,16 +369,68 @@ export function computeEffectiveRoadEdgeOffsets(
         const ox = a[0] + vx * t;
         const oy = a[1] + (b[1] - a[1]) * t;
         const oz = a[2] + vz * t;
-        const dz = cy - oy;
-        if (dz <= 0.35 || dz >= 8.5) continue;
         const toX = ox - cx;
         const toZ = oz - cz;
         if (toX * dirX + toZ * dirZ <= 0.2) continue;
         const cDist = Math.hypot(toX, toZ);
-        if (cDist < eff + o.hw - 0.1) {
-          const safe = Math.max(1.65, cDist - o.hw - 0.28);
-          if (safe < eff) {
-            eff = safe;
+        const dz = cy - oy;
+        if (dz > 0.35 && dz < 8.5) {
+          if (cDist < eff + o.hw - 0.1) {
+            const safe = Math.max(1.65, cDist - o.hw - 0.28);
+            if (safe < eff) {
+              eff = safe;
+            }
+          }
+        } else if (!o.isBridge && -dz > 0.35 && -dz < 3.6) {
+          const ol = Math.sqrt(l2);
+          const dotAbs = Math.abs(ux * (vx / ol) + uz * (vz / ol));
+          if (dotAbs > 0.78) {
+            // 同步 Blender 侧错层双幅下幅低净空退让，留出独立分幅挡墙带
+            const upperEff = Math.max(1.65, Math.min(o.hw, cDist - baseHw - 0.28));
+            if (cDist < eff + upperEff + 0.34) {
+              const safe = Math.max(1.65, cDist - upperEff - 0.34);
+              if (safe < eff) {
+                eff = safe;
+              }
+            }
+          }
+        }
+      }
+    }
+    // 同路 U 形折返非相邻段（弧长间隔 > 24m）同步参与错层上下幅内收
+    for (let k = 0; k < n - 1; k += 1) {
+      const segMidS = 0.5 * (cumS[k] + cumS[k + 1]);
+      if (Math.abs(segMidS - curS) < 24.0) continue;
+      const a = pts[k];
+      const b = pts[k + 1];
+      const vx = b[0] - a[0];
+      const vz = b[2] - a[2];
+      const l2 = vx * vx + vz * vz;
+      if (l2 < 1e-6) continue;
+      const t = Math.max(0, Math.min(1, ((cx - a[0]) * vx + (cz - a[2]) * vz) / l2));
+      const ox = a[0] + vx * t;
+      const oy = a[1] + (b[1] - a[1]) * t;
+      const oz = a[2] + vz * t;
+      const toX = ox - cx;
+      const toZ = oz - cz;
+      if (toX * dirX + toZ * dirZ <= 0.2) continue;
+      const cDist = Math.hypot(toX, toZ);
+      const dz = cy - oy;
+      if (dz > 0.35 && dz < 8.5 && cDist < eff + halfW - 0.1) {
+        const safe = Math.max(1.65, cDist - halfW - 0.28);
+        if (safe < eff) {
+          eff = safe;
+        }
+      } else if (-dz > 0.35 && -dz < 3.6) {
+        const ol = Math.sqrt(l2);
+        const dotAbs = Math.abs(ux * (vx / ol) + uz * (vz / ol));
+        if (dotAbs > 0.78) {
+          const upperEff = Math.max(1.65, Math.min(halfW, cDist - baseHw - 0.28));
+          if (cDist < eff + upperEff + 0.34) {
+            const safe = Math.max(1.65, cDist - upperEff - 0.34);
+            if (safe < eff) {
+              eff = safe;
+            }
           }
         }
       }
@@ -300,10 +456,12 @@ export function computeEffectiveRoadEdgeOffsets(
     const dx = i === 0 ? pts[1][0] - pts[0][0] : i === n - 1 ? pts[n - 1][0] - pts[n - 2][0] : pts[i + 1][0] - pts[i - 1][0];
     const dz = i === 0 ? pts[1][2] - pts[0][2] : i === n - 1 ? pts[n - 1][2] - pts[n - 2][2] : pts[i + 1][2] - pts[i - 1][2];
     const tLen = Math.hypot(dx, dz) || 1;
-    const rightX = -dz / tLen;
-    const rightZ = dx / tLen;
-    rightHw[i] = trimSide(pts[i][0], pts[i][1], pts[i][2], rightX, rightZ, localHw);
-    leftHw[i] = trimSide(pts[i][0], pts[i][1], pts[i][2], -rightX, -rightZ, localHw);
+    const ux = dx / tLen;
+    const uz = dz / tLen;
+    const rightX = -uz;
+    const rightZ = ux;
+    rightHw[i] = trimSide(pts[i][0], pts[i][1], pts[i][2], cumS[i], ux, uz, rightX, rightZ, localHw);
+    leftHw[i] = trimSide(pts[i][0], pts[i][1], pts[i][2], cumS[i], ux, uz, -rightX, -rightZ, localHw);
   }
 
   return { leftHw, rightHw, hasEndpointTaper: hasStartTaper || hasEndTaper };
@@ -423,18 +581,46 @@ export class RoadRetainingWallBuilder {
       roadEffMap.set(road.id, computeEffectiveRoadEdgeOffsets(road, densePts, pack.roads));
     }
 
-    // 识别首尾直连的同走廊道路/桥梁衔接点，防止挡土墙在桥路对接前 5m 被相连桥梁误判阻断而形成突兀悬停断头
+    // 仅识别首尾顺直衔接（出射夹角接近 180°）的同走廊桥路对接点，严禁豁免岔口交叉臂而把挡墙/压顶石砌进相邻车道
+    const endpointDirXZ = (
+      pts: ReadonlyArray<[number, number, number]>,
+      atStart: boolean,
+    ): [number, number] | null => {
+      const p0 = atStart ? pts[0] : pts[pts.length - 1];
+      const step = atStart ? 1 : -1;
+      for (let k = atStart ? 1 : pts.length - 2; k >= 0 && k < pts.length; k += step) {
+        const dx = pts[k][0] - p0[0];
+        const dz = pts[k][2] - p0[2];
+        const len = Math.hypot(dx, dz);
+        if (len >= 0.5) {
+          return [dx / len, dz / len];
+        }
+      }
+      return null;
+    };
     for (let i = 0; i < pack.roads.length; i += 1) {
       const ra = pack.roads[i];
       if (!roadDenseMap.has(ra.id)) continue;
-      const aEnds = [ra.pts[0], ra.pts[ra.pts.length - 1]];
+      const aEnds: ReadonlyArray<readonly [boolean, [number, number, number]]> = [
+        [true, ra.pts[0]],
+        [false, ra.pts[ra.pts.length - 1]],
+      ];
       for (let j = i + 1; j < pack.roads.length; j += 1) {
         const rb = pack.roads[j];
         if (!roadDenseMap.has(rb.id)) continue;
-        const bEnds = [rb.pts[0], rb.pts[rb.pts.length - 1]];
-        for (const ea of aEnds) {
-          for (const eb of bEnds) {
+        const bEnds: ReadonlyArray<readonly [boolean, [number, number, number]]> = [
+          [true, rb.pts[0]],
+          [false, rb.pts[rb.pts.length - 1]],
+        ];
+        for (const [aStart, ea] of aEnds) {
+          const da = endpointDirXZ(ra.pts, aStart);
+          if (!da) continue;
+          for (const [bStart, eb] of bEnds) {
             if (Math.hypot(ea[0] - eb[0], ea[2] - eb[2]) < 2.0 && Math.abs(ea[1] - eb[1]) < 1.2) {
+              const db = endpointDirXZ(rb.pts, bStart);
+              if (!db || da[0] * db[0] + da[1] * db[1] > -0.78) {
+                continue;
+              }
               const listA = connectedEndsMap.get(ra.id) ?? [];
               listA.push({ otherId: rb.id, x: ea[0], z: ea[2] });
               connectedEndsMap.set(ra.id, listA);

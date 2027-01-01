@@ -40,6 +40,7 @@ export class StreetFurnitureBuilder {
   private readonly disposables: Array<{ dispose: () => void }> = [];
   private readonly lampHeads: THREE.Vector3[] = [];
   private readonly nearbyLights: THREE.PointLight[] = [];
+  private readonly cullableInstancedMeshes: THREE.InstancedMesh[] = [];
   private readonly lastLightFocus = new THREE.Vector3(1e9, 1e9, 1e9);
 
   private lampBulbMat: THREE.MeshStandardMaterial | null = null;
@@ -66,6 +67,7 @@ export class StreetFurnitureBuilder {
       copingSegments,
     );
     this.root.name = 'Street_Furniture';
+    this.cullableInstancedMeshes.length = 0;
     this.buildLamps(layout.lamps);
     this.buildGuardrailChains(layout.bridgeRailChains, true);
     this.buildGuardrailChains(layout.cliffRailChains, false);
@@ -144,6 +146,11 @@ export class StreetFurnitureBuilder {
     }
   }
 
+  /** 返回不投射阴影、已有静态阴影代理的植被 InstancedMesh，供实例级视锥剔除复用 */
+  public getCullableInstancedMeshes(): readonly THREE.InstancedMesh[] {
+    return this.cullableInstancedMeshes;
+  }
+
   public dispose(): void {
     for (const item of this.disposables) {
       item.dispose();
@@ -151,6 +158,7 @@ export class StreetFurnitureBuilder {
     this.disposables.length = 0;
     this.lampHeads.length = 0;
     this.nearbyLights.length = 0;
+    this.cullableInstancedMeshes.length = 0;
   }
 
   private buildLamps(lamps: StreetLampPlacement[]): void {
@@ -401,6 +409,7 @@ export class StreetFurnitureBuilder {
       canopyInst.computeBoundingSphere();
 
       this.root.add(trunkInst, canopyInst);
+      this.cullableInstancedMeshes.push(trunkInst, canopyInst);
       this.disposables.push(foliage.trunkGeo, trunkMat, foliage.canopyGeo, canopyMat);
     }
 
@@ -443,6 +452,7 @@ export class StreetFurnitureBuilder {
       shrubInst.computeBoundingSphere();
 
       this.root.add(shrubInst);
+      this.cullableInstancedMeshes.push(shrubInst);
       this.disposables.push(foliage.shrubGeo, shrubMat);
     }
   }

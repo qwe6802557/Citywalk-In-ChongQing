@@ -165,6 +165,22 @@ export function createChongqingTerrainMaterial(
     .mul(uDusk)
     .mul(0.2);
 
+  // 解放碑东侧暗影人行道（x≈-328, z≈404）至碑体广场暮色小范围冷暖反射补光：近碑偏暖商铺反光、东侧人行道偏冷天光反光，保留砖缝纹理且不波及沥青与白昼
+  const jfbLocalMask = float(1.0).sub(
+    smoothstep(18.0, 52.0, length(worldXZ.sub(vec2(-338.0, 390.0)))),
+  );
+  const jfbWarmZone = float(1.0).sub(
+    smoothstep(10.0, 34.0, length(worldXZ.sub(vec2(-352.7, 376.8)))),
+  );
+  const jfbBounceTint = mix(vec3(0.76, 0.87, 1.02), vec3(1.0, 0.89, 0.74), jfbWarmZone);
+  const jfbDryWetGain = mix(float(0.24), float(0.12), uWetness);
+  const jfbPlazaFill = finalAlbedo
+    .mul(jfbBounceTint)
+    .mul(plazaWeight)
+    .mul(jfbLocalMask)
+    .mul(uDusk)
+    .mul(jfbDryWetGain);
+
   const baseNormStrength = mix(float(0.82), float(0.62), plazaWeight);
   const finalNormStrength = baseNormStrength.mul(clamp(distNormalFade.mul(0.82).add(0.18), 0.18, 1.0));
 
@@ -178,7 +194,7 @@ export function createChongqingTerrainMaterial(
   material.colorNode = finalAlbedo;
   material.roughnessNode = finalRough;
   material.normalNode = normalMap(blendedNorm, vec2(finalNormStrength));
-  material.emissiveNode = plazaWetSheen;
+  material.emissiveNode = plazaWetSheen.add(jfbPlazaFill);
 
   let currentPreset: LightingPreset = initialPreset;
   let currentWetness = 0;

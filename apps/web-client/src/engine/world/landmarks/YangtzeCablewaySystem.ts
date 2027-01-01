@@ -1,6 +1,19 @@
 import * as THREE from 'three';
 import type { AssetLoader } from '@/engine/core/AssetLoader';
+import type { PhysicsWorld } from '@/engine/physics/PhysicsWorld';
 import type { TransitRideView } from '@/engine/traffic/TransitSystem';
+import {
+  buildYangtzeCablewayColliderSpecs,
+  CABLEWAY_END_ANCHOR,
+  CABLEWAY_MID_ANCHOR,
+  CABLEWAY_NORTH_OCCLUDER_LOCAL_BOXES,
+  CABLEWAY_NORTH_WALKABLE_LOCAL_BOXES,
+  CABLEWAY_START_ANCHOR,
+  CABLEWAY_TERRACE_DEPTH,
+  CABLEWAY_TERRACE_EAST_EXT,
+  CABLEWAY_TERRACE_ORIGIN,
+  CABLEWAY_TERRACE_SPAN,
+} from '@/engine/world/landmarks/YangtzeCablewayColliders';
 import type { LightingPreset } from '@/game/types';
 
 interface CableCarState {
@@ -29,10 +42,12 @@ export class YangtzeCablewaySystem {
   private stationSignMat: THREE.MeshStandardMaterial | null = null;
   private stationSignTex: THREE.CanvasTexture | null = null;
   private readonly terraceTextures: THREE.Texture[] = [];
+  private readonly walkableSurfaceMeshes: THREE.Mesh[] = [];
+  private readonly cameraOccluderMeshes: THREE.Mesh[] = [];
 
-  private readonly startAnchor = new THREE.Vector3(465, 58.1, 420);
-  private readonly midAnchor = new THREE.Vector3(585, 52.15, 485);
-  private readonly endAnchor = new THREE.Vector3(845, 50.15, 650);
+  private readonly startAnchor = CABLEWAY_START_ANCHOR.clone();
+  private readonly midAnchor = CABLEWAY_MID_ANCHOR.clone();
+  private readonly endAnchor = CABLEWAY_END_ANCHOR.clone();
   private readonly lineAxis = new THREE.Vector3();
   private readonly lineRight = new THREE.Vector3();
   private readonly lineYaw: number;
@@ -87,6 +102,7 @@ export class YangtzeCablewaySystem {
     });
     northStationWrapper.add(northStation);
     this.mountStationSign(northStationWrapper);
+    this.mountNorthStationRayProxies(northStationWrapper);
     this.root.add(northStationWrapper);
 
     const foundationMat = new THREE.MeshStandardMaterial({
@@ -96,11 +112,14 @@ export class YangtzeCablewaySystem {
     });
     const northPlinthGeo = new THREE.BoxGeometry(19.5, 9.0, 15.0);
     const northPlinth = new THREE.Mesh(northPlinthGeo, foundationMat);
+    northPlinth.name = 'Cableway_NorthPlinth';
     northPlinth.position.set(this.startAnchor.x, this.startAnchor.y - 11.4, this.startAnchor.z);
     northPlinth.rotation.y = this.lineYaw;
     northPlinth.castShadow = true;
     northPlinth.receiveShadow = true;
     this.root.add(northPlinth);
+    this.walkableSurfaceMeshes.push(northPlinth);
+    this.cameraOccluderMeshes.push(northPlinth);
 
     // 新华路北站观景露台（X 452, Z 396）临江侧安全护栏与暖金地脚灯带，保护游客视角并精致框定长江全景
     this.buildNorthViewingTerraceRailing();
@@ -154,11 +173,13 @@ export class YangtzeCablewaySystem {
     // 北岸滨江支塔落地混凝土承台（从塔脚 18.0m 深插至江岸基岩 0.5m，彻底消除 10.69m 悬空）
     const midCaissonGeo = new THREE.BoxGeometry(12.6, 18.0, 5.8);
     const midCaisson = new THREE.Mesh(midCaissonGeo, foundationMat);
+    midCaisson.name = 'Cableway_MidCaisson';
     midCaisson.position.set(this.midAnchor.x, this.midAnchor.y - 34.15 - 8.6, this.midAnchor.z);
     midCaisson.rotation.y = this.lineYaw;
     midCaisson.castShadow = true;
     midCaisson.receiveShadow = true;
     this.root.add(midCaisson);
+    this.cameraOccluderMeshes.push(midCaisson);
 
     // 南岸江心支塔深水混凝土承台（延伸至河床 -11m 确保跨江无悬空）
     const caissonGeo = new THREE.BoxGeometry(13.6, 28, 6.4);
@@ -254,6 +275,29 @@ export class YangtzeCablewaySystem {
 
     this.applyLightingPreset(initialPreset);
     scene.add(this.root);
+    this.root.updateMatrixWorld(true);
+  }
+
+  /** 将长江索道北站、观景露台与跨江支塔的低成本静态盒体碰撞注册至 Rapier3D 物理世界 */
+  public bindPhysics(
+    physics: PhysicsWorld,
+    onColliderRegistered?: (handle: number, meshName: string) => void,
+  ): void {
+    const specs = buildYangtzeCablewayColliderSpecs(this.lineYaw);
+    for (const spec of specs) {
+      const col = physics.addStaticBox(spec.halfExtents, spec.position, spec.rotationEuler);
+      onColliderRegistered?.(col.handle, spec.name);
+    }
+  }
+
+  /** 返回索道北站与观景露台的可步行顶面网格，供视觉地表高程与坡度法线查询 */
+  public getWalkableSurfaceMeshes(): readonly THREE.Mesh[] {
+    return this.walkableSurfaceMeshes;
+  }
+
+  /** 返回索道北站实心结构体与露台承重墙网格，供第三人称与拍照相机防穿模遮挡 */
+  public getCameraOccluderMeshes(): readonly THREE.Mesh[] {
+    return this.cameraOccluderMeshes;
   }
 
   public update(dt: number): void {
@@ -387,6 +431,8 @@ export class YangtzeCablewaySystem {
       tex.dispose();
     }
     this.terraceTextures.length = 0;
+    this.walkableSurfaceMeshes.length = 0;
+    this.cameraOccluderMeshes.length = 0;
     this.root.traverse((node) => {
       if (node instanceof THREE.Mesh) {
         node.geometry.dispose();
@@ -445,7 +491,7 @@ export class YangtzeCablewaySystem {
     const railGroup = new THREE.Group();
     railGroup.name = 'Cableway_NorthTerrace_Railing';
     // 紧贴青石广场临江边缘落位并微向东北错开站房正立面，杜绝护栏横穿站房底层玻璃或凌空悬置
-    railGroup.position.set(457.2, 56.55, 398.6);
+    railGroup.position.copy(CABLEWAY_TERRACE_ORIGIN);
     railGroup.rotation.y = this.lineYaw;
 
     const texLoader = new THREE.TextureLoader();
@@ -490,16 +536,20 @@ export class YangtzeCablewaySystem {
     });
     this.terraceGlowMat = glowMat;
 
-    const span = 13.6;
-    const deckDepth = 5.6;
+    const span = CABLEWAY_TERRACE_SPAN;
+    const deckDepth = CABLEWAY_TERRACE_DEPTH;
     // 悬挑花岗岩观景露台板向内（-Z 朝向站前广场）衔接原生坡地，下挂混凝土围梁与三根落地支撑柱直插崖岩
     const deckSlab = new THREE.Mesh(new THREE.BoxGeometry(span + 0.6, 0.48, deckDepth), stoneMat);
+    deckSlab.name = 'Cableway_TerraceDeck_Main';
     deckSlab.position.set(0, -0.22, -deckDepth * 0.5 + 0.25);
     deckSlab.receiveShadow = true;
     deckSlab.castShadow = true;
     const edgeApron = new THREE.Mesh(new THREE.BoxGeometry(span + 0.6, 1.45, 0.42), pierMat);
+    edgeApron.name = 'Cableway_TerraceApron';
     edgeApron.position.set(0, -0.78, 0.04);
     railGroup.add(deckSlab, edgeApron);
+    this.walkableSurfaceMeshes.push(deckSlab);
+    this.cameraOccluderMeshes.push(deckSlab, edgeApron);
 
     const pierGeo = new THREE.BoxGeometry(0.9, 10.5, 0.9);
     for (const px of [-span * 0.42, 0, span * 0.42]) {
@@ -586,11 +636,13 @@ export class YangtzeCablewaySystem {
 
       if (addCliffWall) {
         const wall = new THREE.Mesh(new THREE.BoxGeometry(0.46, 4.6, segLen + 0.14), pierMat);
+        wall.name = 'Cableway_TerraceCliffWall';
         wall.position.set(mx, -2.28, mz);
         wall.rotation.y = yaw;
         wall.castShadow = true;
         wall.receiveShadow = true;
         railGroup.add(wall);
+        this.cameraOccluderMeshes.push(wall);
       }
 
       const steps = Math.max(1, Math.round(segLen / 2.3));
@@ -605,15 +657,18 @@ export class YangtzeCablewaySystem {
     };
 
     // 屏幕左侧 (+X) 临崖直坠边：沿临江崖缘延展 19m 并顺沿台板深度 (-sideLen) 回折收口至站前广场自然接坡处，杜绝栏杆插埋斜坡混凝土
-    const eastEndX = span * 0.5 + 19.0;
+    const eastEndX = span * 0.5 + CABLEWAY_TERRACE_EAST_EXT;
     addRimSegment(span * 0.5, 0, eastEndX, 0, true);
     addRimSegment(eastEndX, 0, eastEndX, -sideLen, true);
     // 同步加宽左侧 (+X) 站前观景石板与外缘混凝土承重梁，确保游客步入左侧延伸带时脚下实心平齐
-    const eastDeck = new THREE.Mesh(new THREE.BoxGeometry(19.0, 0.48, deckDepth), stoneMat);
-    eastDeck.position.set(span * 0.5 + 9.5, -0.22, -deckDepth * 0.5 + 0.25);
+    const eastDeck = new THREE.Mesh(new THREE.BoxGeometry(CABLEWAY_TERRACE_EAST_EXT, 0.48, deckDepth), stoneMat);
+    eastDeck.name = 'Cableway_TerraceDeck_East';
+    eastDeck.position.set(span * 0.5 + CABLEWAY_TERRACE_EAST_EXT * 0.5, -0.22, -deckDepth * 0.5 + 0.25);
     eastDeck.receiveShadow = true;
     eastDeck.castShadow = true;
     railGroup.add(eastDeck);
+    this.walkableSurfaceMeshes.push(eastDeck);
+    this.cameraOccluderMeshes.push(eastDeck);
     for (const px of [span * 0.5 + 6.0, span * 0.5 + 12.5, eastEndX - 0.6]) {
       const pier = new THREE.Mesh(pierGeo, pierMat);
       pier.position.set(px, -5.5, -0.35);
@@ -643,6 +698,32 @@ export class YangtzeCablewaySystem {
     }
 
     this.root.add(railGroup);
+  }
+
+  /** 为北站台帽、悬挑站台与实心候车厅构建轻量不可见盒体射线代理，供视觉地表与相机遮挡精确查询 */
+  private mountNorthStationRayProxies(stationRoot: THREE.Object3D): void {
+    const proxyMat = new THREE.MeshBasicMaterial();
+    for (const spec of CABLEWAY_NORTH_WALKABLE_LOCAL_BOXES) {
+      const geo = new THREE.BoxGeometry(spec.size[0], spec.size[1], spec.size[2]);
+      const mesh = new THREE.Mesh(geo, proxyMat);
+      mesh.name = spec.name;
+      mesh.position.set(spec.center[0], spec.center[1], spec.center[2]);
+      mesh.visible = false;
+      stationRoot.add(mesh);
+      this.walkableSurfaceMeshes.push(mesh);
+      if (spec.name === 'Cableway_PlatformDeck_WalkProxy') {
+        this.cameraOccluderMeshes.push(mesh);
+      }
+    }
+    for (const spec of CABLEWAY_NORTH_OCCLUDER_LOCAL_BOXES) {
+      const geo = new THREE.BoxGeometry(spec.size[0], spec.size[1], spec.size[2]);
+      const mesh = new THREE.Mesh(geo, proxyMat);
+      mesh.name = spec.name;
+      mesh.position.set(spec.center[0], spec.center[1], spec.center[2]);
+      mesh.visible = false;
+      stationRoot.add(mesh);
+      this.cameraOccluderMeshes.push(mesh);
+    }
   }
 
   /** 在索道北站临街正门牌匾背架挂载高清「长江索道 · 新华路北站」发光招牌 */

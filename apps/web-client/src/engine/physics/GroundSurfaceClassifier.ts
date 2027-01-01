@@ -61,7 +61,12 @@ export class GroundSurfaceClassifier {
   public registerColliderMesh(handle: number, meshName: string): void {
     if (meshName === 'Col_Roads_Bridges') {
       this.colliderCategories.set(handle, 'roads_bridges');
-    } else if (meshName === 'Col_Landmarks_Yuzhong') {
+    } else if (
+      meshName === 'Col_Landmarks_Yuzhong' ||
+      meshName.startsWith('Col_Cableway_') ||
+      meshName === 'JBZ_RafflesDeck_Slab' ||
+      meshName === 'Vis_StepDecks_Yuzhong'
+    ) {
       this.colliderCategories.set(handle, 'landmarks');
     } else if (meshName === 'Col_Buildings_Yuzhong') {
       this.colliderCategories.set(handle, 'buildings');

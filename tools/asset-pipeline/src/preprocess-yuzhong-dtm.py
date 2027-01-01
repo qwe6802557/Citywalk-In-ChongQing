@@ -60,7 +60,7 @@ def main() -> None:
     water_polys = extract_water_polygons(ways, relations, nodes)
     dtm, water_mask = build_bare_earth_dtm(sampler, water_polys)
 
-    roads_out, _, drivable_indices = extract_and_refine_roads(ways, nodes, dtm)
+    roads_out, road_meta, drivable_indices = extract_and_refine_roads(ways, nodes, dtm)
     buildings_out, hero_footprints, graded_dtm, vis_z_grid, col_z_grid = (
         extract_buildings_and_grade_dtm(
             ways,
@@ -107,7 +107,14 @@ def main() -> None:
         encoding="utf-8",
     )
 
-    radar_pack = build_radar_pack(vis_z_grid, roads_out, buildings_out, hero_footprints, transit_lines_web)
+    radar_pack = build_radar_pack(
+        vis_z_grid,
+        roads_out,
+        buildings_out,
+        hero_footprints,
+        transit_lines_web,
+        road_meta,
+    )
     radar_out_path = repo_root / "apps" / "web-client" / "public" / "chunks" / "yuzhong_0_0.radar.json"
     radar_out_path.parent.mkdir(parents=True, exist_ok=True)
     radar_out_path.write_text(json.dumps(radar_pack, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -115,7 +122,8 @@ def main() -> None:
     flat_z = [z + ELEVATION_DATUM for row in vis_z_grid for z in row]
     print(
         f"[dtm-preprocessor] Done: terrain=[{min(flat_z):.1f}m .. {max(flat_z):.1f}m], "
-        f"roads={len(roads_out)}, radarPack={radar_out_path.stat().st_size / 1024:.1f}KB, "
+        f"roads={len(roads_out)}, connections={len(radar_pack.get('roadConnections', []))}, "
+        f"radarPack={radar_out_path.stat().st_size / 1024:.1f}KB, "
         f"buildings={len(buildings_out)}, spawn=({spawn['east']:.1f}, {spawn['north']:.1f}, "
         f"z={spawn['z']:.1f}m / alt={spawn['z'] + ELEVATION_DATUM:.1f}m)"
     )

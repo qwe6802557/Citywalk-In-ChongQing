@@ -39,8 +39,9 @@ const hudSnapshot = shallowRef<HudSnapshot>({
   radarZoomMode: 'street',
   radarNav: {
     active: false,
+    reachable: false,
     targetLabel: '',
-    distanceMeters: 0,
+    distanceMeters: null,
     deltaElevationMeters: 0,
   },
   transitRideLabel: '',

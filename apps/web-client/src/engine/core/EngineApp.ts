@@ -481,7 +481,13 @@ export class EngineApp {
           if (snapped && Math.hypot(snapped.x - charPos.x, snapped.z - charPos.z) <= 6.8) {
             const laneSin = Math.sin(snapped.yaw);
             const laneCos = Math.cos(snapped.yaw);
-            const alignSign = laneSin * camFwdX + laneCos * camFwdZ >= 0 ? 1 : -1;
+            // 单行道强制保持合法通行朝向，仅双向道路跟随镜头前后对齐
+            const alignSign =
+              snapped.onewayDir !== 0
+                ? 1
+                : laneSin * camFwdX + laneCos * camFwdZ >= 0
+                  ? 1
+                  : -1;
             const fwdLaneX = laneSin * alignSign;
             const fwdLaneZ = laneCos * alignSign;
             targetYaw = alignSign >= 0 ? snapped.yaw : snapped.yaw + Math.PI;
@@ -556,7 +562,10 @@ export class EngineApp {
     if (this.mode !== LocomotionMode.Transit) {
       this.boarding.cancelImmediate();
       if (this.mode === LocomotionMode.Driving) {
-        this.physics.setDrivingMode(false);
+        const leftBlocked = this.physics.isVehicleSideBlocked(1);
+        const rightBlocked = this.physics.isVehicleSideBlocked(-1);
+        const exitSide: 1 | -1 | 0 = leftBlocked ? (rightBlocked ? 0 : -1) : 1;
+        this.physics.setDrivingMode(false, exitSide);
       }
       this.activeTransitLineIndex = 0;
       this.mode = LocomotionMode.Transit;
@@ -565,6 +574,8 @@ export class EngineApp {
     } else {
       this.activeTransitLineIndex = -1;
       this.mode = LocomotionMode.OnFoot;
+      this.interp.invalidate();
+      this.cameraController.snapNextUpdate();
       return;
     }
 
@@ -723,6 +734,7 @@ export class EngineApp {
         this.activeTransitLineIndex = -1;
         this.mode = LocomotionMode.OnFoot;
         this.interp.invalidate();
+        this.cameraController.snapNextUpdate();
       } else if (canToggleVehicle && !this.boarding.isActive()) {
         if (this.mode === LocomotionMode.OnFoot) {
           this.boarding.startEnter(
@@ -952,7 +964,9 @@ export class EngineApp {
     const navRoute = this.worldSim.minimap.getNavRouteSnapshot();
     this.worldSim.gpsGuide?.update(
       this.elapsedSeconds,
-      this.worldSim.timeTrial.isActive() || this.photoMode.isActive() ? null : navRoute.target,
+      this.worldSim.timeTrial.isActive() || this.photoMode.isActive() || !navRoute.reachable
+        ? null
+        : navRoute.target,
     );
 
     if (this.photoMode.isActive()) {
@@ -1011,6 +1025,14 @@ export class EngineApp {
       hornActive,
       worldScene: this.worldScene,
     });
+
+    const renderCamera = this.cameraController.camera;
+    if (renderCamera.coordinateSystem !== this.renderer.coordinateSystem) {
+      renderCamera.coordinateSystem = this.renderer.coordinateSystem;
+      renderCamera.updateProjectionMatrix();
+    }
+    renderCamera.updateMatrixWorld();
+    this.worldScene.updateStaticInstanceCulling(renderCamera);
 
     this.postProcess.render();
 

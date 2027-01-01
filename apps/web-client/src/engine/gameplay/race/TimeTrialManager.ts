@@ -72,7 +72,11 @@ export class TimeTrialManager {
   public initialize(scene: THREE.Scene, navigator: RoadGraphNavigator): void {
     this.builtCourses.clear();
     for (const spec of RACE_COURSES) {
-      this.builtCourses.set(spec.id, buildRaceCourseFromRoadGraph(spec, navigator));
+      const built = buildRaceCourseFromRoadGraph(spec, navigator);
+      if (built.buildError) {
+        console.error(`[TimeTrial] ${built.buildError}`);
+      }
+      this.builtCourses.set(spec.id, built);
     }
     this.renderer = new RaceCheckpointRenderer(scene);
   }

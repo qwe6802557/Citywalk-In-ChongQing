@@ -20,11 +20,20 @@ import {
   type StreetPropObstacle,
 } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
 
-/** 路边视觉地面精确采样回调（联合地形、沥青路面、跨江桥面与石阶梯坎 BVH 射线） */
+/** 路边视觉地面精确采样回调（联合地形、沥青路面、跨江桥面、站台露台与石阶梯坎空间索引） */
+export interface VisualGroundSampleBuffer {
+  y: number;
+  normalX: number;
+  normalY: number;
+  normalZ: number;
+  isRoadAsphalt: boolean;
+}
+
 export type VisualGroundSampler = (
   worldX: number,
   worldZ: number,
   refY?: number,
+  out?: VisualGroundSampleBuffer,
 ) => {
   y: number;
   normalX?: number;
@@ -110,26 +119,40 @@ function pointInPolyXZ(x: number, z: number, pts: Array<[number, number]>): bool
   return inside;
 }
 
-function distSqToSegmentXZ(
+interface SegDistHit {
+  distSq: number;
+  t: number;
+}
+
+function encodeCellKey(cx: number, cz: number): number {
+  return (cx + 2048) * 4096 + (cz + 2048);
+}
+
+function distSqToSegmentXZInto(
   px: number,
   pz: number,
   ax: number,
   az: number,
   bx: number,
   bz: number,
-): { distSq: number; t: number } {
+  out: SegDistHit,
+): SegDistHit {
   const dx = bx - ax;
   const dz = bz - az;
   const l2 = dx * dx + dz * dz;
   if (l2 < 1e-6) {
     const ox = px - ax;
     const oz = pz - az;
-    return { distSq: ox * ox + oz * oz, t: 0 };
+    out.distSq = ox * ox + oz * oz;
+    out.t = 0;
+    return out;
   }
   const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / l2));
   const ox = px - (ax + dx * t);
   const oz = pz - (az + dz * t);
-  return { distSq: ox * ox + oz * oz, t };
+  out.distSq = ox * ox + oz * oz;
+  out.t = t;
+  return out;
 }
 
 /**
@@ -138,15 +161,23 @@ function distSqToSegmentXZ(
  * 同时服务于离线路径生成与运行时动态侧让防穿模校验
  */
 export class PedestrianObstacleGuard {
-  private readonly bldgBuckets = new Map<string, IndexedBuildingBox[]>();
-  private readonly laneBuckets = new Map<string, IndexedCarLane[]>();
-  private readonly fullRoadBuckets = new Map<string, IndexedCarLane[]>();
-  private readonly barrierBuckets = new Map<string, IndexedLinearBarrier[]>();
-  private readonly stepDeckBuckets = new Map<string, IndexedLinearBarrier[]>();
-  private readonly pointBuckets = new Map<string, IndexedPointObstacle[]>();
+  private readonly bldgBuckets = new Map<number, IndexedBuildingBox[]>();
+  private readonly laneBuckets = new Map<number, IndexedCarLane[]>();
+  private readonly fullRoadBuckets = new Map<number, IndexedCarLane[]>();
+  private readonly barrierBuckets = new Map<number, IndexedLinearBarrier[]>();
+  private readonly stepDeckBuckets = new Map<number, IndexedLinearBarrier[]>();
+  private readonly pointBuckets = new Map<number, IndexedPointObstacle[]>();
   private readonly monorailPiers: Array<{ x: number; z: number }>;
   private readonly groundSampler: VisualGroundSampler | null;
   private readonly waterY: number;
+  private readonly tempSegHit: SegDistHit = { distSq: 0, t: 0 };
+  private readonly tempGroundSample: VisualGroundSampleBuffer = {
+    y: 0,
+    normalX: 0,
+    normalY: 1,
+    normalZ: 0,
+    isRoadAsphalt: false,
+  };
   private static readonly CELL = 28;
 
   constructor(
@@ -261,14 +292,16 @@ export class PedestrianObstacleGuard {
   public isInsideStepDeck(x: number, y: number, z: number): boolean {
     const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
     const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
-    const list = this.stepDeckBuckets.get(`${cx}_${cz}`);
+    const list = this.stepDeckBuckets.get(encodeCellKey(cx, cz));
     if (!list) {
       return false;
     }
-    for (const seg of list) {
-      const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
-      if (distSq < seg.clearance * seg.clearance) {
-        const sy = seg.ay + (seg.by - seg.ay) * t;
+    const segHit = this.tempSegHit;
+    for (let i = 0; i < list.length; i += 1) {
+      const seg = list[i];
+      distSqToSegmentXZInto(x, z, seg.ax, seg.az, seg.bx, seg.bz, segHit);
+      if (segHit.distSq < seg.clearance * seg.clearance) {
+        const sy = seg.ay + (seg.by - seg.ay) * segHit.t;
         if (Math.abs(y - sy) < 2.35) {
           return true;
         }
@@ -295,14 +328,16 @@ export class PedestrianObstacleGuard {
     }
     const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
     const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
-    const key = `${cx}_${cz}`;
+    const key = encodeCellKey(cx, cz);
 
     const barriers = this.barrierBuckets.get(key);
     if (barriers) {
-      for (const seg of barriers) {
-        const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
-        if (distSq < seg.clearance * seg.clearance) {
-          const sy = seg.ay + (seg.by - seg.ay) * t;
+      const segHit = this.tempSegHit;
+      for (let i = 0; i < barriers.length; i += 1) {
+        const seg = barriers[i];
+        distSqToSegmentXZInto(x, z, seg.ax, seg.az, seg.bx, seg.bz, segHit);
+        if (segHit.distSq < seg.clearance * seg.clearance) {
+          const sy = seg.ay + (seg.by - seg.ay) * segHit.t;
           if (Math.abs(y - sy) < 2.15) {
             return true;
           }
@@ -312,7 +347,8 @@ export class PedestrianObstacleGuard {
 
     const pts = this.pointBuckets.get(key);
     if (pts) {
-      for (const p of pts) {
+      for (let i = 0; i < pts.length; i += 1) {
+        const p = pts[i];
         const dx = x - p.x;
         const dz = z - p.z;
         if (dx * dx + dz * dz < p.radiusSq && Math.abs(y - p.y) < 3.2) {
@@ -328,17 +364,19 @@ export class PedestrianObstacleGuard {
   public isInsideOtherCarLane(selfRoadId: number, x: number, y: number, z: number): boolean {
     const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
     const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
-    const list = this.laneBuckets.get(`${cx}_${cz}`);
+    const list = this.laneBuckets.get(encodeCellKey(cx, cz));
     if (!list) {
       return false;
     }
-    for (const seg of list) {
+    const segHit = this.tempSegHit;
+    for (let i = 0; i < list.length; i += 1) {
+      const seg = list[i];
       if (seg.roadId === selfRoadId) {
         continue;
       }
-      const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
-      if (distSq < seg.innerHalfW * seg.innerHalfW) {
-        const cy = seg.ay + (seg.by - seg.ay) * t;
+      distSqToSegmentXZInto(x, z, seg.ax, seg.az, seg.bx, seg.bz, segHit);
+      if (segHit.distSq < seg.innerHalfW * seg.innerHalfW) {
+        const cy = seg.ay + (seg.by - seg.ay) * segHit.t;
         if (Math.abs(y - cy) < 2.5) {
           return true;
         }
@@ -360,12 +398,14 @@ export class PedestrianObstacleGuard {
   ): boolean {
     const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
     const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
-    const list = this.fullRoadBuckets.get(`${cx}_${cz}`);
+    const list = this.fullRoadBuckets.get(encodeCellKey(cx, cz));
     if (list) {
-      for (const seg of list) {
-        const { distSq, t } = distSqToSegmentXZ(x, z, seg.ax, seg.az, seg.bx, seg.bz);
-        if (distSq < seg.innerHalfW * seg.innerHalfW) {
-          const cy = seg.ay + (seg.by - seg.ay) * t;
+      const segHit = this.tempSegHit;
+      for (let i = 0; i < list.length; i += 1) {
+        const seg = list[i];
+        distSqToSegmentXZInto(x, z, seg.ax, seg.az, seg.bx, seg.bz, segHit);
+        if (segHit.distSq < seg.innerHalfW * seg.innerHalfW) {
+          const cy = seg.ay + (seg.by - seg.ay) * segHit.t;
           if (Math.abs(y - cy) < 2.6) {
             return true;
           }
@@ -387,7 +427,12 @@ export class PedestrianObstacleGuard {
         [-diagR, -diagR],
       ];
       for (let i = 0; i < probes.length; i += 1) {
-        const hit = this.groundSampler(x + probes[i][0], z + probes[i][1]);
+        const hit = this.groundSampler(
+          x + probes[i][0],
+          z + probes[i][1],
+          undefined,
+          this.tempGroundSample,
+        );
         if (hit && hit.isRoadAsphalt && Math.abs(hit.y - y) < 2.2) {
           return true;
         }
@@ -415,7 +460,7 @@ export class PedestrianObstacleGuard {
         return true;
       }
       if (this.groundSampler) {
-        const hit = this.groundSampler(x, z);
+        const hit = this.groundSampler(x, z, undefined, this.tempGroundSample);
         if (
           !hit ||
           hit.isRoadAsphalt ||
@@ -427,7 +472,7 @@ export class PedestrianObstacleGuard {
         }
       }
     } else if (this.groundSampler) {
-      const hit = this.groundSampler(x, z, y);
+      const hit = this.groundSampler(x, z, y, this.tempGroundSample);
       if (hit && hit.isRoadAsphalt && Math.abs(hit.y - y) < 2.4) {
         return true;
       }
@@ -470,13 +515,15 @@ export class PedestrianObstacleGuard {
   private isInsideBuildingWithMargin(x: number, z: number): boolean {
     const cx = Math.floor(x / PedestrianObstacleGuard.CELL);
     const cz = Math.floor(z / PedestrianObstacleGuard.CELL);
-    const list = this.bldgBuckets.get(`${cx}_${cz}`);
+    const list = this.bldgBuckets.get(encodeCellKey(cx, cz));
     if (!list) {
       return false;
     }
     const m = BUILDING_CLEARANCE;
     const mSq = m * m;
-    for (const b of list) {
+    const segHit = this.tempSegHit;
+    for (let bi = 0; bi < list.length; bi += 1) {
+      const b = list[bi];
       if (x < b.minX - m || x > b.maxX + m || z < b.minZ - m || z > b.maxZ + m) {
         continue;
       }
@@ -486,7 +533,7 @@ export class PedestrianObstacleGuard {
       for (let i = 0; i < b.pts.length; i += 1) {
         const p0 = b.pts[i];
         const p1 = b.pts[(i + 1) % b.pts.length];
-        if (distSqToSegmentXZ(x, z, p0[0], p0[1], p1[0], p1[1]).distSq < mSq) {
+        if (distSqToSegmentXZInto(x, z, p0[0], p0[1], p1[0], p1[1], segHit).distSq < mSq) {
           return true;
         }
       }
@@ -517,7 +564,7 @@ export class PedestrianObstacleGuard {
       const maxCz = Math.floor((maxZ + pad) / PedestrianObstacleGuard.CELL);
       for (let cx = minCx; cx <= maxCx; cx += 1) {
         for (let cz = minCz; cz <= maxCz; cz += 1) {
-          const key = `${cx}_${cz}`;
+          const key = encodeCellKey(cx, cz);
           let list = this.bldgBuckets.get(key);
           if (!list) {
             list = [];
@@ -567,7 +614,7 @@ export class PedestrianObstacleGuard {
         const maxCz = Math.floor((Math.max(a[2], b[2]) + pad) / PedestrianObstacleGuard.CELL);
         for (let cx = minCx; cx <= maxCx; cx += 1) {
           for (let cz = minCz; cz <= maxCz; cz += 1) {
-            const key = `${cx}_${cz}`;
+            const key = encodeCellKey(cx, cz);
             let list = this.laneBuckets.get(key);
             if (!list) {
               list = [];
@@ -595,7 +642,7 @@ export class PedestrianObstacleGuard {
     const maxCz = Math.floor((Math.max(seg.az, seg.bz) + pad) / PedestrianObstacleGuard.CELL);
     for (let cx = minCx; cx <= maxCx; cx += 1) {
       for (let cz = minCz; cz <= maxCz; cz += 1) {
-        const key = `${cx}_${cz}`;
+        const key = encodeCellKey(cx, cz);
         let list = this.barrierBuckets.get(key);
         if (!list) {
           list = [];
@@ -614,7 +661,7 @@ export class PedestrianObstacleGuard {
     const maxCz = Math.floor((Math.max(seg.az, seg.bz) + pad) / PedestrianObstacleGuard.CELL);
     for (let cx = minCx; cx <= maxCx; cx += 1) {
       for (let cz = minCz; cz <= maxCz; cz += 1) {
-        const key = `${cx}_${cz}`;
+        const key = encodeCellKey(cx, cz);
         let list = this.stepDeckBuckets.get(key);
         if (!list) {
           list = [];
@@ -633,7 +680,7 @@ export class PedestrianObstacleGuard {
     const maxCz = Math.floor((z + radius) / PedestrianObstacleGuard.CELL);
     for (let cx = minCx; cx <= maxCx; cx += 1) {
       for (let cz = minCz; cz <= maxCz; cz += 1) {
-        const key = `${cx}_${cz}`;
+        const key = encodeCellKey(cx, cz);
         let list = this.pointBuckets.get(key);
         if (!list) {
           list = [];

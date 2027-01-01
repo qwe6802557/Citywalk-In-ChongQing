@@ -107,7 +107,9 @@ export class WorldSimulationHost {
     this.groundSurface.indexRoads(roadSegments);
     const radarPack = this.minimap.getRadarPack();
 
-    await this.traffic.initialize(scene, roadSegments, assetLoader);
+    await this.traffic.initialize(scene, roadSegments, assetLoader, (x, z, refY) =>
+      worldScene.sampleVisualRoadSurface(x, z, refY),
+    );
     this.trafficSignals.build(
       scene,
       roadSegments,
@@ -156,7 +158,7 @@ export class WorldSimulationHost {
               stepHandrailChains: streetObstacles.stepHandrailChains,
             }
           : undefined,
-        (x, z, refY) => worldScene.sampleVisualGroundSurface(x, z, refY),
+        (x, z, refY, out) => worldScene.sampleVisualGroundSurface(x, z, refY, out),
         streetObstacles?.streetPoiAnchors ?? [],
       );
     }

@@ -28,5 +28,8 @@ jobs:
       - name: Lint (Zero Warnings)
         run: npm run lint
 
+      - name: Navigation regression
+        run: npm run test:nav
+
       - name: Build production web client
         run: npm run build

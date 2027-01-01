@@ -120,12 +120,22 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="snapshot.radarNav.active" class="gps-strip">
-        <svg class="gps-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg
+          class="gps-icon"
+          :class="{ 'is-unreachable': !snapshot.radarNav.reachable }"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
           <path d="M12 2L4.5 20.3l.7.7L12 18l6.8 3 .7-.7z" stroke-linejoin="round" />
         </svg>
         <span class="gps-target">{{ snapshot.radarNav.targetLabel }}</span>
-        <span class="gps-dist">{{ snapshot.radarNav.distanceMeters }}m</span>
-        <span class="gps-elev">{{ deltaElevText }}</span>
+        <template v-if="snapshot.radarNav.reachable && snapshot.radarNav.distanceMeters !== null">
+          <span class="gps-dist">{{ snapshot.radarNav.distanceMeters }}m</span>
+          <span class="gps-elev">{{ deltaElevText }}</span>
+        </template>
+        <span v-else class="gps-unreachable">不可达</span>
         <button
           type="button"
           class="gps-clear-btn"
@@ -337,6 +347,18 @@ onBeforeUnmount(() => {
   height: 13px;
   color: #38bdf8;
   flex-shrink: 0;
+}
+
+.gps-icon.is-unreachable {
+  color: #f87171;
+}
+
+.gps-unreachable {
+  font-family: var(--cq-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fca5a5;
+  white-space: nowrap;
 }
 
 .gps-target {

@@ -258,6 +258,7 @@ function buildRooftopSignAtlas(): THREE.CanvasTexture {
 export class RooftopEcologyBuilder {
   private readonly root = new THREE.Group();
   private readonly disposables: Array<{ dispose: () => void }> = [];
+  private readonly cullableInstancedMeshes: THREE.InstancedMesh[] = [];
   private beaconBulbMat: THREE.MeshStandardMaterial | null = null;
   private signFaceMat: THREE.MeshStandardMaterial | null = null;
 
@@ -270,6 +271,7 @@ export class RooftopEcologyBuilder {
   ): RooftopEcologyLayout {
     const layout = computeRooftopEcologyLayout(pack, buildingMeshes);
     this.root.name = 'Chongqing_Rooftop_Ecology';
+    this.cullableInstancedMeshes.length = 0;
 
     if (layout.parapets.length > 0) {
       const parapetGeo = buildParapetGeometry(layout.parapets);
@@ -361,11 +363,17 @@ export class RooftopEcologyBuilder {
     }
   }
 
+  /** 返回不投射阴影的屋顶静态套件 InstancedMesh，供实例级视锥剔除复用 */
+  public getCullableInstancedMeshes(): readonly THREE.InstancedMesh[] {
+    return this.cullableInstancedMeshes;
+  }
+
   public dispose(): void {
     for (const item of this.disposables) {
       item.dispose();
     }
     this.disposables.length = 0;
+    this.cullableInstancedMeshes.length = 0;
     this.beaconBulbMat = null;
     this.signFaceMat = null;
     this.root.removeFromParent();
@@ -399,6 +407,7 @@ export class RooftopEcologyBuilder {
     inst.computeBoundingSphere();
 
     this.root.add(inst);
+    this.cullableInstancedMeshes.push(inst);
     this.disposables.push(geometry, material);
   }
 

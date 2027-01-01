@@ -23,6 +23,12 @@ export class CharacterPhysicsController {
 
   private static readonly CAPSULE_HALF_HEIGHT = 0.55;
   private static readonly CAPSULE_RADIUS = 0.35;
+  private static readonly MAX_SLOPE_CLIMB_RAD = (52 * Math.PI) / 180;
+  private static readonly WALKABLE_NORMAL_MIN_Y = Math.cos(
+    CharacterPhysicsController.MAX_SLOPE_CLIMB_RAD,
+  );
+  // 接地吸附由 enableSnapToGround(0.55) 承担，仅保留极小下压速度触发贴地，避免大下压力在可走斜坡投影形成逆坡起步死锁
+  private static readonly GROUNDED_STICK_VELOCITY = -0.08;
 
   public initialize(world: RAPIER.World, spawnPos: THREE.Vector3, initialYaw: number): void {
     this.yaw = initialYaw;
@@ -41,7 +47,7 @@ export class CharacterPhysicsController {
     this.controller = world.createCharacterController(0.05);
     this.controller.enableAutostep(0.45, 0.22, true);
     this.controller.enableSnapToGround(0.55);
-    this.controller.setMaxSlopeClimbAngle((52 * Math.PI) / 180);
+    this.controller.setMaxSlopeClimbAngle(CharacterPhysicsController.MAX_SLOPE_CLIMB_RAD);
     this.controller.setMinSlopeSlideAngle((56 * Math.PI) / 180);
     this.controller.setApplyImpulsesToDynamicBodies(true);
   }
@@ -105,8 +111,9 @@ export class CharacterPhysicsController {
 
     const wasGrounded = this.controller.computedGrounded();
     if (wasGrounded) {
-      // 重庆陡坡下坡需足够向下的贴地吸附速度，避免高速下坡时离地闪烁触发微抖动
-      this.verticalVelocity = cmd.jumpOrHandbrake ? 7.8 : -3.5;
+      this.verticalVelocity = cmd.jumpOrHandbrake
+        ? 7.8
+        : CharacterPhysicsController.GROUNDED_STICK_VELOCITY;
     } else {
       this.verticalVelocity += gravityY * dt;
     }
@@ -121,12 +128,25 @@ export class CharacterPhysicsController {
     const nowGrounded = this.controller.computedGrounded();
     let bestFloorHandle: number | null = null;
     let bestFloorNormalY = 0.45;
+    let hitBlockingWall = false;
+    const moveDirX = moveLen > 0.001 ? moveX / moveLen : 0;
+    const moveDirZ = moveLen > 0.001 ? moveZ / moveLen : 0;
     const collisionCount = this.controller.numComputedCollisions();
     for (let i = 0; i < collisionCount; i += 1) {
       const col = this.controller.computedCollision(i);
-      if (col?.collider && col.normal1.y > bestFloorNormalY) {
+      if (!col?.collider) {
+        continue;
+      }
+      if (col.normal1.y > bestFloorNormalY) {
         bestFloorNormalY = col.normal1.y;
         bestFloorHandle = col.collider.handle;
+      }
+      if (
+        moveLen > 0.001 &&
+        col.normal1.y < CharacterPhysicsController.WALKABLE_NORMAL_MIN_Y &&
+        col.normal1.x * moveDirX + col.normal1.z * moveDirZ < -0.2
+      ) {
+        hitBlockingWall = true;
       }
     }
     if (bestFloorHandle !== null) {
@@ -144,8 +164,8 @@ export class CharacterPhysicsController {
     this.body.setNextKinematicTranslation(nextPos);
 
     const appliedSpeedMs = Math.hypot(applied.x, applied.z) / dt;
-    // 若撞墙被阻挡则及时清零对应残余期望速度，防止松键后继续蹭墙滑动
-    if (appliedSpeedMs < planarVel * 0.25 && moveLen > 0.001) {
+    // 仅在真正撞击墙体或不可攀爬陡壁受阻时衰减残余期望速度，防止可走斜坡起步被误判锁死
+    if (hitBlockingWall && appliedSpeedMs < planarVel * 0.25 && moveLen > 0.001) {
       this.velX *= 0.5;
       this.velZ *= 0.5;
     }

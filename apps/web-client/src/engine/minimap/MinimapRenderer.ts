@@ -53,8 +53,10 @@ export class MinimapRenderer {
 
   private navTarget: RadarNavTargetPoint | null = null;
   private navPath: Array<[number, number, number]> = [];
+  private navReachable = false;
+  private navDistanceMeters: number | null = null;
   private navPathDrivingMode = false;
-  private lastRouteOrigin = { x: Infinity, z: Infinity };
+  private lastRouteOrigin = { x: Infinity, y: Infinity, z: Infinity };
   private lastPlayerPos = { x: 0, y: 0, z: 0 };
 
   private static readonly RELIEF_TEX_SIZE = 720;
@@ -77,7 +79,7 @@ export class MinimapRenderer {
       this.heightGrid,
       MinimapRenderer.RELIEF_TEX_SIZE,
     );
-    this.navigator = new RoadGraphNavigator(data.roads);
+    this.navigator = new RoadGraphNavigator(data.roads, data.roadConnections);
   }
 
   public attachCanvas(canvas: HTMLCanvasElement | null): void {
@@ -129,6 +131,9 @@ export class MinimapRenderer {
   public clearWaypoint(): void {
     this.navTarget = null;
     this.navPath = [];
+    this.navReachable = false;
+    this.navDistanceMeters = null;
+    this.lastRouteOrigin = { x: Infinity, y: Infinity, z: Infinity };
   }
 
   /** 将雷达画布上的鼠标点击像素反投影回三维世界坐标，吸附最近道路并建立 GPS 导航 */
@@ -154,7 +159,7 @@ export class MinimapRenderer {
     const worldZ = Math.max(-half, Math.min(half, this.currentFocusZ + dz));
     const terrainY = this.sampleTerrainHeight(worldX, worldZ);
 
-    const snapped = this.navigator.snapToNearestNode(worldX, terrainY, worldZ, isDriving);
+    const snapped = this.navigator.snapToNearestEdge(worldX, terrainY, worldZ, isDriving);
     if (snapped) {
       const roadTitle = snapped.roadName ? `导航 · ${snapped.roadName}` : '战术导航标点';
       this.setWaypoint(snapped.x, snapped.y, snapped.z, roadTitle, isDriving);
@@ -163,46 +168,39 @@ export class MinimapRenderer {
     }
   }
 
-  /** 导出当前 GPS 导航终点与三维路径点序列，供 3D 实景导引光柱与雷达同步渲染 */
+  /** 导出当前 GPS 导航终点、可达性与三维路径点序列，供 3D 实景信标与雷达同步渲染 */
   public getNavRouteSnapshot(): {
     target: { x: number; y: number; z: number } | null;
     path: ReadonlyArray<[number, number, number]>;
+    reachable: boolean;
   } {
     return {
       target: this.navTarget,
       path: this.navPath,
+      reachable: this.navReachable,
     };
   }
 
-  /** 读取当前 GPS 导航剩余路径距离与相对目标海拔高差摘要 */
+  /** 读取当前 GPS 导航可达性、剩余道路距离与相对目标海拔高差摘要 */
   public getNavSummary(): RadarNavSummary {
     if (!this.navTarget) {
       return {
         active: false,
+        reachable: false,
         targetLabel: '',
-        distanceMeters: 0,
+        distanceMeters: null,
         deltaElevationMeters: 0,
       };
     }
 
-    let totalDist = 0;
-    if (this.navPath.length >= 2) {
-      for (let i = 0; i < this.navPath.length - 1; i += 1) {
-        const a = this.navPath[i];
-        const b = this.navPath[i + 1];
-        totalDist += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-      }
-    } else {
-      totalDist = Math.hypot(
-        this.navTarget.x - this.lastPlayerPos.x,
-        this.navTarget.z - this.lastPlayerPos.z,
-      );
-    }
-
     return {
       active: true,
+      reachable: this.navReachable,
       targetLabel: this.navTarget.label,
-      distanceMeters: Math.round(totalDist),
+      distanceMeters:
+        this.navReachable && this.navDistanceMeters !== null
+          ? Math.round(this.navDistanceMeters)
+          : null,
       deltaElevationMeters: Math.round(this.navTarget.y - this.lastPlayerPos.y),
     };
   }
@@ -249,14 +247,19 @@ export class MinimapRenderer {
         this.navTarget.x - state.playerX,
         this.navTarget.z - state.playerZ,
       );
-      if (distToGoal < 16 && Math.abs(this.navTarget.y - state.playerY) < 12) {
+      if (
+        this.navReachable &&
+        distToGoal < 16 &&
+        Math.abs(this.navTarget.y - state.playerY) < 12
+      ) {
         this.clearWaypoint();
       } else if (
         this.navPathDrivingMode !== state.isDriving ||
         Math.hypot(
           state.playerX - this.lastRouteOrigin.x,
           state.playerZ - this.lastRouteOrigin.z,
-        ) > 26
+        ) > 26 ||
+        Math.abs(state.playerY - this.lastRouteOrigin.y) > 2.5
       ) {
         this.recomputeNavRoute(state.isDriving);
       }
@@ -360,7 +363,7 @@ export class MinimapRenderer {
       this.currentViewYaw,
     );
 
-    if (this.navTarget && this.navPath.length >= 2) {
+    if (this.navTarget && this.navReachable && this.navPath.length >= 2) {
       drawGpsRouteRibbon(ctx, this.navPath, project3D, state.elapsedSeconds);
     }
 
@@ -372,7 +375,15 @@ export class MinimapRenderer {
       drawParkedVehicleBlip(ctx, state, project3D, w, h, this.currentViewYaw);
     }
 
-    drawLandmarkAndWaypointBlips(ctx, state, this.navTarget, project3D, w, h);
+    drawLandmarkAndWaypointBlips(
+      ctx,
+      state,
+      this.navTarget,
+      this.navReachable,
+      project3D,
+      w,
+      h,
+    );
     drawRadarVignetteAndCompass(ctx, w, h, this.currentViewYaw);
     drawPlayerChevron(
       ctx,
@@ -392,15 +403,25 @@ export class MinimapRenderer {
 
   private recomputeNavRoute(isDriving: boolean): void {
     if (!this.navTarget || !this.navigator) {
+      this.navPath = [];
+      this.navReachable = false;
+      this.navDistanceMeters = null;
       return;
     }
     this.navPathDrivingMode = isDriving;
-    this.lastRouteOrigin = { x: this.lastPlayerPos.x, z: this.lastPlayerPos.z };
-    this.navPath = this.navigator.computeRoute(
+    this.lastRouteOrigin = {
+      x: this.lastPlayerPos.x,
+      y: this.lastPlayerPos.y,
+      z: this.lastPlayerPos.z,
+    };
+    const result = this.navigator.computeRouteResult(
       this.lastPlayerPos,
       this.navTarget,
       !isDriving,
     );
+    this.navPath = result.points;
+    this.navReachable = result.status !== 'unreachable';
+    this.navDistanceMeters = result.distanceMeters;
   }
 
   private syncCanvasResolution(): void {

@@ -1,11 +1,250 @@
-"""渝中半岛地形高度场、立体道路桥墩、隧道洞门与分组建筑挤出几何构建器"""
+"""渝中半岛地形高度场、桥梁净空削坡采样与分组建筑挤出几何构建器"""
 
 import math
 import bmesh
 import bpy
-from mathutils import Vector
 
-RoadFootprintEntry = tuple[int, float, bool, bool, float, float, float, float, list[list[float]]]
+from .fillet_geometry import dist_point_to_segment_2d, point_near_building
+
+
+def sample_heightfield_z(z_grid: list[list[float]], half_extent: float, x: float, y: float) -> float:
+    """双线性采样地形高程网格，供高架桥墩、桥台与隧道洞门基础精准扎入山体/河床"""
+    n = len(z_grid)
+    u = max(0.0, min(1.0, (x + half_extent) / (2.0 * half_extent))) * (n - 1)
+    v = max(0.0, min(1.0, (y + half_extent) / (2.0 * half_extent))) * (n - 1)
+    ix = min(n - 2, int(u))
+    iy = min(n - 2, int(v))
+    fx = u - ix
+    fy = v - iy
+    return (
+        z_grid[iy][ix] * (1.0 - fx) * (1.0 - fy)
+        + z_grid[iy][ix + 1] * fx * (1.0 - fy)
+        + z_grid[iy + 1][ix] * (1.0 - fx) * fy
+        + z_grid[iy + 1][ix + 1] * fx * fy
+    )
+
+
+def sample_heightfield_tri_min_z(z_grid: list[list[float]], half_extent: float, x: float, y: float) -> float:
+    """计算地形网格单元两种对角线三角剖分与双线性插值的最低可见地表高程，防止裙墙底边在坡面局部透空"""
+    n = len(z_grid)
+    u = max(0.0, min(1.0, (x + half_extent) / (2.0 * half_extent))) * (n - 1)
+    v = max(0.0, min(1.0, (y + half_extent) / (2.0 * half_extent))) * (n - 1)
+    ix = min(n - 2, int(u))
+    iy = min(n - 2, int(v))
+    fx = u - ix
+    fy = v - iy
+    z00 = z_grid[iy][ix]
+    z10 = z_grid[iy][ix + 1]
+    z11 = z_grid[iy + 1][ix + 1]
+    z01 = z_grid[iy + 1][ix]
+    z_diag_a = z00 + fx * (z10 - z00) + fy * (z11 - z10) if fx >= fy else z00 + fy * (z01 - z00) + fx * (z11 - z01)
+    z_diag_b = (
+        z00 + fx * (z10 - z00) + fy * (z01 - z00)
+        if fx + fy <= 1.0
+        else z11 + (1.0 - fx) * (z01 - z11) + (1.0 - fy) * (z10 - z11)
+    )
+    z_bi = (
+        z00 * (1.0 - fx) * (1.0 - fy)
+        + z10 * fx * (1.0 - fy)
+        + z01 * (1.0 - fx) * fy
+        + z11 * fx * fy
+    )
+    return min(z_diag_a, z_diag_b, z_bi)
+
+
+def _sample_heightfield_tri_max_z(z_grid: list[list[float]], half_extent: float, x: float, y: float) -> float:
+    """计算地形单元两种三角剖分与双线性插值的最高可见地表高程，用于定位穿出桥面的草坡凸包"""
+    n = len(z_grid)
+    u = max(0.0, min(1.0, (x + half_extent) / (2.0 * half_extent))) * (n - 1)
+    v = max(0.0, min(1.0, (y + half_extent) / (2.0 * half_extent))) * (n - 1)
+    ix = min(n - 2, int(u))
+    iy = min(n - 2, int(v))
+    fx = u - ix
+    fy = v - iy
+    z00 = z_grid[iy][ix]
+    z10 = z_grid[iy][ix + 1]
+    z11 = z_grid[iy + 1][ix + 1]
+    z01 = z_grid[iy + 1][ix]
+    z_diag_a = z00 + fx * (z10 - z00) + fy * (z11 - z10) if fx >= fy else z00 + fy * (z01 - z00) + fx * (z11 - z01)
+    z_diag_b = (
+        z00 + fx * (z10 - z00) + fy * (z01 - z00)
+        if fx + fy <= 1.0
+        else z11 + (1.0 - fx) * (z01 - z11) + (1.0 - fy) * (z10 - z11)
+    )
+    z_bi = (
+        z00 * (1.0 - fx) * (1.0 - fy)
+        + z10 * fx * (1.0 - fy)
+        + z01 * (1.0 - fx) * fy
+        + z11 * fx * fy
+    )
+    return max(z_diag_a, z_diag_b, z_bi)
+
+
+def carve_terrain_under_bridges(
+    z_grid: list[list[float]],
+    half_extent: float,
+    active_roads: list[dict],
+    buildings: list[dict],
+) -> tuple[list[list[float]], int]:
+    """
+    对穿出高架桥面的极少数粗粒度地形网格顶点执行内存态局部削坡，严禁改写原始 GIS 源数据：
+    - 仅在桥面中心线及双侧车道实测被可见地形穿透时微调桥下紧邻网格点（距桥中线 <= 7.5m）
+    - 自动保护所有非桥梁地面道路（10m 缓冲区）与建筑轮廓（6m 缓冲区），杜绝牵连邻近街区
+    """
+    out = [list(row) for row in z_grid]
+    n = len(out)
+    step = (2.0 * half_extent) / (n - 1)
+    surface_roads = [rd for rd in active_roads if not rd.get("bridge") and rd.get("kind") != "steps" and len(rd["points"]) >= 2]
+    bridges = [rd for rd in active_roads if rd.get("bridge") and rd.get("kind") != "steps" and len(rd["points"]) >= 2]
+
+    def vertex_protected(gx: float, gy: float) -> bool:
+        if point_near_building(gx, gy, buildings, margin=6.0):
+            return True
+        for sr in surface_roads:
+            pts = sr["points"]
+            for k in range(len(pts) - 1):
+                if dist_point_to_segment_2d(gx, gy, pts[k], pts[k + 1])[0] < 10.0:
+                    return True
+        return False
+
+    touched: set[tuple[int, int]] = set()
+    # 多轮小步迭代收敛，直至桥面中线与有效车行道边缘均低于桥面高程至少 0.15m
+    for _ in range(4):
+        changed_pass = False
+        for rd in bridges:
+            pts = rd["points"]
+            hw = float(rd["width"]) * 0.5
+            lane_probe = max(0.0, hw - 0.15)
+            for k in range(len(pts) - 1):
+                a, b = pts[k], pts[k + 1]
+                dx, dy = b[0] - a[0], b[1] - a[1]
+                seg_l = math.hypot(dx, dy)
+                if seg_l < 1e-4:
+                    continue
+                nx, ny = -dy / seg_l, dx / seg_l
+                n_sub = max(1, int(math.ceil(seg_l / 2.0)))
+                for s in range(n_sub + 1):
+                    f = s / n_sub
+                    cx = a[0] + dx * f
+                    cy = a[1] + dy * f
+                    cz = a[2] + (b[2] - a[2]) * f
+                    for lat in (0.0, -lane_probe, lane_probe):
+                        px = cx + nx * lat
+                        py = cy + ny * lat
+                        t_max = _sample_heightfield_tri_max_z(out, half_extent, px, py)
+                        excess = t_max - (cz - 0.15)
+                        if excess <= 0.0:
+                            continue
+                        u = max(0.0, min(1.0, (px + half_extent) / (2.0 * half_extent))) * (n - 1)
+                        v = max(0.0, min(1.0, (py + half_extent) / (2.0 * half_extent))) * (n - 1)
+                        ix = min(n - 2, int(u))
+                        iy = min(n - 2, int(v))
+                        fx = u - ix
+                        fy = v - iy
+                        corners = (
+                            (ix, iy, (1.0 - fx) * (1.0 - fy)),
+                            (ix + 1, iy, fx * (1.0 - fy)),
+                            (ix, iy + 1, (1.0 - fx) * fy),
+                            (ix + 1, iy + 1, fx * fy),
+                        )
+                        # 优先削低直接位于桥下支持带宽内且未受地面道路/建筑保护的网格顶点
+                        cands: list[tuple[int, int, float]] = []
+                        for vx_i, vy_i, w_i in corners:
+                            if w_i < 0.08:
+                                continue
+                            gx = -half_extent + vx_i * step
+                            gy = -half_extent + vy_i * step
+                            if math.hypot(gx - cx, gy - cy) > max(7.5, step * 0.65):
+                                continue
+                            if vertex_protected(gx, gy):
+                                continue
+                            cands.append((vx_i, vy_i, w_i))
+                        if not cands:
+                            continue
+                        w_sum = sum(w_i for _, _, w_i in cands)
+                        for vx_i, vy_i, w_i in cands:
+                            orig_z = z_grid[vy_i][vx_i]
+                            drop_step = (excess + 0.05) * (w_i / w_sum) / max(0.35, w_sum)
+                            target_z = max(orig_z - 2.8, out[vy_i][vx_i] - drop_step)
+                            if target_z < out[vy_i][vx_i] - 1e-4:
+                                out[vy_i][vx_i] = target_z
+                                touched.add((vx_i, vy_i))
+                                changed_pass = True
+        if not changed_pass:
+            break
+
+    return (out, len(touched))
+
+
+def lower_terrain_under_surface_roads(
+    z_grid: list[list[float]],
+    half_extent: float,
+    active_roads: list[dict],
+) -> tuple[list[list[float]], int]:
+    """微调地面道路正下方因粗网格弦高或量化误差反穿路面的地形顶点，保留 0.18m 净空而不削改山坡"""
+    out = [list(row) for row in z_grid]
+    n = len(out)
+    step = (2.0 * half_extent) / (n - 1)
+    surface_roads = [
+        rd for rd in active_roads
+        if not rd.get("bridge") and rd.get("kind") != "steps" and len(rd["points"]) >= 2
+    ]
+    touched: set[tuple[int, int]] = set()
+    for _ in range(3):
+        changed = False
+        for rd in surface_roads:
+            pts = rd["points"]
+            hw = float(rd["width"]) * 0.5
+            lane_probe = max(0.0, hw - 0.25)
+            for k in range(len(pts) - 1):
+                a, b = pts[k], pts[k + 1]
+                dx, dy = b[0] - a[0], b[1] - a[1]
+                seg_l = math.hypot(dx, dy)
+                if seg_l < 1e-4:
+                    continue
+                nx, ny = -dy / seg_l, dx / seg_l
+                n_sub = max(1, int(math.ceil(seg_l / 2.0)))
+                for s in range(n_sub + 1):
+                    f = s / n_sub
+                    cx = a[0] + dx * f
+                    cy = a[1] + dy * f
+                    cz = a[2] + (b[2] - a[2]) * f
+                    for lat in (0.0, -lane_probe, lane_probe):
+                        px = cx + nx * lat
+                        py = cy + ny * lat
+                        t_max = _sample_heightfield_tri_max_z(out, half_extent, px, py)
+                        excess = t_max - (cz - 0.18)
+                        if excess <= 0.0 or excess > 0.65:
+                            continue
+                        u = max(0.0, min(1.0, (px + half_extent) / (2.0 * half_extent))) * (n - 1)
+                        v = max(0.0, min(1.0, (py + half_extent) / (2.0 * half_extent))) * (n - 1)
+                        ix = min(n - 2, int(u))
+                        iy = min(n - 2, int(v))
+                        fx = u - ix
+                        fy = v - iy
+                        for vx_i, vy_i, w_i in (
+                            (ix, iy, (1.0 - fx) * (1.0 - fy)),
+                            (ix + 1, iy, fx * (1.0 - fy)),
+                            (ix, iy + 1, (1.0 - fx) * fy),
+                            (ix + 1, iy + 1, fx * fy),
+                        ):
+                            if w_i < 0.08:
+                                continue
+                            gx = -half_extent + vx_i * step
+                            gy = -half_extent + vy_i * step
+                            if math.hypot(gx - cx, gy - cy) > max(hw + 0.6, step * 0.55):
+                                continue
+                            orig_z = z_grid[vy_i][vx_i]
+                            if orig_z > cz + 0.6:
+                                continue
+                            target_z = max(orig_z - 0.45, out[vy_i][vx_i] - excess - 0.02)
+                            if target_z < out[vy_i][vx_i] - 1e-4:
+                                out[vy_i][vx_i] = target_z
+                                touched.add((vx_i, vy_i))
+                                changed = True
+        if not changed:
+            break
+    return (out, len(touched))
 
 
 def build_heightfield_object(
@@ -79,554 +318,6 @@ def build_heightfield_object(
     obj = bpy.data.objects.new(obj_name, mesh)
     collection.objects.link(obj)
     return obj
-
-
-def build_road_footprint_index(roads: list[dict]) -> list[RoadFootprintEntry]:
-    """预构建全城非梯坎道路的 2D 包围盒、桥梁标记与折线索引，供护栏、桥墩与路口平顺过渡避让"""
-    index: list[RoadFootprintEntry] = []
-    for idx, rd in enumerate(roads):
-        if rd["kind"] == "steps":
-            continue
-        pts = rd["points"]
-        if len(pts) < 2:
-            continue
-        half_w = float(rd["width"]) * 0.5
-        is_link = rd["kind"].endswith("_link")
-        is_bridge = bool(rd.get("bridge", False))
-        pad = half_w + (1.45 if is_link else 0.0)
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        index.append((idx, half_w, is_link, is_bridge, min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad, pts))
-    return index
-
-
-def point_in_other_road_deck(
-    cur_idx: int,
-    px: float,
-    py: float,
-    pz: float,
-    road_index: list[RoadFootprintEntry],
-) -> bool:
-    """判断桥梁防撞护栏采样点是否侵入另一条同层机动/步行车道，对匝道汇入/分流口自动放宽开口宽度"""
-    for o_idx, o_half_w, o_is_link, _, min_x, max_x, min_y, max_y, o_pts in road_index:
-        if o_idx == cur_idx:
-            continue
-        if px < min_x or px > max_x or py < min_y or py > max_y:
-            continue
-        thresh = (o_half_w + 1.40) if o_is_link else max(0.5, o_half_w - 0.05)
-        thresh_sq = thresh * thresh
-        for k in range(len(o_pts) - 1):
-            a = o_pts[k]
-            b = o_pts[k + 1]
-            vx = b[0] - a[0]
-            vy = b[1] - a[1]
-            lsq = vx * vx + vy * vy
-            if lsq < 1e-6:
-                continue
-            u_raw = ((px - a[0]) * vx + (py - a[1]) * vy) / lsq
-            if u_raw < 0.0 or u_raw > 1.0:
-                continue
-            dx = px - (a[0] + vx * u_raw)
-            dy = py - (a[1] + vy * u_raw)
-            if dx * dx + dy * dy < thresh_sq:
-                oz = a[2] + (b[2] - a[2]) * u_raw
-                if abs(pz - oz) < 2.2:
-                    return True
-    return False
-
-
-def sample_heightfield_z(z_grid: list[list[float]], half_extent: float, x: float, y: float) -> float:
-    """双线性采样地形高程网格，供高架桥墩与隧道洞门基础精准扎入山体/河床"""
-    n = len(z_grid)
-    u = max(0.0, min(1.0, (x + half_extent) / (2.0 * half_extent))) * (n - 1)
-    v = max(0.0, min(1.0, (y + half_extent) / (2.0 * half_extent))) * (n - 1)
-    ix = min(n - 2, int(u))
-    iy = min(n - 2, int(v))
-    fx = u - ix
-    fy = v - iy
-    return (
-        z_grid[iy][ix] * (1.0 - fx) * (1.0 - fy)
-        + z_grid[iy][ix + 1] * fx * (1.0 - fy)
-        + z_grid[iy + 1][ix] * (1.0 - fx) * fy
-        + z_grid[iy + 1][ix + 1] * fx * fy
-    )
-
-
-def add_octagonal_pier(bm: bmesh.types.BMesh, cx: float, cy: float, z_bot: float, z_top: float, radius: float) -> None:
-    """生成纤细八角截面混凝土高架桥墩"""
-    if z_top - z_bot < 1.2:
-        return
-    sides = 8
-    vb = []
-    vt = []
-    for k in range(sides):
-        ang = (k + 0.5) * (2.0 * math.pi / sides)
-        px = cx + math.cos(ang) * radius
-        py = cy + math.sin(ang) * radius
-        vb.append(bm.verts.new((px, py, z_bot)))
-        vt.append(bm.verts.new((px, py, z_top)))
-    for k in range(sides):
-        nk = (k + 1) % sides
-        try:
-            bm.faces.new((vb[k], vb[nk], vt[nk], vt[k]))
-        except ValueError:
-            pass
-    try:
-        bm.faces.new(vt)
-    except ValueError:
-        pass
-
-
-def append_tunnel_portal(
-    bm_portal: bmesh.types.BMesh,
-    bm_dark: bmesh.types.BMesh,
-    bm_col: bmesh.types.BMesh,
-    end_pt: list[float],
-    inward_dir: tuple[float, float],
-    width: float,
-    ground_z: float,
-) -> None:
-    """在真实隧道口高架断头处构建重庆混凝土拱形隧道洞门、暗邃洞室背板、落地桥台与防坠物理封门"""
-    dx, dy = inward_dir
-    dlen = math.hypot(dx, dy) or 1.0
-    tx, ty = dx / dlen, dy / dlen
-    ox, oy = -tx, -ty
-    nx, ny = -ty, tx
-
-    px, py, pz = end_pt[0], end_pt[1], end_pt[2]
-    half_w = width * 0.5 + 0.55
-    wall_t = 0.85
-    portal_h = 5.4
-    depth = 3.8
-
-    def add_local_box(target_bm: bmesh.types.BMesh, u0: float, u1: float, v0: float, v1: float, z0: float, z1: float) -> None:
-        corners = [
-            (u0, v0, z0), (u1, v0, z0), (u1, v1, z0), (u0, v1, z0),
-            (u0, v0, z1), (u1, v0, z1), (u1, v1, z1), (u0, v1, z1),
-        ]
-        vs = [
-            target_bm.verts.new((px + nx * u + ox * v, py + ny * u + oy * v, pz + z))
-            for u, v, z in corners
-        ]
-        quads = (
-            (0, 3, 2, 1), (4, 5, 6, 7),
-            (0, 1, 5, 4), (2, 3, 7, 6),
-            (1, 2, 6, 5), (3, 0, 4, 7),
-        )
-        for q in quads:
-            try:
-                target_bm.faces.new((vs[q[0]], vs[q[1]], vs[q[2]], vs[q[3]]))
-            except ValueError:
-                pass
-
-    add_local_box(bm_portal, -half_w - wall_t, -half_w, -0.3, depth, -1.2, portal_h)
-    add_local_box(bm_portal, half_w, half_w + wall_t, -0.3, depth, -1.2, portal_h)
-    add_local_box(bm_portal, -half_w - wall_t - 0.35, half_w + wall_t + 0.35, -0.45, depth + 0.25, portal_h - 1.15, portal_h + 0.65)
-    foot_drop = min(-2.5, (ground_z - pz) - 3.0)
-    add_local_box(bm_portal, -half_w - wall_t * 0.6, -half_w + 0.6, 0.2, depth - 0.2, foot_drop, -1.05)
-    add_local_box(bm_portal, half_w - 0.6, half_w + wall_t * 0.6, 0.2, depth - 0.2, foot_drop, -1.05)
-
-    add_local_box(bm_dark, -half_w, half_w, depth - 0.65, depth, -0.2, portal_h - 1.15)
-    add_local_box(bm_col, -half_w - 0.2, half_w + 0.2, 0.15, 0.95, 0.0, 2.2)
-
-
-def append_ribbon_to_bmesh(
-    bm: bmesh.types.BMesh,
-    pts_3d: list[list[float]],
-    width: float,
-    thickness: float,
-    add_parapets: bool,
-    include_bottom: bool = True,
-    road_idx: int = -1,
-    road_index: list[RoadFootprintEntry] | None = None,
-    z_grid: list[list[float]] | None = None,
-    half_extent: float = 0.0,
-    bm_abutment: bmesh.types.BMesh | None = None,
-) -> None:
-    """沿三维中心折线挤出带厚度路面/桥面，自动处理错层内收、斜交路口边角贴平、桥路宽厚渐缩与防坠护栏"""
-    half_w = width * 0.5
-    if len(pts_3d) < 2:
-        return
-
-    # 细分长折线段（<= 4.0m），确保陡坡斜交路口与宽窄桥接过渡区平滑贴合而不形成硬直悬挑板
-    work_pts: list[list[float]] = [pts_3d[0]]
-    if road_index is not None and road_idx >= 0:
-        for i in range(len(pts_3d) - 1):
-            a, b = pts_3d[i], pts_3d[i + 1]
-            seg_l = math.hypot(b[0] - a[0], b[1] - a[1])
-            n_sub = max(1, int(math.ceil(seg_l / 4.0)))
-            for s in range(1, n_sub + 1):
-                f = s / n_sub
-                work_pts.append([
-                    a[0] + (b[0] - a[0]) * f,
-                    a[1] + (b[1] - a[1]) * f,
-                    a[2] + (b[2] - a[2]) * f,
-                ])
-    else:
-        work_pts = pts_3d
-
-    count = len(work_pts)
-    cum_s = [0.0] * count
-    for i in range(1, count):
-        cum_s[i] = cum_s[i - 1] + math.hypot(work_pts[i][0] - work_pts[i - 1][0], work_pts[i][1] - work_pts[i - 1][1])
-    total_len = cum_s[-1]
-
-    def find_terminal_connection(end_pt: list[float]) -> tuple[float | None, bool]:
-        """检测道路起终点对接的其他道路半宽与类型，供主路接窄桥宽度渐缩与桥端底板厚度渐薄"""
-        if road_index is None or road_idx < 0:
-            return (None, False)
-        ex, ey, ez = end_pt[0], end_pt[1], end_pt[2]
-        best_hw: float | None = None
-        meets_surface = False
-        for o_idx, o_half_w, _, o_is_bridge, min_x, max_x, min_y, max_y, o_pts in road_index:
-            if o_idx == road_idx:
-                continue
-            if ex < min_x - 2.0 or ex > max_x + 2.0 or ey < min_y - 2.0 or ey > max_y + 2.0:
-                continue
-            for ep in (o_pts[0], o_pts[-1]):
-                if math.hypot(ex - ep[0], ey - ep[1]) < 1.8 and abs(ez - ep[2]) < 1.2:
-                    if not o_is_bridge:
-                        meets_surface = True
-                    if best_hw is None or o_half_w < best_hw:
-                        best_hw = o_half_w
-        return (best_hw, meets_surface)
-
-    start_conn_hw, start_meets_surface = find_terminal_connection(work_pts[0])
-    end_conn_hw, end_meets_surface = find_terminal_connection(work_pts[-1])
-
-    top_left = []
-    top_right = []
-    bot_left = []
-    bot_right = []
-
-    def resolve_trimmed_half_width(
-        cx: float,
-        cy: float,
-        cz: float,
-        dir_x: float,
-        dir_y: float,
-        base_hw: float,
-    ) -> float:
-        """若上层地面道路外缘压入下方错层并行/汇入车道（高差 0.35~8.5m），自动内收该侧半宽防止悬挑切车"""
-        if add_parapets or road_index is None or road_idx < 0:
-            return base_hw
-        eff_hw = base_hw
-        ex = cx + dir_x * base_hw
-        ey = cy + dir_y * base_hw
-        for o_idx, o_half_w, _, _, min_x, max_x, min_y, max_y, o_pts in road_index:
-            if o_idx == road_idx:
-                continue
-            if ex < min_x - base_hw or ex > max_x + base_hw or ey < min_y - base_hw or ey > max_y + base_hw:
-                continue
-            for k in range(len(o_pts) - 1):
-                a, b = o_pts[k], o_pts[k + 1]
-                vx, vy = b[0] - a[0], b[1] - a[1]
-                lsq = vx * vx + vy * vy
-                if lsq < 1e-6:
-                    continue
-                t = max(0.0, min(1.0, ((cx - a[0]) * vx + (cy - a[1]) * vy) / lsq))
-                ox = a[0] + vx * t
-                oy = a[1] + vy * t
-                oz = a[2] + (b[2] - a[2]) * t
-                dz = cz - oz
-                if dz <= 0.35 or dz >= 8.5:
-                    continue
-                to_o_x = ox - cx
-                to_o_y = oy - cy
-                proj = to_o_x * dir_x + to_o_y * dir_y
-                if proj <= 0.2:
-                    continue
-                center_dist = math.hypot(to_o_x, to_o_y)
-                if center_dist < eff_hw + o_half_w - 0.1:
-                    safe_hw = max(1.65, center_dist - o_half_w - 0.28)
-                    if safe_hw < eff_hw:
-                        eff_hw = safe_hw
-        return eff_hw
-
-    def blend_junction_edge_z(lx: float, ly: float, cz: float, dir_x: float, dir_y: float) -> float:
-        """仅对斜交 Y/T 路口（夹角 > 35°，|dot| < 0.82）落入下方相交主路车道内的边角顶点平滑压平，绝不拉歪平行双幅车道"""
-        if add_parapets or road_index is None or road_idx < 0:
-            return cz
-        best_z = cz
-        for o_idx, o_half_w, _, o_is_bridge, min_x, max_x, min_y, max_y, o_pts in road_index:
-            if o_idx == road_idx or o_is_bridge:
-                continue
-            if lx < min_x - 1.2 or lx > max_x + 1.2 or ly < min_y - 1.2 or ly > max_y + 1.2:
-                continue
-            lim = o_half_w + 0.85
-            lim_sq = lim * lim
-            for k in range(len(o_pts) - 1):
-                a, b = o_pts[k], o_pts[k + 1]
-                vx, vy = b[0] - a[0], b[1] - a[1]
-                lsq = vx * vx + vy * vy
-                if lsq < 1e-6:
-                    continue
-                ol = math.sqrt(lsq)
-                if abs(dir_x * (vx / ol) + dir_y * (vy / ol)) >= 0.82:
-                    continue
-                t = max(0.0, min(1.0, ((lx - a[0]) * vx + (ly - a[1]) * vy) / lsq))
-                ox = a[0] + vx * t
-                oy = a[1] + vy * t
-                dx = lx - ox
-                dy = ly - oy
-                if dx * dx + dy * dy <= lim_sq:
-                    oz = a[2] + (b[2] - a[2]) * t
-                    dz = cz - oz
-                    if 0.10 < dz < 2.6:
-                        cand_z = oz + 0.01
-                        if cand_z < best_z:
-                            best_z = cand_z
-        return best_z
-
-    for i in range(count):
-        curr = Vector(work_pts[i])
-        if i == 0:
-            tangent = Vector(work_pts[1]) - curr
-        elif i == count - 1:
-            tangent = curr - Vector(work_pts[i - 1])
-        else:
-            tangent = Vector(work_pts[i + 1]) - Vector(work_pts[i - 1])
-
-        tx, ty = tangent.x, tangent.y
-        tlen = math.hypot(tx, ty)
-        if tlen < 1e-5:
-            ux, uy = 0.0, 1.0
-            nx, ny = 1.0, 0.0
-        else:
-            ux, uy = tx / tlen, ty / tlen
-            nx, ny = -ty / tlen, tx / tlen
-
-        # 宽主路在对接窄桥/窄支路的最后 38m 内按公路缓和过渡曲线平滑渐缩半宽，消除折角突兀拐点与路肩断阶
-        local_hw = half_w
-        if not add_parapets and total_len > 4.0:
-            taper_span = min(38.0, total_len * 0.45)
-            if start_conn_hw is not None and start_conn_hw < half_w - 0.45 and cum_s[i] < taper_span:
-                u = cum_s[i] / taper_span
-                s_blend = u * u * (3.0 - 2.0 * u)
-                local_hw = min(local_hw, start_conn_hw + (half_w - start_conn_hw) * s_blend)
-            rem_s = total_len - cum_s[i]
-            if end_conn_hw is not None and end_conn_hw < half_w - 0.45 and rem_s < taper_span:
-                u = rem_s / taper_span
-                s_blend = u * u * (3.0 - 2.0 * u)
-                local_hw = min(local_hw, end_conn_hw + (half_w - end_conn_hw) * s_blend)
-
-        hw_l = resolve_trimmed_half_width(curr.x, curr.y, curr.z, nx, ny, local_hw)
-        hw_r = resolve_trimmed_half_width(curr.x, curr.y, curr.z, -nx, -ny, local_hw)
-        lx, ly = curr.x + nx * hw_l, curr.y + ny * hw_l
-        rx, ry = curr.x - nx * hw_r, curr.y - ny * hw_r
-
-        lz = blend_junction_edge_z(lx, ly, curr.z, ux, uy)
-        rz = blend_junction_edge_z(rx, ry, curr.z, ux, uy)
-
-        tl = bm.verts.new((lx, ly, lz))
-        tr = bm.verts.new((rx, ry, rz))
-        top_left.append(tl)
-        top_right.append(tr)
-
-        if thickness > 0.05:
-            bl = bm.verts.new((lx, ly, lz - thickness))
-            br = bm.verts.new((rx, ry, rz - thickness))
-            bot_left.append(bl)
-            bot_right.append(br)
-
-    for i in range(count - 1):
-        try:
-            top_f = bm.faces.new((top_right[i], top_right[i + 1], top_left[i + 1], top_left[i]))
-            top_f.normal_update()
-            if top_f.normal.z < 0.0:
-                top_f.normal_flip()
-            if thickness > 0.05:
-                if include_bottom:
-                    bot_f = bm.faces.new((bot_left[i], bot_left[i + 1], bot_right[i + 1], bot_right[i]))
-                    bot_f.normal_update()
-                    if bot_f.normal.z > 0.0:
-                        bot_f.normal_flip()
-                bm.faces.new((top_left[i], top_left[i + 1], bot_left[i + 1], bot_left[i]))
-                bm.faces.new((bot_right[i], bot_right[i + 1], top_right[i + 1], top_right[i]))
-        except ValueError:
-            continue
-
-    if thickness > 0.05 and include_bottom:
-        try:
-            if not (add_parapets and start_meets_surface):
-                bm.faces.new((top_left[0], bot_left[0], bot_right[0], top_right[0]))
-            if not (add_parapets and end_meets_surface):
-                bm.faces.new((top_right[-1], bot_right[-1], bot_left[-1], top_left[-1]))
-        except ValueError:
-            pass
-
-    # 高架桥平接地面主路时，将低净空段落地变截面桥台写入浅灰混凝土桥墩网格（bm_abutment），彻底消除深色沥青腹板造成的背光暗腔感
-    if (
-        add_parapets
-        and bm_abutment is not None
-        and z_grid is not None
-        and half_extent > 0.0
-        and total_len > 2.0
-        and (start_meets_surface or end_meets_surface)
-    ):
-        abut_span = min(14.0, total_len * 0.4)
-        for is_start_end in (True, False):
-            if is_start_end and not start_meets_surface:
-                continue
-            if not is_start_end and not end_meets_surface:
-                continue
-            ab_indices = [
-                i for i in range(count)
-                if (cum_s[i] <= abut_span + 4.0 if is_start_end else (total_len - cum_s[i]) <= abut_span + 4.0)
-            ]
-            if len(ab_indices) < 2:
-                continue
-            ab_tl: list[bmesh.types.BMVert] = []
-            ab_tr: list[bmesh.types.BMVert] = []
-            ab_bl: list[bmesh.types.BMVert] = []
-            ab_br: list[bmesh.types.BMVert] = []
-            for idx_p in ab_indices:
-                p_l = top_left[idx_p].co
-                p_r = top_right[idx_p].co
-                c_pt = work_pts[idx_p]
-                gz_here = sample_heightfield_z(z_grid, half_extent, c_pt[0], c_pt[1])
-                clear_h = c_pt[2] - gz_here
-                d_end = cum_s[idx_p] if is_start_end else (total_len - cum_s[idx_p])
-                u = max(0.0, min(1.0, d_end / abut_span))
-                s_blend = u * u * (3.0 - 2.0 * u)
-                full_drop = max(thickness, min(5.5, clear_h + 2.0))
-                ab_thick = full_drop + (thickness - full_drop) * s_blend
-                top_z = c_pt[2] - 0.03
-                bot_z = c_pt[2] - ab_thick
-                # 桥台侧面外扩 3cm 覆盖深色桥板侧边并彻底杜绝与 Vis_Bridges_Yuzhong 侧面共面 Z-fighting
-                dx_lr = p_l.x - p_r.x
-                dy_lr = p_l.y - p_r.y
-                dlr = math.hypot(dx_lr, dy_lr) or 1.0
-                ox_ab = (dx_lr / dlr) * 0.03
-                oy_ab = (dy_lr / dlr) * 0.03
-                ab_tl.append(bm_abutment.verts.new((p_l.x + ox_ab, p_l.y + oy_ab, top_z)))
-                ab_tr.append(bm_abutment.verts.new((p_r.x - ox_ab, p_r.y - oy_ab, top_z)))
-                ab_bl.append(bm_abutment.verts.new((p_l.x + ox_ab, p_l.y + oy_ab, bot_z)))
-                ab_br.append(bm_abutment.verts.new((p_r.x - ox_ab, p_r.y - oy_ab, bot_z)))
-            for k in range(len(ab_indices) - 1):
-                try:
-                    bm_abutment.faces.new((ab_tl[k], ab_tl[k + 1], ab_bl[k + 1], ab_bl[k]))
-                    bm_abutment.faces.new((ab_br[k], ab_br[k + 1], ab_tr[k + 1], ab_tr[k]))
-                    bm_abutment.faces.new((ab_bl[k], ab_bl[k + 1], ab_br[k + 1], ab_br[k]))
-                except ValueError:
-                    pass
-            try:
-                bm_abutment.faces.new((ab_tl[0], ab_bl[0], ab_br[0], ab_tr[0]))
-                bm_abutment.faces.new((ab_tr[-1], ab_br[-1], ab_bl[-1], ab_tl[-1]))
-            except ValueError:
-                pass
-
-    if add_parapets:
-        wall_h = 1.05
-        wall_w = 0.42
-        d_in = half_w - wall_w
-        d_out = half_w
-        d_mid = half_w - wall_w * 0.5
-        for side_sign in (-1.0, 1.0):
-            base_edge: list[tuple[float, float, float, float, float]] = []
-            for i in range(count):
-                curr = Vector(work_pts[i])
-                if i == 0:
-                    tangent = Vector(work_pts[1]) - curr
-                elif i == count - 1:
-                    tangent = curr - Vector(work_pts[i - 1])
-                else:
-                    tangent = Vector(work_pts[i + 1]) - Vector(work_pts[i - 1])
-                tlen = math.hypot(tangent.x, tangent.y) or 1.0
-                nx, ny = (-tangent.y / tlen) * side_sign, (tangent.x / tlen) * side_sign
-                base_edge.append((curr.x, curr.y, curr.z, nx, ny))
-
-            dense_edge: list[tuple[float, float, float, float, float]] = [base_edge[0]]
-            for i in range(count - 1):
-                x0, y0, z0, nx0, ny0 = base_edge[i]
-                x1, y1, z1, nx1, ny1 = base_edge[i + 1]
-                seg_len = math.hypot(x1 - x0, y1 - y0)
-                n_sub = max(1, int(math.ceil(seg_len / 4.0)))
-                for s in range(1, n_sub + 1):
-                    t = s / n_sub
-                    nx = nx0 + (nx1 - nx0) * t
-                    ny = ny0 + (ny1 - ny0) * t
-                    nl = math.hypot(nx, ny) or 1.0
-                    dense_edge.append((
-                        x0 + (x1 - x0) * t,
-                        y0 + (y1 - y0) * t,
-                        z0 + (z1 - z0) * t,
-                        nx / nl,
-                        ny / nl,
-                    ))
-
-            m_cnt = len(dense_edge)
-            dense_s = [0.0] * m_cnt
-            for i in range(1, m_cnt):
-                dense_s[i] = dense_s[i - 1] + math.hypot(
-                    dense_edge[i][0] - dense_edge[i - 1][0],
-                    dense_edge[i][1] - dense_edge[i - 1][1],
-                )
-            dense_total = dense_s[-1]
-
-            keep_seg: list[bool] = []
-            for i in range(m_cnt - 1):
-                if road_index is None or road_idx < 0:
-                    keep_seg.append(True)
-                    continue
-                x0, y0, z0, nx0, ny0 = dense_edge[i]
-                x1, y1, z1, nx1, ny1 = dense_edge[i + 1]
-                mx0, my0 = x0 + nx0 * d_mid, y0 + ny0 * d_mid
-                mx1, my1 = x1 + nx1 * d_mid, y1 + ny1 * d_mid
-                blocked = False
-                for frac in (0.2, 0.5, 0.8):
-                    sx = mx0 + (mx1 - mx0) * frac
-                    sy = my0 + (my1 - my0) * frac
-                    sz = z0 + (z1 - z0) * frac
-                    if point_in_other_road_deck(road_idx, sx, sy, sz, road_index):
-                        blocked = True
-                        break
-                keep_seg.append(not blocked)
-
-            if not any(keep_seg):
-                continue
-
-            inner_bot: list[bmesh.types.BMVert | None] = [None] * m_cnt
-            outer_bot: list[bmesh.types.BMVert | None] = [None] * m_cnt
-            inner_top: list[bmesh.types.BMVert | None] = [None] * m_cnt
-            outer_top: list[bmesh.types.BMVert | None] = [None] * m_cnt
-
-            def ensure_profile(idx_v: int) -> None:
-                if inner_bot[idx_v] is not None:
-                    return
-                cx, cy, cz, nx, ny = dense_edge[idx_v]
-                local_wh = wall_h
-                # 高架桥平接地面主路时，护墙高度在 6m 内平滑由 0.17m（与挡墙压顶齐平）渐升至 1.05m，消除桥头方墩断阶
-                if dense_total > 2.0:
-                    taper_p = min(6.0, dense_total * 0.35)
-                    if start_meets_surface and dense_s[idx_v] < taper_p:
-                        local_wh = min(local_wh, 0.17 + (wall_h - 0.17) * (dense_s[idx_v] / taper_p))
-                    rem_p = dense_total - dense_s[idx_v]
-                    if end_meets_surface and rem_p < taper_p:
-                        local_wh = min(local_wh, 0.17 + (wall_h - 0.17) * (rem_p / taper_p))
-                inner_bot[idx_v] = bm.verts.new((cx + nx * d_in, cy + ny * d_in, cz))
-                outer_bot[idx_v] = bm.verts.new((cx + nx * d_out, cy + ny * d_out, cz))
-                inner_top[idx_v] = bm.verts.new((cx + nx * d_in, cy + ny * d_in, cz + local_wh))
-                outer_top[idx_v] = bm.verts.new((cx + nx * d_out, cy + ny * d_out, cz + local_wh))
-
-            for i in range(m_cnt - 1):
-                if not keep_seg[i]:
-                    continue
-                ensure_profile(i)
-                ensure_profile(i + 1)
-                try:
-                    bm.faces.new((inner_bot[i], inner_bot[i + 1], inner_top[i + 1], inner_top[i]))
-                    bm.faces.new((outer_top[i], outer_top[i + 1], outer_bot[i + 1], outer_bot[i]))
-                    p_top = bm.faces.new((inner_top[i], inner_top[i + 1], outer_top[i + 1], outer_top[i]))
-                    p_top.normal_update()
-                    if p_top.normal.z < 0.0:
-                        p_top.normal_flip()
-                    if i == 0 or not keep_seg[i - 1]:
-                        bm.faces.new((inner_bot[i], inner_top[i], outer_top[i], outer_bot[i]))
-                    if i == m_cnt - 2 or not keep_seg[i + 1]:
-                        bm.faces.new((outer_bot[i + 1], outer_top[i + 1], inner_top[i + 1], inner_bot[i + 1]))
-                except ValueError:
-                    continue
 
 
 def build_buildings_grouped(

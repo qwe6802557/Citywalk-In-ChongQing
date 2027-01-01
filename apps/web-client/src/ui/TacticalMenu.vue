@@ -29,6 +29,8 @@ const emit = defineEmits<{
   routeLandmark: [index: number];
 }>();
 
+const VIEWPOINT_ONLY_IDS = new Set(['raffles', 'yangtze_cableway']);
+
 function formatBestTime(sec: number | null): string {
   if (sec === null) {
     return '未挑战';
@@ -64,6 +66,7 @@ function formatBestTime(sec: number | null): string {
               <div class="landmark-info">
                 <span class="row-index">0{{ idx + 1 }}</span>
                 <span class="row-name">{{ lm.label }}</span>
+                <span v-if="VIEWPOINT_ONLY_IDS.has(lm.id)" class="row-tag">观景点</span>
               </div>
               <div class="row-actions">
                 <button
@@ -392,6 +395,17 @@ function formatBestTime(sec: number | null): string {
 .row-name {
   font-size: 13.5px;
   color: var(--cq-hud-text-primary);
+}
+
+.row-tag {
+  font-family: var(--cq-font-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  white-space: nowrap;
 }
 
 .row-actions {

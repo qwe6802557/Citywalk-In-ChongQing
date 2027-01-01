@@ -9,12 +9,17 @@ export type RadarZoomMode = 'street' | 'peninsula';
 /** 雷达路网分级：0 主干道, 1 次干道与匝道, 2 街巷与步行街, 3 山城石阶梯坎 */
 export type RadarRoadTier = 0 | 1 | 2 | 3;
 
+/** 经坐标一致性校验的跨路段共享节点连接 [roadIdA, pointIndexA, roadIdB, pointIndexB] */
+export type RadarRoadConnection = [number, number, number, number];
+
 export interface RadarRoadSegment {
   id: number;
   name: string;
   tier: RadarRoadTier;
   bridge: boolean;
   oneway?: boolean;
+  /** 单行道相对于 pts 点序的合法行车方向（默认 1 为顺点序，-1 为逆点序，不反转共享几何） */
+  onewayDir?: 1 | -1;
   width?: number;
   avgY: number;
   pts: Array<[number, number, number]>;
@@ -44,6 +49,7 @@ export interface RadarPackData {
   maxY: number;
   heightB64: string;
   roads: RadarRoadSegment[];
+  roadConnections?: RadarRoadConnection[];
   transitLines?: RadarTransitTrack[];
   buildings: RadarBuildingFootprint[];
 }
@@ -51,8 +57,9 @@ export interface RadarPackData {
 /** 投递至 HUD 底栏的实时 GPS 立体导航状态摘要 */
 export interface RadarNavSummary {
   active: boolean;
+  reachable: boolean;
   targetLabel: string;
-  distanceMeters: number;
+  distanceMeters: number | null;
   deltaElevationMeters: number;
 }
 

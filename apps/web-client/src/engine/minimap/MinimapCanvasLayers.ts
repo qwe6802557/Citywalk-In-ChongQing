@@ -439,6 +439,7 @@ export function drawLandmarkAndWaypointBlips(
   ctx: CanvasRenderingContext2D,
   state: RadarFrameState,
   navTarget: RadarNavTargetPoint | null,
+  navReachable: boolean,
   project3D: RadarProjectFn,
   w: number,
   h: number,
@@ -454,8 +455,8 @@ export function drawLandmarkAndWaypointBlips(
 
     const isNavGoal =
       navTarget !== null && Math.hypot(lm.x - navTarget.x, lm.z - navTarget.z) < 20;
-    ctx.fillStyle = isNavGoal ? '#0c4a6e' : '#0f172a';
-    ctx.strokeStyle = isNavGoal ? '#38bdf8' : '#f59e0b';
+    ctx.fillStyle = isNavGoal ? (navReachable ? '#0c4a6e' : '#450a0a') : '#0f172a';
+    ctx.strokeStyle = isNavGoal ? (navReachable ? '#38bdf8' : '#f87171') : '#f59e0b';
     ctx.lineWidth = isNavGoal ? 1.8 : 1.5;
     ctx.beginPath();
     ctx.moveTo(0, -7.8);
@@ -466,7 +467,7 @@ export function drawLandmarkAndWaypointBlips(
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = isNavGoal ? '#e0f2fe' : '#fbbf24';
+    ctx.fillStyle = isNavGoal ? (navReachable ? '#e0f2fe' : '#fee2e2') : '#fbbf24';
     ctx.font = '700 9.5px "JetBrains Mono", Consolas, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -488,13 +489,13 @@ export function drawLandmarkAndWaypointBlips(
 
     ctx.save();
     ctx.translate(clamped.x, clamped.y);
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+    ctx.strokeStyle = navReachable ? 'rgba(56, 189, 248, 0.55)' : 'rgba(248, 113, 113, 0.55)';
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.arc(0, 0, pulse + 3, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.fillStyle = '#38bdf8';
+    ctx.fillStyle = navReachable ? '#38bdf8' : '#f87171';
     ctx.strokeStyle = '#0f172a';
     ctx.lineWidth = 1.6;
     ctx.beginPath();

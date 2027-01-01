@@ -7,6 +7,7 @@ import { TrafficBatchRenderer } from '@/engine/traffic/TrafficBatchRenderer';
 import {
   TrafficLaneGraph,
   type AiVehicleAgent,
+  type TrafficRoadSurfaceSampler,
 } from '@/engine/traffic/TrafficLaneGraph';
 import type { LightingPreset } from '@/game/types';
 
@@ -56,8 +57,9 @@ export class CityTrafficSystem {
     scene: THREE.Scene,
     roads: RadarRoadSegment[],
     assetLoader: AssetLoader,
+    sampleRoadSurface: TrafficRoadSurfaceSampler,
   ): Promise<void> {
-    this.laneGraph.buildFromRoads(roads);
+    this.laneGraph.buildFromRoads(roads, sampleRoadSurface);
     await this.batchRenderer.initialize(
       scene,
       assetLoader,

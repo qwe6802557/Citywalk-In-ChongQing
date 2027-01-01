@@ -77,9 +77,89 @@ def make_hero_material(
 class MultiMatMeshBuilder:
     """单对象多材质槽 BMesh 几何组装器，将复杂地标收敛为极少 Draw Call 的干净网格"""
 
-    def __init__(self, materials: list[bpy.types.Material]):
+    def __init__(
+        self,
+        materials: list[bpy.types.Material],
+        default_uv: tuple[float, float] | None = None,
+    ):
         self.bm = bmesh.new()
         self.materials = materials
+        self.default_uv = default_uv
+        self.uv_layer = self.bm.loops.layers.uv.verify() if default_uv is not None else None
+        self._explicit_uv_faces: set[bmesh.types.BMFace] = set()
+        self._expected_normals: list[tuple[bmesh.types.BMFace, Vector]] = []
+
+    def _assign_face_uvs(
+        self,
+        face: bmesh.types.BMFace,
+        uvs: Sequence[tuple[float, float]],
+    ) -> None:
+        if len(face.loops) != len(uvs):
+            raise ValueError(f"面顶点环数({len(face.loops)})与 UV 数量({len(uvs)})不一致")
+        if self.uv_layer is None:
+            self.uv_layer = self.bm.loops.layers.uv.verify()
+        for loop, uv in zip(face.loops, uvs):
+            loop[self.uv_layer].uv = uv
+        self._explicit_uv_faces.add(face)
+
+    @staticmethod
+    def _validate_expected_normal(expected_normal: Sequence[float] | None) -> Vector | None:
+        if expected_normal is None:
+            return None
+        vec = Vector(expected_normal)
+        if vec.length < 1e-6:
+            raise ValueError("expected_normal 不能为零向量")
+        return vec.normalized()
+
+    def add_uv_quad(
+        self,
+        p0: Sequence[float],
+        p1: Sequence[float],
+        p2: Sequence[float],
+        p3: Sequence[float],
+        uvs: Sequence[tuple[float, float]],
+        mat_idx: int,
+        expected_normal: Sequence[float] | None = None,
+    ) -> None:
+        if len(uvs) != 4:
+            raise ValueError(f"add_uv_quad 需要 4 个 UV 坐标，实际传入 {len(uvs)}")
+        exp_vec = self._validate_expected_normal(expected_normal)
+        v0 = self.bm.verts.new(p0)
+        v1 = self.bm.verts.new(p1)
+        v2 = self.bm.verts.new(p2)
+        v3 = self.bm.verts.new(p3)
+        f = self.bm.faces.new((v0, v1, v2, v3))
+        f.material_index = mat_idx
+        self._assign_face_uvs(f, uvs)
+        if exp_vec is not None:
+            self._expected_normals.append((f, exp_vec))
+
+    def add_uv_ngon(
+        self,
+        pts: Sequence[Sequence[float]],
+        uvs: Sequence[tuple[float, float]],
+        mat_idx: int,
+        triangulate: bool = False,
+        expected_normal: Sequence[float] | None = None,
+    ) -> None:
+        if len(pts) < 3:
+            raise ValueError(f"add_uv_ngon 至少需要 3 个顶点，实际传入 {len(pts)}")
+        if len(pts) != len(uvs):
+            raise ValueError(f"add_uv_ngon 顶点数({len(pts)})与 UV 数量({len(uvs)})不一致")
+        exp_vec = self._validate_expected_normal(expected_normal)
+        verts = [self.bm.verts.new(p) for p in pts]
+        f = self.bm.faces.new(verts)
+        f.material_index = mat_idx
+        self._assign_face_uvs(f, uvs)
+        if triangulate and len(verts) > 4:
+            res = bmesh.ops.triangulate(self.bm, faces=[f])
+            for tf in res["faces"]:
+                tf.material_index = mat_idx
+                self._explicit_uv_faces.add(tf)
+                if exp_vec is not None:
+                    self._expected_normals.append((tf, exp_vec))
+        elif exp_vec is not None:
+            self._expected_normals.append((f, exp_vec))
 
     def add_quad(
         self,
@@ -99,19 +179,27 @@ class MultiMatMeshBuilder:
         except ValueError:
             pass
 
-    def add_ngon(self, pts: Sequence[Sequence[float]], mat_idx: int, triangulate: bool = False) -> None:
+    def add_ngon(
+        self,
+        pts: Sequence[Sequence[float]],
+        mat_idx: int,
+        triangulate: bool = False,
+        expected_normal: Sequence[float] | None = None,
+    ) -> None:
         if len(pts) < 3:
-            return
+            raise ValueError(f"add_ngon 至少需要 3 个顶点，实际传入 {len(pts)}")
+        exp_vec = self._validate_expected_normal(expected_normal)
         verts = [self.bm.verts.new(p) for p in pts]
-        try:
-            f = self.bm.faces.new(verts)
-            f.material_index = mat_idx
-            if triangulate and len(verts) > 4:
-                res = bmesh.ops.triangulate(self.bm, faces=[f])
-                for tf in res.get("faces", []):
-                    tf.material_index = mat_idx
-        except ValueError:
-            pass
+        f = self.bm.faces.new(verts)
+        f.material_index = mat_idx
+        if triangulate and len(verts) > 4:
+            res = bmesh.ops.triangulate(self.bm, faces=[f])
+            for tf in res["faces"]:
+                tf.material_index = mat_idx
+                if exp_vec is not None:
+                    self._expected_normals.append((tf, exp_vec))
+        elif exp_vec is not None:
+            self._expected_normals.append((f, exp_vec))
 
     def add_local_box(
         self,
@@ -239,7 +327,18 @@ class MultiMatMeshBuilder:
                 pass
 
     def to_object(self, name: str, collection: bpy.types.Collection) -> bpy.types.Object:
+        if self.uv_layer is not None and self.default_uv is not None:
+            for face in self.bm.faces:
+                if face in self._explicit_uv_faces:
+                    continue
+                for loop in face.loops:
+                    loop[self.uv_layer].uv = self.default_uv
         bmesh.ops.recalc_face_normals(self.bm, faces=self.bm.faces)
+        for face, expected in self._expected_normals:
+            if face.is_valid:
+                face.normal_update()
+                if face.normal.dot(expected) < 0.0:
+                    face.normal_flip()
         mesh = bpy.data.meshes.new(name)
         self.bm.to_mesh(mesh)
         self.bm.free()

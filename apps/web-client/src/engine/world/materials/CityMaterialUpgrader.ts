@@ -3,6 +3,7 @@ import {
   createHongyadongGlowMaterials,
   type HongyadongGlowController,
 } from '@/engine/world/materials/HongyadongGlowMaterial';
+import { createJiefangbeiClockPlaqueTexture } from '@/engine/world/materials/JiefangbeiPlaqueTexture';
 import {
   createCityTextureLibrary,
   type CityTextureLibrary,
@@ -61,6 +62,8 @@ export class CityMaterialUpgrader {
     dryEnv: number;
     wetEnv: number;
   }> = [];
+  private readonly flowTextureLoader = new THREE.TextureLoader();
+  private readonly flowTextureCache = new Map<string, THREE.Texture>();
   private readonly flowTextures: THREE.Texture[] = [];
   private waterSurface: WaterSurfaceController | null = null;
   private wetRoadSurface: WetRoadSurfaceController | null = null;
@@ -139,8 +142,12 @@ export class CityMaterialUpgrader {
   }
 
   private loadFlowTexture(url: string, isColor: boolean): THREE.Texture {
-    const loader = new THREE.TextureLoader();
-    const tex = loader.load(url);
+    const cacheKey = `${isColor ? 'srgb' : 'linear'}:${url}`;
+    const cached = this.flowTextureCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    const tex = this.flowTextureLoader.load(url);
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
     tex.generateMipmaps = true;
@@ -148,6 +155,7 @@ export class CityMaterialUpgrader {
     tex.magFilter = THREE.LinearFilter;
     tex.anisotropy = 16;
     tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    this.flowTextureCache.set(cacheKey, tex);
     this.flowTextures.push(tex);
     return tex;
   }
@@ -197,7 +205,8 @@ export class CityMaterialUpgrader {
         matNames.includes('Mat_Bridge_PierConcrete') ||
         node.name.startsWith('Vis_Bridge_Piers')
       ) {
-        applyWorldBoxUvs(node, 8, 8);
+        // 桥墩与路口混凝土路缘挡墙采用细密石砌/预制块尺度，避免低机位出现粗大拼接感
+        applyWorldBoxUvs(node, 3.6, 2.8);
       } else if (
         matNames.includes('Mat_Tunnel_DarkVoid') ||
         node.name.startsWith('Vis_Tunnel_Portals')
@@ -364,6 +373,9 @@ export class CityMaterialUpgrader {
     this.hongyadongGlow = null;
     this.sharedCurtainPack = null;
     this.sharedTheatrePack = null;
+    this.emissiveControls.length = 0;
+    this.wetMaterials.length = 0;
+    this.flowTextureCache.clear();
     for (const tex of this.flowTextures) {
       tex.dispose();
     }
@@ -530,8 +542,38 @@ export class CityMaterialUpgrader {
         });
         break;
       }
-      case 'Mat_LZB_MonorailGirder':
       case 'Mat_Bridge_PierConcrete': {
+        // 复用无窗细密灰石/预制混凝土贴图组，避免楼房立面窗格贴图出现在桥墩与道路路缘挡墙上
+        const pierAlbedo = this.loadFlowTexture('/textures/cq_terrain_plaza_albedo.jpg', true);
+        const pierNormal = this.loadFlowTexture('/textures/cq_terrain_plaza_normal.jpg', false);
+        const pierRough = this.loadFlowTexture('/textures/cq_terrain_plaza_roughness.jpg', false);
+        mat.color.set('#9ea6b0');
+        mat.map = pierAlbedo;
+        mat.normalMap = pierNormal;
+        mat.normalScale = new THREE.Vector2(0.55, 0.55);
+        mat.roughnessMap = pierRough;
+        mat.roughness = 0.88;
+        mat.metalness = 0.04;
+        mat.envMapIntensity = 0.78;
+        mat.emissive.set('#303c4d');
+        mat.needsUpdate = true;
+        this.emissiveControls.push({
+          material: mat,
+          duskIntensity: 0.14,
+          dayIntensity: 0.0,
+          duskColor: '#a9b2bc',
+          dayColor: '#99a1ab',
+        });
+        this.wetMaterials.push({
+          material: mat,
+          dryRoughness: 0.88,
+          wetRoughness: 0.38,
+          dryEnv: 0.78,
+          wetEnv: 1.45,
+        });
+        break;
+      }
+      case 'Mat_LZB_MonorailGirder': {
         const concAlbedo = this.loadFlowTexture('/textures/cq_concrete_facade_albedo.jpg', true);
         const concNormal = this.loadFlowTexture('/textures/cq_concrete_facade_normal.jpg', false);
         mat.color.set('#cbd3dc');
@@ -609,15 +651,23 @@ export class CityMaterialUpgrader {
           dayColor: '#9c241b',
         });
         break;
-      case 'Mat_JFB_ClockGlow':
+      case 'Mat_JFB_ClockGlow': {
+        const plaqueClockTex = createJiefangbeiClockPlaqueTexture();
+        this.flowTextures.push(plaqueClockTex);
+        mat.map = plaqueClockTex;
+        mat.emissive.set('#ffe7a8');
+        mat.emissiveMap = plaqueClockTex;
+        mat.roughness = 0.26;
+        mat.needsUpdate = true;
         this.emissiveControls.push({
           material: mat,
-          duskIntensity: 1.25,
-          dayIntensity: 0.16,
+          duskIntensity: 1.12,
+          dayIntensity: 0.14,
           duskColor: '#fff4d4',
-          dayColor: '#e5e2d9',
+          dayColor: '#ebe6da',
         });
         break;
+      }
       default:
         break;
     }

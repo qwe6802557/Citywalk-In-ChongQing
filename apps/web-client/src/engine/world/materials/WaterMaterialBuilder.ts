@@ -6,7 +6,9 @@ import {
   cos,
   dot,
   float,
+  fwidth,
   length,
+  max,
   mix,
   normalize,
   positionWorld,
@@ -71,10 +73,30 @@ export function createAntiMoireWaterMaterial(
   const viewDir = normalize(viewVec);
   const ndotv = abs(viewDir.y);
 
+  // 结合屏幕空间导数与几何掠射投影估算片元覆盖的江面米数，滤除低于像素分辨极限的高频波纹
+  const pixelWorldSpan = length(fwidth(worldXZ));
+  const geoFootprint = viewDist.div(max(ndotv, float(0.045))).mul(0.0012);
+  const pixelFootprint = max(pixelWorldSpan, geoFootprint);
+  const bandWeight = (wavelengthMeters: number) =>
+    float(1.0).sub(smoothstep(wavelengthMeters * 0.14, wavelengthMeters * 0.42, pixelFootprint));
+
   const distFade = float(1.0).sub(smoothstep(90.0, 620.0, viewDist));
-  const fineFade = float(1.0).sub(smoothstep(28.0, 185.0, viewDist));
-  const grazingFade = smoothstep(0.025, 0.30, ndotv);
-  const antiAliasWeight = clamp(distFade.mul(grazingFade), 0.12, 1.0);
+  const grazingFade = smoothstep(0.03, 0.30, ndotv);
+  const fineBand = bandWeight(17.0);
+  const rainBand = bandWeight(12.0);
+  const midBand = bandWeight(26.0);
+  const macroBandA = bandWeight(48.0);
+  const macroBandB = bandWeight(39.0);
+  const macroBandC = bandWeight(19.0);
+
+  const fineFade = float(1.0).sub(smoothstep(28.0, 185.0, viewDist)).mul(fineBand).mul(grazingFade);
+  const rainFade = float(1.0).sub(smoothstep(24.0, 145.0, viewDist)).mul(rainBand).mul(grazingFade);
+  const macroDetailFade = clamp(macroBandA.mul(0.6).add(macroBandB.mul(0.4)), 0.0, 1.0);
+  const antiAliasWeight = clamp(
+    distFade.mul(grazingFade).mul(mix(float(0.32), float(1.0), macroDetailFade)),
+    0.08,
+    1.0,
+  );
 
   const samplePrimary = texture(waterNormalTex, uvPrimary);
   const sampleSecondary = texture(waterNormalTex, uvSecondary);
@@ -90,10 +112,10 @@ export function createAntiMoireWaterMaterial(
     .mul(1 / 16.3)
     .add(vec2(uTime.mul(-0.042), uTime.mul(0.061)));
   const rainNoiseTex = mix(texture(waterNormalTex, uvRainA), texture(waterNormalTex, uvRainB), 0.5);
-  const rainRippleWeight = uRainIntensity.mul(fineFade);
+  const rainRippleWeight = uRainIntensity.mul(rainFade);
   const finalNormalTex = mix(blendedNormalTex, rainNoiseTex, rainRippleWeight.mul(0.42));
 
-  // 重构平滑扰动水波法线（限制掠射幅度防止远处噪声）
+  // 重构平滑扰动水波法线（随像素覆盖与掠射角衰减，避免远景噪点与高光闪烁）
   const normScale = antiAliasWeight.mul(float(0.36).add(rainRippleWeight.mul(0.14)));
   const waveN = normalize(
     vec3(
@@ -114,21 +136,29 @@ export function createAntiMoireWaterMaterial(
   const duskWaterCol = mix(deepDuskCol, horizonDuskCol, fresnel.mul(0.54));
   const waterBaseCol = mix(dayWaterCol, duskWaterCol, uDuskWeight);
 
-  // 日间域扭曲非规则三频江涌波纹（叠加低频空间相位扭曲与远距柔化，彻底破除正交棋盘格平铺感）
+  // 日间域扭曲非规则三频江涌波纹（按各频段波长独立做像素级低通滤波，保留远景低频江涌并消除高频亮斑）
   const waveWarp = sin(worldXZ.x.mul(0.023).sub(worldXZ.y.mul(0.019))).mul(3.4)
     .add(cos(worldXZ.x.mul(0.011).add(worldXZ.y.mul(0.027))).mul(2.6));
   const dayMacroA = sin(worldXZ.x.mul(0.11).add(worldXZ.y.mul(0.07)).add(waveWarp).add(uTime.mul(1.35)));
   const dayMacroB = cos(worldXZ.x.mul(-0.05).add(worldXZ.y.mul(0.15)).sub(waveWarp.mul(0.7)).sub(uTime.mul(1.05)));
   const dayMacroC = sin(worldXZ.x.mul(0.26).sub(worldXZ.y.mul(0.21)).add(waveWarp.mul(0.45)).add(uTime.mul(1.95)));
-  const dayWaveField = dayMacroA.mul(0.45).add(dayMacroB.mul(0.35)).add(dayMacroC.mul(0.2)).mul(0.5).add(0.5);
-  const dayWaveAmp = mix(float(0.06), float(0.18), distFade);
+  const dayWaveField = dayMacroA
+    .mul(0.45)
+    .mul(macroBandA)
+    .add(dayMacroB.mul(0.35).mul(macroBandB))
+    .add(dayMacroC.mul(0.2).mul(macroBandC))
+    .mul(0.5)
+    .add(0.5);
+  const dayWaveAmp = mix(float(0.05), float(0.18), distFade.mul(macroDetailFade));
   const dayWaveContrast = float(1.0).add(dayWaveField.sub(0.5).mul(2.0).mul(dayWaveAmp));
 
   // 日间自然太阳高光、晴空法线天光碎波反射与暮色克制晚霞波峰微光
   const daySunDir = normalize(vec3(0.48, 0.72, 0.36));
   const halfVec = normalize(viewDir.add(daySunDir));
+  const specFilter = mix(float(0.26), float(1.0), macroDetailFade.mul(grazingFade));
   const sunSpec = pow(clamp(dot(waveN, halfVec), 0.0, 1.0), 42.0)
     .mul(float(0.42).add(dayWaveField.mul(0.35)))
+    .mul(specFilter)
     .mul(float(1.0).sub(uDuskWeight));
   const waveCrest = clamp(dot(waveN, normalize(vec3(0.35, 0.9, 0.25))), 0.0, 1.0);
   const subtleWaveShade = mix(
@@ -142,29 +172,59 @@ export function createAntiMoireWaterMaterial(
     0.0,
     1.0,
   );
+  const sparkleFilter = clamp(midBand.mul(0.55).add(fineBand.mul(0.45)), 0.0, 1.0).mul(grazingFade);
+  const filteredSparkle = slopeSparkle.mul(sparkleFilter);
   const dayGlintBand = smoothstep(0.56, 0.95, dayWaveField);
+  // 远距与掠射视角将碎波天光收敛至空间期望均值，保留近中景波光且杜绝远景亮斑
+  const glintDetailWeight = macroDetailFade.mul(grazingFade).mul(distFade.mul(0.75).add(0.25));
+  const filteredGlintBand = mix(float(0.16), dayGlintBand, glintDetailWeight);
   const daySkyShimmer = vec3(0.42, 0.70, 0.88)
-    .mul(dayGlintBand.mul(0.72).add(pow(slopeSparkle, 1.3).mul(0.38)))
-    .mul(fresnel.mul(0.65).add(0.22))
-    .mul(0.34)
+    .mul(filteredGlintBand.mul(0.68).add(pow(filteredSparkle, 1.3).mul(0.36)))
+    .mul(fresnel.mul(0.52).add(0.20))
+    .mul(0.32)
     .mul(float(1.0).sub(uDuskWeight));
   const wetBoost = float(1.0).add(uWetness.mul(0.32));
   const duskWaveGlint = vec3(0.06, 0.32, 0.58)
-    .mul(pow(slopeSparkle, 1.65))
-    .mul(fresnel.mul(0.55).add(0.22))
-    .mul(distFade.mul(0.75).add(0.25))
-    .mul(0.28)
+    .mul(mix(float(0.08), pow(filteredSparkle, 1.65), sparkleFilter))
+    .mul(fresnel.mul(0.52).add(0.20))
+    .mul(distFade.mul(0.65).add(0.35))
+    .mul(0.26)
     .mul(uDuskWeight);
 
-  // 两江四岸地标分区非周期倒影：严格按地标物理方位单调渐变（零全城周期 sin 彩虹斑马纹），保持纯净饱和水波倒影
+  // 两江四岸地标分区非周期倒影：按片元像素覆盖过滤高频切片并打破等距斜条，远距平滑收敛至期望均值
   const camToWaterXZ = normalize(worldXZ.sub(cameraPosition.xz).add(vec2(0.0001, 0.0001)));
-  const wavePerturb = finalNormalTex.r.sub(0.5).mul(0.052).add(finalNormalTex.g.sub(0.5).mul(0.04));
-  const waterSlice = sin(
-    worldXZ.x.mul(0.42).add(worldXZ.y.mul(0.38)).sub(uTime.mul(3.2)).add(finalNormalTex.r.mul(16.0)),
-  )
-    .mul(0.5)
-    .add(0.5);
-  const rippleStreaks = smoothstep(0.28, 0.90, waterSlice).mul(0.88).add(0.12);
+  const perturbFilter = mix(float(0.24), float(1.0), midBand.mul(grazingFade));
+  const wavePerturb = finalNormalTex.r
+    .sub(0.5)
+    .mul(0.052)
+    .add(finalNormalTex.g.sub(0.5).mul(0.04))
+    .mul(perturbFilter);
+
+  const sliceGrazing = smoothstep(0.045, 0.28, ndotv);
+  const sliceDistA = float(1.0).sub(smoothstep(85.0, 340.0, viewDist));
+  const sliceDistB = float(1.0).sub(smoothstep(55.0, 210.0, viewDist));
+  const sliceWeightA = midBand.mul(sliceGrazing).mul(sliceDistA);
+  const sliceWeightB = bandWeight(15.0).mul(sliceGrazing).mul(sliceDistB);
+
+  const slicePhaseA = worldXZ.x
+    .mul(0.21)
+    .sub(worldXZ.y.mul(0.13))
+    .add(waveWarp.mul(0.85))
+    .sub(uTime.mul(2.1))
+    .add(finalNormalTex.r.sub(0.5).mul(6.5));
+  const slicePhaseB = worldXZ.x
+    .mul(-0.19)
+    .sub(worldXZ.y.mul(0.36))
+    .sub(waveWarp.mul(0.6))
+    .add(uTime.mul(2.7))
+    .add(finalNormalTex.g.sub(0.5).mul(5.5));
+  const sliceWave = sin(slicePhaseA)
+    .mul(0.62)
+    .mul(sliceWeightA)
+    .add(sin(slicePhaseB).mul(0.38).mul(sliceWeightB));
+  const streakContrast = clamp(sliceWeightA.mul(0.72).add(sliceWeightB.mul(0.28)), 0.0, 1.0);
+  const rawRippleStreaks = smoothstep(0.24, 0.88, sliceWave.mul(0.5).add(0.5)).mul(0.84).add(0.16);
+  const filteredRippleStreaks = mix(float(0.56), rawRippleStreaks, streakContrast);
   const midFarWaterMask = smoothstep(22.0, 95.0, viewDist);
 
   const buildReflectionColumn = (
@@ -218,7 +278,7 @@ export function createAntiMoireWaterMaterial(
     .add(hydCol)
     .add(qsmCol)
     .add(ambientShoreNeon)
-    .mul(rippleStreaks)
+    .mul(filteredRippleStreaks)
     .mul(midFarWaterMask);
   const skylineWaterReflection = rawRefl
     .div(rawRefl.add(vec3(0.52, 0.52, 0.52)))
@@ -227,7 +287,7 @@ export function createAntiMoireWaterMaterial(
     .mul(wetBoost);
 
   const rainSparkle = vec3(0.30, 0.46, 0.66)
-    .mul(slopeSparkle)
+    .mul(filteredSparkle)
     .mul(rainRippleWeight)
     .mul(fresnel.mul(0.45).add(0.18))
     .mul(0.12);

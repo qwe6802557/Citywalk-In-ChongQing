@@ -22,12 +22,13 @@ export interface RaceCheckpointPose {
   yaw: number;
 }
 
-/** 赛道编译结果：包含起跑朝向、有序检查点阵列及估算全长 */
+/** 赛道编译结果：包含起跑朝向、有序检查点阵列、估算全长及失败诊断 */
 export interface BuiltRaceCourse {
   spec: RaceCourseSpec;
   startPose: RaceCheckpointPose;
   checkpoints: RaceCheckpointPose[];
   totalLengthMeters: number;
+  buildError?: string;
 }
 
 export const RACE_COURSES: readonly RaceCourseSpec[] = [
@@ -40,7 +41,7 @@ export const RACE_COURSES: readonly RaceCourseSpec[] = [
       [-101, 15.0, -239],
       [359, 29.0, -386],
       [427, 18.0, -495],
-      [673, 21.0, -620],
+      [671.7, 21.6, -613.8],
     ],
     checkpointSpacingMeters: 155,
     goldSeconds: 68,
@@ -50,14 +51,13 @@ export const RACE_COURSES: readonly RaceCourseSpec[] = [
   {
     id: 'yuzhong_ridge_loop',
     name: '山城 8D 魔幻立体环线',
-    subtitle: '民族路百米直道发车 → 新华路 CBD → 陕西路弯道 → 65m 俯冲长江滨江路索道冲线',
+    subtitle: '民族路百米直道发车 → 打铜街道门口 → 陕西路弯道 → 新华路信义街 → 65m 俯冲长江滨江路索道冲线',
     viaAnchors: [
       [99.4, 74.0, -20.4],
       [205.3, 73.4, 22.7],
-      [201, 78.0, 246],
       [444, 68.0, 207],
-      [553, 68.0, -226],
-      [809, 14.0, -297],
+      [560.0, 67.3, -224.3],
+      [801.6, 15.6, -297.5],
       [741, 19.0, 146],
     ],
     checkpointSpacingMeters: 185,
@@ -97,23 +97,54 @@ export function saveBestRaceTimes(records: Record<string, number>): void {
   }
 }
 
+const RACE_ANCHOR_SNAP_OPTIONS = {
+  maxHorizDist: 10,
+  maxVertDist: 3.0,
+};
+
 /**
  * 利用 RoadGraphNavigator 沿真实可行驶机动车道自动串接途经锚点并等距提取检查点，
- * 彻底保证所有检查点严格落在平坦车道中心且法向迎对行车方向
+ * 任一分段不可达时明确返回 buildError 且绝不伪造检查点折线
  */
 export function buildRaceCourseFromRoadGraph(
   spec: RaceCourseSpec,
   navigator: RoadGraphNavigator,
 ): BuiltRaceCourse {
+  const firstAnchor = spec.viaAnchors[0];
+  const emptyStart: RaceCheckpointPose = firstAnchor
+    ? { x: firstAnchor[0], y: firstAnchor[1], z: firstAnchor[2], yaw: 0 }
+    : { x: 0, y: 0, z: 0, yaw: 0 };
+
+  if (spec.viaAnchors.length < 2) {
+    return {
+      spec,
+      startPose: emptyStart,
+      checkpoints: [],
+      totalLengthMeters: 0,
+      buildError: `赛道 ${spec.id} 途经锚点不足 2 个`,
+    };
+  }
+
   const poly: Array<[number, number, number]> = [];
   for (let i = 0; i < spec.viaAnchors.length - 1; i += 1) {
     const a = spec.viaAnchors[i];
     const b = spec.viaAnchors[i + 1];
-    const seg = navigator.computeRoute(
+    const route = navigator.computeRouteResult(
       { x: a[0], y: a[1], z: a[2] },
       { x: b[0], y: b[1], z: b[2] },
       false,
+      RACE_ANCHOR_SNAP_OPTIONS,
     );
+    if (route.status === 'unreachable') {
+      return {
+        spec,
+        startPose: emptyStart,
+        checkpoints: [],
+        totalLengthMeters: 0,
+        buildError: `赛道 ${spec.id} 第 ${i}->${i + 1} 段不可达 (${route.reason ?? 'unknown'}): [${a.join(', ')}] -> [${b.join(', ')}]`,
+      };
+    }
+    const seg = route.points;
     for (let j = 0; j < seg.length; j += 1) {
       const pt = seg[j];
       const prev = poly[poly.length - 1];
@@ -123,6 +154,16 @@ export function buildRaceCourseFromRoadGraph(
     }
   }
 
+  if (poly.length < 2) {
+    return {
+      spec,
+      startPose: emptyStart,
+      checkpoints: [],
+      totalLengthMeters: 0,
+      buildError: `赛道 ${spec.id} 未生成有效连续折线`,
+    };
+  }
+
   const cumLen: number[] = [0];
   for (let i = 1; i < poly.length; i += 1) {
     const p0 = poly[i - 1];
@@ -130,6 +171,15 @@ export function buildRaceCourseFromRoadGraph(
     cumLen.push(cumLen[i - 1] + Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]));
   }
   const totalLen = cumLen[cumLen.length - 1];
+  if (totalLen <= 1) {
+    return {
+      spec,
+      startPose: emptyStart,
+      checkpoints: [],
+      totalLengthMeters: 0,
+      buildError: `赛道 ${spec.id} 有效总长度过短: ${totalLen.toFixed(2)}m`,
+    };
+  }
 
   const sampleAt = (dist: number): RaceCheckpointPose => {
     const clamped = Math.max(0, Math.min(totalLen, dist));

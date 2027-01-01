@@ -52,6 +52,12 @@ import type {
   StreetPropObstacle,
 } from '@/engine/world/props/streetlife/ChongqingStreetLifeLayout';
 import { JiangbeizuiSkylineSystem } from '@/engine/world/skyline/JiangbeizuiSkylineSystem';
+import {
+  GroundSurfaceSpatialIndex,
+  type VisualGroundSurfaceSample,
+  type VisualRoadSurfaceSample,
+} from '@/engine/world/GroundSurfaceSpatialIndex';
+import { StaticInstancedFrustumCuller } from '@/engine/world/StaticInstancedFrustumCuller';
 import { RainWeatherSystem } from '@/engine/world/weather/RainWeatherSystem';
 import type { LightingPreset, WeatherPreset } from '@/game/types';
 
@@ -114,6 +120,7 @@ export class YuzhongWorldScene {
   private readonly cableway = new YangtzeCablewaySystem();
   private readonly ferries = new RiverFerrySystem();
   private readonly jiangbeizuiSkyline = new JiangbeizuiSkylineSystem();
+  private readonly staticInstanceCuller = new StaticInstancedFrustumCuller();
   private weather: RainWeatherSystem | null = null;
   private retainingWallColliderMesh: THREE.Mesh | null = null;
   private skyBuilder: ChongqingSkyBuilder | null = null;
@@ -123,15 +130,8 @@ export class YuzhongWorldScene {
   private waterNode: THREE.Object3D | null = null;
   private waterNodeBaseY = -3.0;
   private terrainMesh: THREE.Mesh | null = null;
-  private readonly groundSurfaceEntries: Array<{ mesh: THREE.Mesh; normalMatrix: THREE.Matrix3 }> =
-    [];
-  private readonly roadSurfaceEntries: Array<{ mesh: THREE.Mesh; normalMatrix: THREE.Matrix3 }> =
-    [];
+  private readonly groundSpatialIndex = new GroundSurfaceSpatialIndex();
   private readonly buildingMeshes: THREE.Mesh[] = [];
-  private readonly tempGroundNormal = new THREE.Vector3();
-  private readonly groundRaycaster = new THREE.Raycaster();
-  private readonly groundRayOrigin = new THREE.Vector3();
-  private readonly groundRayDir = new THREE.Vector3(0, -1, 0);
   // 41° 南偏东开阔日光（与来福士 24° 露台栏杆形成 49° 交角、与解放碑机位形成 31° 侧向夹角，确保全城受光行人、主角、长椅与护栏均投射醒目侧向方向影）
   private readonly sunLightOffset = new THREE.Vector3(115, 348, 385);
   private readonly sunLightDir = new THREE.Vector3(115, 348, 385).normalize();
@@ -189,10 +189,8 @@ export class YuzhongWorldScene {
 
     this.applyLightingPreset(scene, this.currentPreset);
 
-    this.groundRaycaster.firstHitOnly = true;
     this.buildingMeshes.length = 0;
-    this.groundSurfaceEntries.length = 0;
-    this.roadSurfaceEntries.length = 0;
+    this.groundSpatialIndex.clear();
     for (const mesh of parsed.cameraOccluders) {
       if (mesh.name === 'Vis_Water_TwoRivers') {
         this.waterNode = mesh;
@@ -206,20 +204,15 @@ export class YuzhongWorldScene {
       }
       if (mesh.name === 'Vis_Terrain_Yuzhong') {
         this.terrainMesh = mesh;
-        this.groundSurfaceEntries.push({
-          mesh,
-          normalMatrix: new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld),
-        });
+        this.groundSpatialIndex.registerMesh(mesh, { isTerrain: true });
       } else if (
         mesh.name === 'Vis_Roads_Yuzhong' ||
         mesh.name === 'Vis_Bridges_Yuzhong'
       ) {
-        const entry = {
-          mesh,
-          normalMatrix: new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld),
-        };
-        this.groundSurfaceEntries.push(entry);
-        this.roadSurfaceEntries.push(entry);
+        this.groundSpatialIndex.registerMesh(mesh, {
+          isRoadAsphalt: true,
+          isBridge: mesh.name === 'Vis_Bridges_Yuzhong',
+        });
       } else if (mesh.name.startsWith('Vis_Bldg_')) {
         this.buildingMeshes.push(mesh);
       }
@@ -228,12 +221,19 @@ export class YuzhongWorldScene {
 
     const rafflesDeck = this.jiangbeizuiSkyline.getRafflesDeckMesh();
     if (rafflesDeck) {
-      rafflesDeck.updateMatrixWorld(true);
-      this.groundSurfaceEntries.push({
-        mesh: rafflesDeck,
-        normalMatrix: new THREE.Matrix3().getNormalMatrix(rafflesDeck.matrixWorld),
-      });
+      this.groundSpatialIndex.registerMesh(rafflesDeck);
       this.occluders.push(rafflesDeck);
+    }
+
+    for (const mesh of this.cableway.getWalkableSurfaceMeshes()) {
+      this.groundSpatialIndex.registerMesh(mesh);
+    }
+    for (const mesh of this.cableway.getCameraOccluderMeshes()) {
+      mesh.updateMatrixWorld(true);
+      if (!mesh.geometry.boundsTree) {
+        mesh.geometry.computeBoundsTree();
+      }
+      this.occluders.push(mesh);
     }
 
     this.buildHongyadongLanternHangers(parsed.visualRoot, scene);
@@ -278,203 +278,31 @@ export class YuzhongWorldScene {
       const stepCol = physics.addStaticTrimeshFromMesh(stepDeckMesh);
       onColliderRegistered?.(stepCol.handle, stepDeckMesh.name);
     }
+    this.cableway.bindPhysics(physics, onColliderRegistered);
   }
 
-  /** 联合采样地形、沥青路面、跨江桥面与石阶梯坎的真实视觉顶面高程、坡度法线及沥青车行道标识 */
+  /** 联合采样地形、沥青路面、跨江桥面、站台露台与石阶梯坎的真实视觉顶面高程、坡度法线及沥青车行道标识 */
   public sampleVisualGroundSurface(
     worldX: number,
     worldZ: number,
     refY?: number,
-  ): { y: number; normalX: number; normalY: number; normalZ: number; isRoadAsphalt: boolean } | null {
-    if (this.groundSurfaceEntries.length === 0) {
-      return null;
-    }
-    const rayTopY = refY !== undefined ? refY + 2.4 : 320;
-    this.groundRayOrigin.set(worldX, rayTopY, worldZ);
-    this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
-    this.groundRaycaster.far = refY !== undefined ? 18 : 480;
-
-    let bestY = -Infinity;
-    let bestNx = 0;
-    let bestNy = 1;
-    let bestNz = 0;
-    let bestIsRoadAsphalt = false;
-    let found = false;
-
-    for (let i = 0; i < this.groundSurfaceEntries.length; i += 1) {
-      const entry = this.groundSurfaceEntries[i];
-      const hits = this.groundRaycaster.intersectObject(entry.mesh, false);
-      if (hits.length === 0) {
-        continue;
-      }
-      const hit = hits[0];
-      if (hit.point.y > bestY) {
-        bestY = hit.point.y;
-        bestIsRoadAsphalt =
-          entry.mesh.name === 'Vis_Roads_Yuzhong' || entry.mesh.name === 'Vis_Bridges_Yuzhong';
-        found = true;
-        if (hit.face) {
-          this.tempGroundNormal
-            .copy(hit.face.normal)
-            .applyMatrix3(entry.normalMatrix)
-            .normalize();
-          if (this.tempGroundNormal.y < 0) {
-            this.tempGroundNormal.negate();
-          }
-          bestNx = this.tempGroundNormal.x;
-          bestNy = this.tempGroundNormal.y;
-          bestNz = this.tempGroundNormal.z;
-        } else {
-          bestNx = 0;
-          bestNy = 1;
-          bestNz = 0;
-        }
-      }
-    }
-
-    if (!found) {
-      return null;
-    }
-    return {
-      y: bestY,
-      normalX: bestNx,
-      normalY: bestNy,
-      normalZ: bestNz,
-      isRoadAsphalt: bestIsRoadAsphalt,
-    };
+    out?: VisualGroundSurfaceSample,
+  ): VisualGroundSurfaceSample | null {
+    return this.groundSpatialIndex.sampleGroundSurface(worldX, worldZ, refY, out);
   }
 
   /** 采样高精度视觉地形网格（Vis_Terrain_Yuzhong）精确高程，供挡土墙与护坡底部扎地校验 */
   public sampleVisualTerrainY(worldX: number, worldZ: number): number | null {
-    if (!this.terrainMesh) {
-      return null;
-    }
-    this.groundRayOrigin.set(worldX, 320, worldZ);
-    this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
-    this.groundRaycaster.far = 520;
-    const hits = this.groundRaycaster.intersectObject(this.terrainMesh, false);
-    return hits.length > 0 ? hits[0].point.y : null;
+    return this.groundSpatialIndex.sampleTerrainY(worldX, worldZ);
   }
 
-  /** 按参考样条高程多层采样真实路面/桥面（Vis_Roads_Yuzhong / Vis_Bridges_Yuzhong），供标线三维贴合与防浮沉校验 */
+  /** 按参考样条高程多层采样真实路面/桥面（Vis_Roads_Yuzhong / Vis_Bridges_Yuzhong），供标线与车流贴合校验 */
   public sampleVisualRoadSurface(
     worldX: number,
     worldZ: number,
     refY: number,
-  ): {
-    y: number;
-    normalX: number;
-    normalY: number;
-    normalZ: number;
-    isBridge: boolean;
-    blockedByTerrain: boolean;
-  } | null {
-    if (this.roadSurfaceEntries.length === 0) {
-      return null;
-    }
-    // 关闭 firstHitOnly 以采集立体立交多层路面交点，再按与参考样条最近原则锁定本层路面
-    const prevFirstHitOnly = this.groundRaycaster.firstHitOnly;
-    this.groundRaycaster.firstHitOnly = false;
-    this.groundRayOrigin.set(worldX, refY + 2.4, worldZ);
-    this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
-    this.groundRaycaster.far = 4.8;
-
-    const layerHits: Array<{ y: number; nx: number; ny: number; nz: number; isBridge: boolean; diff: number }> = [];
-    let bestDiff = Infinity;
-
-    for (let i = 0; i < this.roadSurfaceEntries.length; i += 1) {
-      const entry = this.roadSurfaceEntries[i];
-      const hits = this.groundRaycaster.intersectObject(entry.mesh, false);
-      for (let h = 0; h < hits.length; h += 1) {
-        const hit = hits[h];
-        const diff = Math.abs(hit.point.y - refY);
-        if (diff > 1.8) {
-          continue;
-        }
-        let nx = 0;
-        let ny = 1;
-        let nz = 0;
-        if (hit.face) {
-          this.tempGroundNormal
-            .copy(hit.face.normal)
-            .applyMatrix3(entry.normalMatrix)
-            .normalize();
-          if (this.tempGroundNormal.y < 0) {
-            this.tempGroundNormal.negate();
-          }
-          nx = this.tempGroundNormal.x;
-          ny = this.tempGroundNormal.y;
-          nz = this.tempGroundNormal.z;
-        }
-        layerHits.push({
-          y: hit.point.y,
-          nx,
-          ny,
-          nz,
-          isBridge: entry.mesh.name === 'Vis_Bridges_Yuzhong',
-          diff,
-        });
-        if (diff < bestDiff) {
-          bestDiff = diff;
-        }
-      }
-    }
-
-    let bestY = -Infinity;
-    let bestNx = 0;
-    let bestNy = 1;
-    let bestNz = 0;
-    let bestIsBridge = false;
-    let found = false;
-
-    if (layerHits.length > 0) {
-      let anchorY = 0;
-      for (let i = 0; i < layerHits.length; i += 1) {
-        if (layerHits[i].diff === bestDiff) {
-          anchorY = layerHits[i].y;
-          break;
-        }
-      }
-      // 同层相交/重铺的双层沥青丝带（高差 <= 0.35m）统一吸附至最顶层可见表面，避免标线被上覆路面掩埋 5cm
-      for (let i = 0; i < layerHits.length; i += 1) {
-        const cand = layerHits[i];
-        if (Math.abs(cand.y - anchorY) <= 0.35 && cand.y > bestY) {
-          bestY = cand.y;
-          bestNx = cand.nx;
-          bestNy = cand.ny;
-          bestNz = cand.nz;
-          bestIsBridge = cand.isBridge;
-          found = true;
-        }
-      }
-    }
-
-    let blockedByTerrain = false;
-    if (found && this.terrainMesh) {
-      this.groundRayOrigin.set(worldX, bestY + 2.0, worldZ);
-      this.groundRaycaster.set(this.groundRayOrigin, this.groundRayDir);
-      this.groundRaycaster.far = 3.0;
-      const terrHits = this.groundRaycaster.intersectObject(this.terrainMesh, false);
-      for (let t = 0; t < terrHits.length; t += 1) {
-        if (terrHits[t].point.y > bestY + 0.03) {
-          blockedByTerrain = true;
-          break;
-        }
-      }
-    }
-    this.groundRaycaster.firstHitOnly = prevFirstHitOnly;
-
-    if (!found) {
-      return null;
-    }
-    return {
-      y: bestY,
-      normalX: bestNx,
-      normalY: bestNy,
-      normalZ: bestNz,
-      isBridge: bestIsBridge,
-      blockedByTerrain,
-    };
+  ): VisualRoadSurfaceSample | null {
+    return this.groundSpatialIndex.sampleRoadSurface(worldX, worldZ, refY);
   }
 
   /** 根据玩家平面坐标匹配当前所处的重庆真实地标片区 */
@@ -553,10 +381,11 @@ export class YuzhongWorldScene {
     if (!this.foliageGeometries || !this.rooftopGeometries || !this.streetLifeGeometries) {
       throw new Error('高精黄桷树、屋顶套件或街头烟火道具几何资产尚未加载完成');
     }
+    const allViewpoints = this.getViewpoints();
     const furnitureLayout = this.streetFurniture.build(
       scene,
       pack,
-      this.meta.viewpoints,
+      allViewpoints,
       sampleTerrainY,
       this.currentPreset,
       this.foliageGeometries,
@@ -567,7 +396,7 @@ export class YuzhongWorldScene {
     const streetLifeLayout = this.streetLife.build(
       scene,
       pack,
-      this.meta.viewpoints,
+      allViewpoints,
       furnitureLayout,
       wallResult.copingSegments,
       sampleTerrainY,
@@ -576,15 +405,12 @@ export class YuzhongWorldScene {
       this.currentPreset,
       signalPoles,
     );
-    // 将全城实心青石梯坎踏步注册为可步行视觉地表，确保主角与行人踏上梯坎及转角平台时零下沉穿模
+    // 将全城实心青石梯坎踏步注册为可步行视觉地表与导航网格源，确保主角、行人及寻路与真实可见阶梯同层一致
     const stepDeckMesh = this.streetLife.getStepDeckMesh();
     if (stepDeckMesh) {
-      stepDeckMesh.updateMatrixWorld(true);
-      this.groundSurfaceEntries.push({
-        mesh: stepDeckMesh,
-        normalMatrix: new THREE.Matrix3().getNormalMatrix(stepDeckMesh.matrixWorld),
-      });
+      this.groundSpatialIndex.registerMesh(stepDeckMesh);
       this.occluders.push(stepDeckMesh);
+      this.roadColliderMeshes.push(stepDeckMesh);
     }
     this.rooftopEcology.build(
       scene,
@@ -593,6 +419,12 @@ export class YuzhongWorldScene {
       this.rooftopGeometries,
       this.currentPreset,
     );
+    for (const mesh of this.streetFurniture.getCullableInstancedMeshes()) {
+      this.staticInstanceCuller.register(mesh);
+    }
+    for (const mesh of this.rooftopEcology.getCullableInstancedMeshes()) {
+      this.staticInstanceCuller.register(mesh);
+    }
     this.chongqingSignage.build(scene, pack, this.currentPreset, sampleTerrainY);
     this.jiefangbeiScreen.build(scene, this.currentPreset);
     const streetPoiAnchors: StreetPoiAnchor[] = [
@@ -699,6 +531,8 @@ export class YuzhongWorldScene {
     this.streetFurniture.dispose();
     this.streetLife.dispose();
     this.rooftopEcology.dispose();
+    this.staticInstanceCuller.dispose();
+    this.groundSpatialIndex.clear();
     this.chongqingSignage.dispose();
     this.jiefangbeiScreen.dispose();
     if (this.lanternHangerMesh) {
@@ -769,6 +603,11 @@ export class YuzhongWorldScene {
       sy + this.sunLightOffset.y,
       sz + this.sunLightOffset.z,
     );
+  }
+
+  /** 按当前渲染相机的最新视锥更新静态植被与屋顶套件的可见实例列表 */
+  public updateStaticInstanceCulling(camera: THREE.Camera): void {
+    this.staticInstanceCuller.update(camera);
   }
 
   public getBaseWaterY(): number {

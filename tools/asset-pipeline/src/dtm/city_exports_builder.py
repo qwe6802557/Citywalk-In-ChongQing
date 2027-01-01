@@ -362,12 +362,116 @@ def build_transit_splines(roads_out: list[dict]) -> tuple[list[dict], list[dict]
     return monorails_out, transit_lines_web
 
 
+def _collect_verified_raw_connections(
+    roads_out: list[dict],
+    road_meta: list[dict],
+) -> tuple[list[tuple[int, int, int, int]], dict[int, set[int]]]:
+    """收集经坐标一致性校验的 OSM 共享节点、人工衔接匝道与闭合环路端点连接。"""
+    if len(road_meta) != len(roads_out):
+        raise ValueError(
+            f"road_meta 长度 ({len(road_meta)}) 与 roads_out 长度 ({len(roads_out)}) 不一致"
+        )
+
+    road_by_id = {rd["id"]: rd for rd in roads_out}
+    node_to_refs: dict[int, list[tuple[int, int]]] = {}
+    raw_pairs: set[tuple[int, int, int, int]] = set()
+    protected_indices: dict[int, set[int]] = {}
+
+    def add_pair(
+        wid_a: int,
+        idx_a: int,
+        wid_b: int,
+        idx_b: int,
+        max_dh: float,
+        max_dv: float,
+        label: str,
+        reject_on_dv: bool,
+    ) -> None:
+        rd_a = road_by_id.get(wid_a)
+        rd_b = road_by_id.get(wid_b)
+        if rd_a is None or rd_b is None:
+            raise ValueError(f"{label} 引用了不存在的道路: {wid_a}, {wid_b}")
+        if not (0 <= idx_a < len(rd_a["points"]) and 0 <= idx_b < len(rd_b["points"])):
+            raise ValueError(
+                f"{label} 节点索引越界: ({wid_a}, {idx_a}) <-> ({wid_b}, {idx_b})"
+            )
+        pa = rd_a["points"][idx_a]
+        pb = rd_b["points"][idx_b]
+        dh = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+        dv = abs(pa[2] - pb[2])
+        if dh > max_dh:
+            raise ValueError(
+                f"{label} 水平坐标不一致 (dh={dh:.3f}m > {max_dh}m): "
+                f"{wid_a}[{idx_a}]={pa} vs {wid_b}[{idx_b}]={pb}"
+            )
+        if dv > max_dv:
+            if reject_on_dv:
+                raise ValueError(
+                    f"{label} 高程不一致 (dv={dv:.3f}m > {max_dv}m): "
+                    f"{wid_a}[{idx_a}]={pa} vs {wid_b}[{idx_b}]={pb}"
+                )
+            print(
+                f"[radar-export] 跳过跨层共享节点 {label}: "
+                f"{wid_a}[{idx_a}] z={pa[2]} vs {wid_b}[{idx_b}] z={pb[2]} (dv={dv:.2f}m)"
+            )
+            return
+        left = (wid_a, idx_a)
+        right = (wid_b, idx_b)
+        if right < left:
+            left, right = right, left
+        if left == right:
+            return
+        raw_pairs.add((left[0], left[1], right[0], right[1]))
+        protected_indices.setdefault(left[0], set()).add(left[1])
+        protected_indices.setdefault(right[0], set()).add(right[1])
+
+    for rd, meta in zip(roads_out, road_meta):
+        wid = rd["id"]
+        for nid, pi in meta["node_pt_indices"].items():
+            node_to_refs.setdefault(nid, []).append((wid, pi))
+        if (
+            meta["start_nid"] == meta["end_nid"]
+            and len(rd["points"]) >= 3
+        ):
+            add_pair(wid, 0, wid, len(rd["points"]) - 1, 0.05, 0.25, f"闭合环路 {wid}", True)
+        for other_wid, other_idx, local_idx in meta.get("explicit_joins", []):
+            add_pair(
+                wid,
+                local_idx,
+                other_wid,
+                other_idx,
+                0.05,
+                0.25,
+                f"显式引道衔接 {wid}->{other_wid}",
+                True,
+            )
+
+    for nid, refs in sorted(node_to_refs.items()):
+        if len(refs) < 2:
+            continue
+        for i in range(len(refs)):
+            for j in range(i + 1, len(refs)):
+                add_pair(
+                    refs[i][0],
+                    refs[i][1],
+                    refs[j][0],
+                    refs[j][1],
+                    0.05,
+                    1.2,
+                    f"OSM 节点 {nid}",
+                    False,
+                )
+
+    return sorted(raw_pairs), protected_indices
+
+
 def build_radar_pack(
     vis_z_grid: list[list[float]],
     roads_out: list[dict],
     buildings_out: list[dict],
     hero_footprints: dict[int, dict],
     transit_lines_web: list[dict],
+    road_meta: list[dict] | None = None,
 ) -> dict:
     """导出供前端 GTA 式 3D 立体分层小地图雷达消费的紧凑矢量与量化高程数据包"""
     flat_vis = [z for row in vis_z_grid for z in row]
@@ -382,24 +486,39 @@ def build_radar_pack(
             norm = (vis_z_grid[src_iy][ix] - min_rel_y) / span_rel_y
             height_bytes[iz * VIS_GRID_N + ix] = min(255, max(0, round(norm * 255)))
 
+    raw_connections: list[tuple[int, int, int, int]] = []
+    protected_by_road: dict[int, set[int]] = {}
+    if road_meta is not None:
+        raw_connections, protected_by_road = _collect_verified_raw_connections(roads_out, road_meta)
+
     radar_roads = []
+    radar_road_by_id: dict[int, dict] = {}
+    orig_to_radar_idx: dict[int, dict[int, int]] = {}
     for rd in roads_out:
+        wid = rd["id"]
         pts_src = rd["points"]
+        protected = protected_by_road.get(wid, set())
         pts_three: list[list[float]] = []
+        idx_map: dict[int, int] = {}
         for idx, (e, no, z_rel) in enumerate(pts_src):
             x3, y3, z3 = round(e, 1), round(z_rel, 1), round(-no, 1)
-            if idx > 0 and idx < len(pts_src) - 1:
+            is_endpoint = idx == 0 or idx == len(pts_src) - 1
+            if not is_endpoint and idx not in protected:
                 px3, _, pz3 = pts_three[-1]
                 if math.hypot(x3 - px3, z3 - pz3) < 4.5:
                     continue
+            if pts_three and pts_three[-1] == [x3, y3, z3]:
+                idx_map[idx] = len(pts_three) - 1
+                continue
+            idx_map[idx] = len(pts_three)
             pts_three.append([x3, y3, z3])
         if len(pts_three) >= 2:
-            if rd["id"] in RADAR_AVG_Y_REFINEMENTS:
-                avg_y = RADAR_AVG_Y_REFINEMENTS[rd["id"]]
+            if wid in RADAR_AVG_Y_REFINEMENTS:
+                avg_y = RADAR_AVG_Y_REFINEMENTS[wid]
             else:
                 avg_y = round(_sequential_mean([p[1] for p in pts_three]), 1)
-            radar_roads.append({
-                "id": rd["id"],
+            radar_road = {
+                "id": wid,
                 "name": rd["name"],
                 "tier": RADAR_TIER_MAP.get(rd["kind"], 2),
                 "bridge": bool(rd["bridge"]),
@@ -407,7 +526,42 @@ def build_radar_pack(
                 "width": round(float(rd["width"]), 1),
                 "avgY": avg_y,
                 "pts": pts_three,
-            })
+            }
+            if radar_road["oneway"] and rd.get("onewayDir") == -1:
+                radar_road["onewayDir"] = -1
+            radar_roads.append(radar_road)
+            radar_road_by_id[wid] = radar_road
+            orig_to_radar_idx[wid] = idx_map
+
+    road_connections: list[list[int]] = []
+    if road_meta is not None:
+        conn_set: set[tuple[int, int, int, int]] = set()
+        for wid_a, orig_a, wid_b, orig_b in raw_connections:
+            if wid_a not in orig_to_radar_idx or wid_b not in orig_to_radar_idx:
+                continue
+            ra = orig_to_radar_idx[wid_a].get(orig_a)
+            rb = orig_to_radar_idx[wid_b].get(orig_b)
+            if ra is None or rb is None:
+                raise ValueError(
+                    f"降采样丢失了受保护的连接节点: ({wid_a}, {orig_a}) <-> ({wid_b}, {orig_b})"
+                )
+            pa = radar_road_by_id[wid_a]["pts"][ra]
+            pb = radar_road_by_id[wid_b]["pts"][rb]
+            dh = math.hypot(pa[0] - pb[0], pa[2] - pb[2])
+            dv = abs(pa[1] - pb[1])
+            if dh > 0.15 or dv > 1.25:
+                raise ValueError(
+                    f"导出雷达连接点坐标不一致 (dh={dh:.3f}m, dv={dv:.3f}m): "
+                    f"{wid_a}[{ra}]={pa} vs {wid_b}[{rb}]={pb}"
+                )
+            left = (wid_a, ra)
+            right = (wid_b, rb)
+            if right < left:
+                left, right = right, left
+            if left == right:
+                continue
+            conn_set.add((left[0], left[1], right[0], right[1]))
+        road_connections = [list(item) for item in sorted(conn_set)]
 
     radar_buildings = []
     for b in buildings_out:
@@ -464,7 +618,7 @@ def build_radar_pack(
             "pts": pts_xz,
         })
 
-    return {
+    pack = {
         "halfExtent": HALF_EXTENT,
         "elevationDatum": ELEVATION_DATUM,
         "waterY": round(WATER_SURFACE_ELEV - ELEVATION_DATUM, 2),
@@ -483,3 +637,6 @@ def build_radar_pack(
         ],
         "buildings": radar_buildings,
     }
+    if road_meta is not None:
+        pack["roadConnections"] = road_connections
+    return pack
